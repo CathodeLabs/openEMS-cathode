@@ -367,6 +367,14 @@ def case_lumped(bc='MUR', size=10):
     return FDTD, CSX
 
 
+def case_lumped_shared():
+    """ Two series elements share one edge. Both must read the same voltage before writing in order. """
+    FDTD, CSX = case_lumped()
+    shared = CSX.AddLumpedElement('shared', ny='z', caps=False, R=30, L=3e-9, C=1.5e-12, LEtype=1)
+    shared.AddBox([0, 0, 1], [0, 0, 2], priority=11)
+    return FDTD, CSX
+
+
 def case_lumped_pml():
     """ the lumped RLC elements with PML: the voltages they change in the fused device step """
     return case_lumped('PML_8', 20)
@@ -718,6 +726,7 @@ cases = [('excitation',             case_excitation),
          ('materials',              case_materials),
          ('surface_impedance',      case_surface_impedance),
          ('lumped',                 case_lumped),
+         ('lumped_shared',          case_lumped_shared),
          ('lumped_pml',             case_lumped_pml),
          ('tfsf',                   case_tfsf),
          ('absorbers',              case_absorbers),

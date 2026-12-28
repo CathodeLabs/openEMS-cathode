@@ -28,11 +28,17 @@
 */
 
 #include "FDTD/cell_model.h"
+#include "FDTD/gpu_cell_model.h"
 
 #include <iostream>
 #include <random>
 #include <string>
 #include <vector>
+
+// Field offsets address all three components; the state can be larger still.
+static_assert(GPU_FieldIndex32(1431655765ULL), "last grid that fits in 32 bits");
+static_assert(!GPU_FieldIndex32(1431655766ULL), "first grid needing 64-bit offsets");
+static_assert(!GPU_FieldIndex32(UINT64_MAX), "the size check must not overflow");
 
 static int g_failures = 0;
 
