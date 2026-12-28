@@ -139,7 +139,7 @@ jobs:
 
           # gpu: also build a HIP GPU plugin and check it on a runner without a GPU;
           # rocm: for AMD, with ROCm from AMD's Python wheels; cuda: for NVIDIA, the
-          # HIP sources compiled as CUDA, with the HIP headers from those wheels
+          # HIP sources compiled as CUDA with the CUDA toolkit alone
           - name: "Ubuntu + ROCm"
             libc: "GNU"
             docker-image: "ubuntu:latest"
@@ -338,23 +338,11 @@ jobs:
           echo "HIP_DEVICE_LIB_PATH=$ROCM_ROOT/lib/llvm/amdgcn/bitcode" >> $GITHUB_ENV
           echo "OPENEMS_CI_GPU=rocm" >> $GITHUB_ENV
 
-      - name: Install the HIP headers for NVIDIA (AMD's apt repository)
+      - name: Check CUDA toolkit
         if: matrix.os.gpu == 'cuda'
         run: |
-          # only the headers of one ROCm version, unpacked without dependencies:
-          # hip-runtime-nvidia would pull in NVIDIA's cuda meta package with the driver
-          apt-get install -y curl gnupg
-          curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor > /usr/share/keyrings/rocm.gpg
-          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/7.2.4 noble main" \
-            > /etc/apt/sources.list.d/rocm.list
-          apt-get update
-          mkdir -p /tmp/hipdeb && cd /tmp/hipdeb
-          apt-get download hip-dev hip-runtime-nvidia
-          for deb in *.deb; do dpkg -x $deb /opt/hip; done
-          ROCM_ROOT=$(ls -d /opt/hip/opt/rocm-*)
-          ls $ROCM_ROOT/include/hip/hip_runtime.h $ROCM_ROOT/include/hip/hip_version.h $ROCM_ROOT/include/hip/nvidia_detail/nvidia_hip_runtime.h
-          echo "ROCM_PATH=$ROCM_ROOT" >> $GITHUB_ENV
-          echo "OPENEMS_CI_GPU=cuda" >> $GITHUB_ENV
+          nvcc --version
+          echo "OPENEMS_CI_GPU=cuda" >> "$GITHUB_ENV"
 
       - name: Install the Intel oneAPI DPC++/C++ compiler (Intel's apt repository)
         if: matrix.os.gpu == 'sycl'
@@ -1087,9 +1075,9 @@ jobs:
             runner: "windows-2022"
 
           # gpu: "cuda+rocm": both GPU plugins, as the Windows package builds
-          # them: openEMS and the NVIDIA plugin (nvcc of the CUDA toolkit, the
-          # HIP headers for NVIDIA) with MSVC, then the AMD plugin alone with
-          # ROCm's clang in a second build that shares the build id.
+          # them: openEMS and the NVIDIA plugin (nvcc of the CUDA toolkit) with
+          # MSVC, then the AMD plugin alone with ROCm's clang in a second build
+          # that shares the build id.
           # runner: CUDA 12.9 knows MSVC up to VS 2022
           - name: "MSVC + CUDA + ROCm"
             CC: "cl"
@@ -1247,44 +1235,18 @@ jobs:
           echo "HIP_PATH=$root" >> $env:GITHUB_ENV
           echo "HIP_DEVICE_LIB_PATH=$root\lib\llvm\amdgcn\bitcode" >> $env:GITHUB_ENV
 
-      - name: Install CUDA and the HIP headers for NVIDIA
+      - name: Install CUDA
         if: contains(matrix.toolchain.gpu, 'cuda')
         run: |
-          # the compiler and the runtime only, no driver; the HIP headers for
-          # NVIDIA include cuda_profiler_api.h
+          # the compiler and the runtime only, no driver
           $installer = "$env:RUNNER_TEMP\cuda.exe"
           Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe" -OutFile $installer
-          Start-Process -FilePath $installer -ArgumentList "-s", "nvcc_12.9", "cudart_12.9", "cuda_profiler_api_12.9" -Wait
+          Start-Process -FilePath $installer -ArgumentList "-s", "nvcc_12.9", "cudart_12.9" -Wait
           $cuda = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9"
           & "$cuda\bin\nvcc.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "nvcc not installed" }
           echo "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
           echo "CUDACXX=$cuda\bin\nvcc.exe" >> $env:GITHUB_ENV
-
-          # the HIP headers of one ROCm release from AMD's apt repository, as on
-          # Linux; the headers are the same for Windows, and tar unpacks a .deb
-          $repo = "https://repo.radeon.com/rocm/apt/7.2.4"
-          Invoke-WebRequest -Uri "$repo/dists/noble/main/binary-amd64/Packages" -OutFile "$env:RUNNER_TEMP\Packages"
-          $index = Get-Content -Raw "$env:RUNNER_TEMP\Packages"
-          $hip = "C:\hip"
-          New-Item -ItemType Directory -Force -Path $hip, "$env:RUNNER_TEMP\hipdeb" | Out-Null
-          foreach ($pkg in @("hip-dev", "hip-runtime-nvidia")) {
-            $file = [regex]::Match($index, "(?m)^Package: $pkg\r?\n(?:[^\n]+\n)*?Filename: (\S+)").Groups[1].Value
-            if (-not $file) { throw "$pkg not in the repository" }
-            $deb = "$env:RUNNER_TEMP\hipdeb\$pkg.deb"
-            Invoke-WebRequest -Uri "$repo/$file" -OutFile $deb
-            cd "$env:RUNNER_TEMP\hipdeb"
-            tar -xf $deb
-            $data = Get-ChildItem -Filter "data.tar*" | Select-Object -First 1
-            tar -xf $data.FullName -C $hip
-            Remove-Item data.tar*, control.tar*, debian-binary
-          }
-          $root = (Get-ChildItem "$hip\opt" -Directory -Filter "rocm-*" | Select-Object -First 1).FullName
-          foreach ($h in @("hip_runtime.h", "hip_version.h", "nvidia_detail\nvidia_hip_runtime.h")) {
-            if (-not (Test-Path "$root\include\hip\$h")) { throw "$h missing" }
-          }
-          Write-Host "HIP headers: $root"
-          echo "HIP_NVIDIA_ROOT=$root" >> $env:GITHUB_ENV
 
       - name: Install the Intel oneAPI DPC++/C++ compiler
         if: matrix.toolchain.gpu == 'sycl'
@@ -1323,8 +1285,7 @@ jobs:
                           "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$rocm")
           }
           if ("${{ matrix.toolchain.gpu }}" -match "cuda") {
-            $gpu_opts = @("-DENABLE_HIP=ON", "-DOPENEMS_HIP_AS_CUDA=ON",
-                          "-DROCM_PATH=$($env:HIP_NVIDIA_ROOT -replace '\\', '/')")
+            $gpu_opts = @("-DENABLE_HIP=ON", "-DOPENEMS_HIP_AS_CUDA=ON")
           }
           if ("${{ matrix.toolchain.gpu }}" -eq "sycl") {
             # icx builds the plugin in a sub-build against the openEMS.dll of MSVC

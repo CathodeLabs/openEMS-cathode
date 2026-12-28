@@ -18,8 +18,6 @@
 // The memory and the launches of the device extensions of every backend on the cell model
 // (FDTD/gpu_ext.h): one kernel template runs any point operation of FDTD/kernels/ext_ops.h.
 
-#include "hip/hip_runtime.h"
-
 #include "hip_internal.h"
 #include "FDTD/kernels/ext_ops.h"
 

@@ -185,10 +185,8 @@ set(PUB_HEADERS openems.h openems_global.h)
 # runtime, not a ROCm one.
 #
 # With OPENEMS_HIP_AS_CUDA the same sources are compiled as CUDA instead, for NVIDIA GPUs
-# without a HIP compiler: it is the same compiler (nvcc) over the same headers, since the
-# HIP headers of the NVIDIA platform map the calls to CUDA inline. This needs a CUDA
-# compiler and the HIP headers (HIP_INCLUDE_DIR, looked for in ROCM_PATH and /opt/rocm;
-# the hip-dev package of AMD holds the headers of every system).
+# without a HIP compiler or HIP headers: FDTD/hip/hip_cuda.h maps the calls to CUDA. This
+# needs the CUDA toolkit only.
 # It is the default on Windows, where the HIP language of CMake is not usable for NVIDIA:
 # it refuses every generator but Make and Ninja, and its compiler test fails to link with
 # nvcc. For AMD it works there, with ROCm's clang and Ninja.
@@ -211,11 +209,8 @@ IF(OPENEMS_HIP_AS_CUDA)
     set(HIP_MISSING "CMake 3.24 or newer")
   ELSE()
     check_language(CUDA)
-    find_path(HIP_INCLUDE_DIR hip/hip_runtime.h HINTS ${ROCM_PATH}/include $ENV{ROCM_PATH}/include /opt/rocm/include)
     IF(NOT CMAKE_CUDA_COMPILER)
       set(HIP_MISSING "a CUDA compiler")
-    ELSEIF(NOT HIP_INCLUDE_DIR)
-      set(HIP_MISSING "the HIP headers (HIP_INCLUDE_DIR)")
     ENDIF()
   ENDIF()
 ELSE()
@@ -267,27 +262,10 @@ IF(ENABLE_HIP AND OPENEMS_HIP_AS_CUDA)
   IF(ENABLE_FLUSH_TO_ZERO)
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --ftz=true")
   ENDIF()
-  # The HIP headers have to be complete and fit the CUDA version: a distribution's HIP
-  # package can lack hip/nvidia_detail, a minimal CUDA install cuda_profiler_api.h, and
-  # HIP headers before 7.2 do not compile with CUDA 13. Found here, not in the build.
-  include(CheckSourceCompiles)
-  IF(NOT HIP_HEADERS_COMPILE_AS_CUDA)
-    # a failure is checked again on the next configure, e.g. after installing other headers
-    unset(HIP_HEADERS_COMPILE_AS_CUDA CACHE)
-  ENDIF()
-  set(CMAKE_REQUIRED_INCLUDES ${HIP_INCLUDE_DIR})
-  set(CMAKE_REQUIRED_DEFINITIONS -D__HIP_PLATFORM_NVIDIA__=1)
-  check_source_compiles(CUDA "#include <hip/hip_runtime.h>
-int main() { return 0; }" HIP_HEADERS_COMPILE_AS_CUDA)
-  unset(CMAKE_REQUIRED_INCLUDES)
-  unset(CMAKE_REQUIRED_DEFINITIONS)
-  IF(HIP_HEADERS_COMPILE_AS_CUDA)
+  IF("cuda_std_17" IN_LIST CMAKE_CUDA_COMPILE_FEATURES)
     message(STATUS "HIP GPU backend enabled as CUDA sources, architectures: ${CMAKE_CUDA_ARCHITECTURES}")
   ELSE()
-    message(WARNING "The HIP headers in ${HIP_INCLUDE_DIR} do not compile with ${CMAKE_CUDA_COMPILER} "
-      "(CUDA ${CMAKE_CUDA_COMPILER_VERSION}), building without the HIP GPU backend. They need "
-      "hip/nvidia_detail (in the hip-dev package of AMD), cuda_profiler_api.h of CUDA, and for "
-      "CUDA 13 the HIP headers of ROCm 7.2 or newer; CMakeFiles/CMakeConfigureLog.yaml has the error.")
+    message(WARNING "The HIP GPU backend needs a CUDA compiler with C++17 (CUDA 11 or newer), building without it")
     set(ENABLE_HIP OFF)
   ENDIF()
 ELSEIF(ENABLE_HIP)
@@ -562,8 +540,7 @@ IF(ENABLE_HIP)
   ENDIF()
 ENDIF()
 IF(ENABLE_HIP AND OPENEMS_HIP_AS_CUDA)
-  target_include_directories( ${HIP_TARGET} PRIVATE ${HIP_INCLUDE_DIR} )
-  target_compile_definitions( ${HIP_TARGET} PRIVATE __HIP_PLATFORM_NVIDIA__=1 )
+  target_compile_definitions( ${HIP_TARGET} PRIVATE OPENEMS_HIP_AS_CUDA )
 ENDIF()
 set(SYCL_PLUGIN_FILE ${CMAKE_CURRENT_BINARY_DIR}/plugins/openEMS_gpu_sycl${CMAKE_SHARED_MODULE_SUFFIX})
 IF(ENABLE_SYCL AND NOT _sycl_subbuild)

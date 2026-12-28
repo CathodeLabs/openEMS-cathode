@@ -20,7 +20,11 @@
 #ifndef HIP_INTERNAL_H
 #define HIP_INTERNAL_H
 
+#ifdef OPENEMS_HIP_AS_CUDA
+#include "hip_cuda.h"
+#else
 #include <hip/hip_runtime.h>
+#endif
 #include "FDTD/kernels/cell_update.h"
 
 #include <algorithm>
