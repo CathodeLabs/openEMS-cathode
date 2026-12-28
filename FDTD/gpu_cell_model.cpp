@@ -111,6 +111,8 @@ GPU_CellModel::GPU_CellModel(const CellModel& model, const unsigned int lines[3]
 				F.profile[q].insert(F.profile[q].end(), c.profile[q].begin(), c.profile[q].end());
 			const std::vector<double>& gx = model.G(f, n, 0);
 			const std::vector<double>& gy = model.G(f, n, 1);
+			F.gx[n].assign(gx.begin(), gx.end());
+			F.gy[n].assign(gy.begin(), gy.end());
 			F.gxy[n].resize((size_t)nx*ny);
 			for (unsigned int x=0; x<nx; ++x)
 				for (unsigned int y=0; y<ny; ++y)

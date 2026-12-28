@@ -76,6 +76,9 @@ public:
 	virtual int AddFieldDFT(bool h_field, const Engine_GatherRegion& region, unsigned int count);
 	virtual void AccumulateFieldDFT(int id, const std::vector<std::complex<float>>& weights);
 	virtual bool ReadFieldDFT(int id, unsigned int k, std::vector<std::complex<float>>& sums);
+	virtual unsigned int PrepareWavefront(const std::vector<GPU_WavefrontExcite>& excites, const std::vector<GPU_WavefrontProbe>& probes);
+	virtual void RunWavefront(unsigned int ts, unsigned int steps);
+	virtual void ReleaseWavefront();
 
 	virtual GPU_Backend* NewSubGridBackend();
 

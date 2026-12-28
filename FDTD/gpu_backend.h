@@ -40,6 +40,27 @@ struct CM_PointFilter;
 //! The hooks of a half step around the main update, in this order: pre (the extensions in reverse order), post, apply (see Engine)
 enum GPU_Hook {GPU_PRE, GPU_POST, GPU_APPLY};
 
+//! Inline point excitation descriptor for multi-step wavefront kernels
+struct GPU_WavefrontExcite
+{
+	uint32_t x, y, z;
+	uint32_t comp;        //!< 0..2 voltages, 3..5 currents
+	float amp;
+	uint32_t delay;
+	const float* signal;  //!< device pointer to signal array
+	uint32_t length;
+	uint32_t period;
+};
+
+//! Inline read-only steady-state voltage probe descriptor for multi-step wavefront kernels
+struct GPU_WavefrontProbe
+{
+	uint32_t x, y, z;
+	uint32_t comp;        //!< 0..2 voltages
+	float* records;       //!< device pointer to records[probe * length]
+	uint32_t length;
+};
+
 //! Device implementation of an engine extension, see GPU_CreateExtension() (gpu_ext.h)
 /*!
   Engine_GPU calls it in the same order as the engine extension it replaces,
@@ -69,6 +90,11 @@ public:
 	  Returns false if the extension does not know them: no fused step then.
 	  */
 	virtual bool MidStepNodes(std::vector<uint64_t>& volt, std::vector<uint64_t>& curr) const {(void)volt; (void)curr; return false;}
+	//! Collect inline point excitations / probes for multi-step wavefront execution; false disables wavefront for this model
+	virtual bool CollectWavefront(std::vector<GPU_WavefrontExcite>& excites, std::vector<GPU_WavefrontProbe>& probes) const
+	{
+		(void)excites; (void)probes; return false;
+	}
 };
 
 //! The per-point operations of the device extensions (GPU_Ext_*, kernels/ext_ops.h) a backend runs with GPU_Backend::RunPoints(), as CM_POINT_OPS lists them
@@ -171,6 +197,18 @@ public:
 	virtual void FusedUpdate() {throw std::logic_error("GPU_Backend: no fused step");}
 	//! The late currents, after the hooks between the main updates: the currents are new from here on
 	virtual void SeamUpdate() {throw std::logic_error("GPU_Backend: no fused step");}
+	//! Prepare on-chip multi-step 2.5D wavefront temporal blocking; returns K (steps per wavefront pass, e.g. 4), or 0 if unavailable
+	virtual unsigned int PrepareWavefront(const std::vector<GPU_WavefrontExcite>& excites, const std::vector<GPU_WavefrontProbe>& probes)
+	{
+		UNUSED(excites); UNUSED(probes); return 0;
+	}
+	//! Advance \a steps timesteps (a multiple of 2*K) via multi-step wavefront, leaving results in the primary device fields
+	virtual void RunWavefront(unsigned int ts, unsigned int steps)
+	{
+		UNUSED(ts); UNUSED(steps); throw std::logic_error("GPU_Backend: no wavefront");
+	}
+	//! Free wavefront resources
+	virtual void ReleaseWavefront() {}
 	//! Run the point operation \a op (of type \a kind, see kernels/ext_ops.h) for its points [begin, end) that \a filter passes (all with CM_PointFilter()), in parallel per point or per group (CM_PointFilter::group)
 	virtual void RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, const CM_PointFilter& filter) = 0;
 

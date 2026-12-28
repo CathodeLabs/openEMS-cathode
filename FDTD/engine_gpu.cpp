@@ -140,6 +140,9 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 	if (m_Replay)
 		m_Backend->DiscardBlock();
 	m_Replay = false;
+	if (m_WavefrontK)
+		m_Backend->ReleaseWavefront();
+	m_WavefrontK = 0;
 	auto replayUnavailable = [this]() -> const char* {
 		if (m_ParentBackend || m_SubGrid || !m_Backend->CanReplayBlock())
 			return "block replay unavailable with this backend or configuration";
@@ -166,6 +169,37 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 	// as Engine_CPU: tiles given (no trials then, unless asked for), or the cache size to choose them from
 	std::vector< std::pair<unsigned int, unsigned int> > given;   // (k, W)
 	const bool explicitTile = Engine_TilesFromEnv("OPENEMS_GPU_TBLOCK", given);
+	const char* wfEnv = getenv("OPENEMS_GPU_WAVEFRONT");
+	const bool wfEnabled = !wfEnv || std::string(wfEnv)!="0";
+	if (wfEnabled && !explicitTile && !m_SubGrid && !m_ParentBackend &&
+	    numLines[0]>=24 && numLines[1]>=24 && numLines[2]>=24 &&
+	    ((uint64_t)numLines[0]*numLines[1]*numLines[2] >= 200000))
+	{
+		std::vector<GPU_WavefrontExcite> excites;
+		std::vector<GPU_WavefrontProbe> probes;
+		bool allOk = true;
+		for (const GPU_Extension* ext : m_GPU_exts)
+			if (!ext->CollectWavefront(excites, probes))
+			{
+				allOk = false;
+				break;
+			}
+		if (allOk)
+		{
+			m_WavefrontK = m_Backend->PrepareWavefront(excites, probes);
+			if (m_WavefrontK >= 2)
+			{
+				m_BlockCandidates.clear();
+				m_Block = -1;
+				m_Trial = -1;
+				m_TrialSeconds = 0;
+				m_Fused = false;
+				if (g_settings.GetVerboseLevel()>0)
+					cout << "Engine_GPU: multi-step 2.5D wavefront enabled (K=" << m_WavefrontK << ", block=" << 2*m_WavefrontK << " steps)" << endl;
+				return;
+			}
+		}
+	}
 	const double seconds = m_SharedMemory ? 0.04 : 0.3;
 	m_TrialSeconds = Engine_NumberFromEnv("OPENEMS_GPU_TRIAL", given.empty() ? seconds : 0, true);
 	// tiles of whole planes, cut along x (wM the lines of y), and tiles cut along x and y as well, for planes too large for
@@ -781,6 +815,24 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 	unsigned int done = 0;
 	while (done<iterTS)
 	{
+		if (m_WavefrontK>=2)
+		{
+			const unsigned int unit = 2*m_WavefrontK;
+			const unsigned int rem = iterTS - done;
+			if (rem>=unit)
+			{
+				const unsigned int avail = BlockLength(rem, rem);
+				const unsigned int wfSteps = (avail/unit)*unit;
+				if (wfSteps>=unit)
+				{
+					m_Backend->RunWavefront(numTS, wfSteps);
+					for (unsigned int t=0; t<wfSteps; ++t)
+						NextTimestep();
+					done += wfSteps;
+					continue;
+				}
+			}
+		}
 		// a block of k timesteps (temporal blocking), or one flat timestep
 		unsigned int k = 0;
 		if (m_Block>=0)

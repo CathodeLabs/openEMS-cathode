@@ -164,6 +164,27 @@ public:
 
 	virtual void Hook(bool currents, GPU_Hook h, const Engine_Box& box, unsigned int ts) {if (h==GPU_APPLY) Apply(currents, box, ts);}
 	virtual bool MidStepNodes(std::vector<uint64_t>& volt, std::vector<uint64_t>&) const {AddNodes(volt, m_Src[0].flat, numLines); return true;}
+	virtual bool CollectWavefront(std::vector<GPU_WavefrontExcite>& excites, std::vector<GPU_WavefrontProbe>&) const override
+	{
+		const size_t total = m_Op->Volt_Count + m_Op->Curr_Count;
+		if (total > 64)
+			return false;
+		const uint32_t period = (m_Op->m_Exc->GetSignalPeriod()>0) ? m_Op->m_Exc->GetSignalPeriodTS() : 0u;
+		const uint32_t length = m_Op->m_Exc->GetLength();
+		for (size_t i=0; i<m_Op->Volt_Count; ++i)
+			excites.push_back(GPU_WavefrontExcite{
+				m_Op->Volt_index[0][i], m_Op->Volt_index[1][i], m_Op->Volt_index[2][i],
+				(uint32_t)m_Op->Volt_dir[i], (float)m_Op->Volt_amp[i], m_Op->Volt_delay[i],
+				m_Src[0].op.signal, length, period
+			});
+		for (size_t i=0; i<m_Op->Curr_Count; ++i)
+			excites.push_back(GPU_WavefrontExcite{
+				m_Op->Curr_index[0][i], m_Op->Curr_index[1][i], m_Op->Curr_index[2][i],
+				(uint32_t)m_Op->Curr_dir[i] + 3u, (float)m_Op->Curr_amp[i], m_Op->Curr_delay[i],
+				m_Src[1].op.signal, length, period
+			});
+		return true;
+	}
 
 protected:
 	struct Sources
@@ -542,7 +563,10 @@ public:
 			flat[n] = FlatIndex(numLines, op->m_E_probe_dir.at(n), op->m_E_probe_pos[0].at(n), op->m_E_probe_pos[1].at(n), op->m_E_probe_pos[2].at(n));
 		}
 		m_List.Init(m_B, numLines, flat);
-		m_Op.index = Upload(m_B, m_List.Sorted(flat));
+		m_FlatSorted = m_List.Sorted(flat);
+		for (int a=0; a<3; ++a)
+			m_Lines[a] = numLines[a];
+		m_Op.index = Upload(m_B, m_FlatSorted);
 		// The engine extension reads the sorted probes in their original order.
 		m_Sorted.resize(count);
 		for (size_t n=0; n<count; ++n)
@@ -576,6 +600,24 @@ public:
 	}
 	virtual bool NeedsFlatStep(unsigned int ts) const {return m_EngExt->NeedsFlatStep(ts);}
 	virtual bool MidStepNodes(std::vector<uint64_t>&, std::vector<uint64_t>&) const {return true;}   // reads voltages only
+	virtual bool CollectWavefront(std::vector<GPU_WavefrontExcite>&, std::vector<GPU_WavefrontProbe>& probes) const override
+	{
+		const size_t count = m_Sorted.size();
+		if (count > 64)
+			return false;
+		const uint64_t N = (uint64_t)m_Lines[0]*m_Lines[1]*m_Lines[2];
+		for (size_t n=0; n<count; ++n)
+		{
+			const uint64_t f = m_FlatSorted[n];
+			const uint32_t comp = (uint32_t)(f / N);
+			const uint64_t node = f % N;
+			const uint32_t z = (uint32_t)(node % m_Lines[2]);
+			const uint32_t y = (uint32_t)((node / m_Lines[2]) % m_Lines[1]);
+			const uint32_t x = (uint32_t)(node / ((uint64_t)m_Lines[1]*m_Lines[2]));
+			probes.push_back(GPU_WavefrontProbe{x, y, z, comp, m_Op.records + n*(size_t)m_Op.length, m_Op.length});
+		}
+		return true;
+	}
 
 protected:
 	void Record(const Engine_Box& box, unsigned int ts)
@@ -591,6 +633,8 @@ protected:
 	GPU_PointList m_List;
 	Op_SteadyState m_Op;
 	std::vector<size_t> m_Sorted;
+	std::vector<uint64_t> m_FlatSorted;
+	unsigned int m_Lines[3];
 	std::vector<float> m_Host;
 };
 

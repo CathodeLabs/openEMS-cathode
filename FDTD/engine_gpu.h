@@ -220,6 +220,7 @@ protected:
 	bool m_FlatSplit = false;                                          //!< the trial of the two updates runs
 	bool m_Replay = false;   //!< the selected plan may run from a device recording
 	unsigned int m_ReplaySteps = 0;
+	unsigned int m_WavefrontK = 0;                                     //!< multi-step 2.5D wavefront K (0 disabled)
 	bool m_BlockingPrepared = false;                                   //!< PrepareBlocking() ran (at the first IterateTS())
 	std::function<void()> m_ModelBuilt;                                //!< see New(), called once
 	double m_NodeBytes = 0;                                            //!< GPU_CellModel::NodeBytes(), for the tiles

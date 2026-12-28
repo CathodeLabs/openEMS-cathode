@@ -44,6 +44,8 @@ struct GPU_CellModel
 		unsigned int slotFloats = 0;      //!< floats per state slot
 		std::vector<CM_Pole> poles;
 		std::vector<float> profile[5];
+		std::vector<float> gx[3];     //!< per-axis mesh factors along x, y, z (for 2.5D wavefront kernels)
+		std::vector<float> gy[3];
 		std::vector<float> gxy[3];    //!< gx*gy per line (x, y), see CM_Field
 		std::vector<float> gz[3];
 	};
