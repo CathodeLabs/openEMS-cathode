@@ -17,6 +17,7 @@
 
 #include "gpu_cell_model.h"
 #include "cell_model.h"
+#include "tools/useful.h"
 
 #include <unordered_map>
 #include <cstring>
@@ -122,99 +123,175 @@ GPU_CellModel::GPU_CellModel(const CellModel& model, const unsigned int lines[3]
 			throw std::length_error("GPU_CellModel: more than 2^31 cells of UPML profiles or dispersive poles in a field");
 
 		// per line, the segments along z on which none of the three components changes its run: one
-		// combination each (no per node copy of the runs). The slots are numbered in node order.
-		std::unordered_map<ComboKey, uint32_t, ComboHash> ids;
-		std::vector<unsigned int> slot_floats;   // per combination
-		F.index.resize(nodes);
-		for (size_t line=0; line<(size_t)nx*ny; ++line)
+		// combination each (no per node copy of the runs). Parallelized across lines with per-thread
+		// combo tables merged in deterministic chunk order.
+		const size_t totalLines = (size_t)nx*ny;
+		const unsigned int numThreads = (totalLines >= 256) ? std::min<unsigned int>(AvailableThreads(), (unsigned int)(totalLines/64)) : 1u;
+		struct ThreadPart
 		{
-			uint64_t r[3];
-			for (int n=0; n<3; ++n)
-				r[n] = comp[n]->first[line];
-			for (uint32_t z=0; z<nz; )
-			{
-				// the run of each component at z (or none), and where the segment ends
-				ComboKey key;
-				uint32_t z1 = nz;
-				for (int n=0; n<3; ++n)
-				{
-					const CellModel_Component& c = *comp[n];
-					while ((r[n]<c.first[line+1]) && (c.runs[r[n]].stop<=z))
-						++r[n];
-					key.set[n] = UINT32_MAX;
-					key.p0[n] = 0;
-					if (r[n]==c.first[line+1])
-						continue;
-					const CellModel_Run& run = c.runs[r[n]];
-					if (run.start>z)   // a gap before the next run: no update (CM_SKIP)
-					{
-						z1 = std::min(z1, run.start);
-						continue;
-					}
-					z1 = std::min(z1, run.stop);
-					const CellModel_Set& set = c.sets[run.set];
-					key.set[n] = run.set;
-					key.p0[n] = (set.cls==CellModel_Set::UPML_PROFILE) ? (int32_t)(prof_base[n] + set.offset) - (int32_t)run.start
-					          : ((set.cls==CellModel_Set::DISP) ? (int32_t)(pole_base[n] + set.offset) : 0);
-				}
+			std::unordered_map<ComboKey, uint32_t, ComboHash> ids;
+			std::vector<ComboKey> keys;
+			std::vector<CM_Combo> combos;
+			std::vector<unsigned int> slot_floats;
+			unsigned int maxSlotFloats = 0;
+			uint64_t numSlots = 0;
+			size_t lineBegin = 0, lineEnd = 0;
+		};
+		std::vector<ThreadPart> parts(numThreads);
+		F.index.resize(nodes);
 
-				uint32_t id;
-				auto it = ids.find(key);
-				if (it!=ids.end())
-					id = it->second;
-				else
+		ParallelFor(totalLines, numThreads, [&](unsigned int t, size_t begin, size_t end) {
+			ThreadPart& P = parts[t];
+			P.lineBegin = begin;
+			P.lineEnd = end;
+			for (size_t line=begin; line<end; ++line)
+			{
+				uint64_t r[3];
+				for (int n=0; n<3; ++n)
+					r[n] = comp[n]->first[line];
+				uint32_t* dst = F.index.data() + line*nz;
+				for (uint32_t z=0; z<nz; )
 				{
-					CM_Combo cb;
-					std::memset(&cb, 0, sizeof(cb));
-					unsigned int floats = 0;
+					ComboKey key;
+					uint32_t z1 = nz;
 					for (int n=0; n<3; ++n)
 					{
-						CM_Comp& cc = cb.c[n];
-						if (key.set[n]==UINT32_MAX)
+						const CellModel_Component& c = *comp[n];
+						while ((r[n]<c.first[line+1]) && (c.runs[r[n]].stop<=z))
+							++r[n];
+						key.set[n] = UINT32_MAX;
+						key.p0[n] = 0;
+						if (r[n]==c.first[line+1])
+							continue;
+						const CellModel_Run& run = c.runs[r[n]];
+						if (run.start>z)
 						{
-							cb.cls[n] = CM_SKIP;
+							z1 = std::min(z1, run.start);
 							continue;
 						}
-						const CellModel_Set& set = comp[n]->sets[key.set[n]];
-						cb.cls[n] = (uint8_t)set.cls;
-						cb.m[n] = (float)set.m;
-						cb.vv[n] = set.vv;
-						cc.uvv = set.uvv;
-						cc.ufo = set.ufo;
-						cc.ufn = set.ufn;
-						cc.share = set.share;
-						cc.nl = set.nl;
-						cc.nd = set.nd;
-						cc.p0 = key.p0[n];
-						cc.state = (uint16_t)floats;
-						floats += StateFloats(set, comp[n]->poles);
+						z1 = std::min(z1, run.stop);
+						const CellModel_Set& set = c.sets[run.set];
+						key.set[n] = run.set;
+						key.p0[n] = (set.cls==CellModel_Set::UPML_PROFILE) ? (int32_t)(prof_base[n] + set.offset) - (int32_t)run.start
+						          : ((set.cls==CellModel_Set::DISP) ? (int32_t)(pole_base[n] + set.offset) : 0);
 					}
-					cb.state = (floats>0) ? CM_STATE : 0;
-					if ((cb.cls[0]==CM_LOSSLESS) && (cb.cls[1]==CM_LOSSLESS) && (cb.cls[2]==CM_LOSSLESS))
-						cb.state |= CM_LOSSLESS3;
-					id = (uint32_t)F.combos.size();
-					ids.emplace(key, id);
-					F.combos.push_back(cb);
-					slot_floats.push_back(floats);
-					F.slotFloats = std::max(F.slotFloats, floats);
-				}
 
-				const size_t i0 = line*nz;
-				std::fill(F.index.begin() + i0 + z, F.index.begin() + i0 + z1, id);
-				if (slot_floats[id]>0)
-				{
-					// the per node slots, allocated with the first node that has state (none: no slot array)
-					if (F.slot.empty())
-						F.slot.assign(nodes, UINT32_MAX);
-					// a slot of 32 bit per node (64 would cost 4 bytes more per node of the grid): UINT32_MAX is none
-					if (F.numSlots + (z1-z) > UINT32_MAX)
-						throw std::length_error("GPU_CellModel: more than 2^32-1 nodes with state (UPML, dispersive materials) in a field");
-					for (uint32_t k=z; k<z1; ++k)
-						F.slot[i0+k] = (uint32_t)F.numSlots++;
+					uint32_t id;
+					auto it = P.ids.find(key);
+					if (it!=P.ids.end())
+						id = it->second;
+					else
+					{
+						CM_Combo cb;
+						std::memset(&cb, 0, sizeof(cb));
+						unsigned int floats = 0;
+						for (int n=0; n<3; ++n)
+						{
+							CM_Comp& cc = cb.c[n];
+							if (key.set[n]==UINT32_MAX)
+							{
+								cb.cls[n] = CM_SKIP;
+								continue;
+							}
+							const CellModel_Set& set = comp[n]->sets[key.set[n]];
+							cb.cls[n] = (uint8_t)set.cls;
+							cb.m[n] = (float)set.m;
+							cb.vv[n] = set.vv;
+							cc.uvv = set.uvv;
+							cc.ufo = set.ufo;
+							cc.ufn = set.ufn;
+							cc.share = set.share;
+							cc.nl = set.nl;
+							cc.nd = set.nd;
+							cc.p0 = key.p0[n];
+							cc.state = (uint16_t)floats;
+							floats += StateFloats(set, comp[n]->poles);
+						}
+						cb.state = (floats>0) ? CM_STATE : 0;
+						if ((cb.cls[0]==CM_LOSSLESS) && (cb.cls[1]==CM_LOSSLESS) && (cb.cls[2]==CM_LOSSLESS))
+							cb.state |= CM_LOSSLESS3;
+						id = (uint32_t)P.combos.size();
+						P.ids.emplace(key, id);
+						P.keys.push_back(key);
+						P.combos.push_back(cb);
+						P.slot_floats.push_back(floats);
+						P.maxSlotFloats = std::max(P.maxSlotFloats, floats);
+					}
+
+					std::fill(dst + z, dst + z1, id);
+					if (P.slot_floats[id]>0)
+						P.numSlots += (z1-z);
+					z = z1;
 				}
-				z = z1;
+			}
+		});
+
+		// Merge per-thread combo tables in ascending chunk order and compute slot prefix sums
+		std::unordered_map<ComboKey, uint32_t, ComboHash> ids;
+		std::vector<unsigned int> slot_floats;
+		std::vector<std::vector<uint32_t>> remap(numThreads);
+		std::vector<uint64_t> slotBase(numThreads, 0);
+		uint64_t totalSlots = 0;
+		for (unsigned int t=0; t<numThreads; ++t)
+		{
+			const ThreadPart& P = parts[t];
+			slotBase[t] = totalSlots;
+			totalSlots += P.numSlots;
+			F.slotFloats = std::max(F.slotFloats, P.maxSlotFloats);
+			remap[t].resize(P.combos.size());
+			for (size_t k=0; k<P.combos.size(); ++k)
+			{
+				auto it = ids.find(P.keys[k]);
+				if (it!=ids.end())
+					remap[t][k] = it->second;
+				else
+				{
+					const uint32_t gid = (uint32_t)F.combos.size();
+					ids.emplace(P.keys[k], gid);
+					F.combos.push_back(P.combos[k]);
+					slot_floats.push_back(P.slot_floats[k]);
+					remap[t][k] = gid;
+				}
 			}
 		}
+		if (totalSlots > UINT32_MAX)
+			throw std::length_error("GPU_CellModel: more than 2^32-1 nodes with state (UPML, dispersive materials) in a field");
+		F.numSlots = totalSlots;
+		if (totalSlots > 0)
+			F.slot.resize(nodes);
+
+		// Parallel remap indices (and assign state slots in exact node order)
+		ParallelFor(numThreads, numThreads, [&](unsigned int, size_t t0, size_t t1) {
+			for (size_t t=t0; t<t1; ++t)
+			{
+				const ThreadPart& P = parts[t];
+				if (P.lineBegin>=P.lineEnd)
+					continue;
+				const std::vector<uint32_t>& rmap = remap[t];
+				const size_t i0 = P.lineBegin*nz;
+				const size_t i1 = P.lineEnd*nz;
+				uint32_t* idx = F.index.data();
+				bool identity = true;
+				for (size_t k=0; k<rmap.size(); ++k)
+					if (rmap[k]!=k) { identity = false; break; }
+				if (totalSlots == 0)
+				{
+					if (!identity)
+						for (size_t i=i0; i<i1; ++i)
+							idx[i] = rmap[idx[i]];
+				}
+				else
+				{
+					uint32_t* sl = F.slot.data();
+					uint32_t nextSlot = (uint32_t)slotBase[t];
+					for (size_t i=i0; i<i1; ++i)
+					{
+						const uint32_t gid = identity ? idx[i] : (idx[i] = rmap[idx[i]]);
+						sl[i] = (slot_floats[gid]>0) ? nextSlot++ : UINT32_MAX;
+					}
+				}
+			}
+		});
 	}
 }
 
