@@ -82,7 +82,7 @@ struct GPU_Backend_Metal::Impl
 
 	id<MTLBuffer> volt, curr;
 	//! The main updates on the cell model (see Init()): per field the node index (16 or 32 bit) and the kernel arguments
-	bool cm_index16 = true;
+	id<MTLComputePipelineState> update[2];
 	id<MTLBuffer> cm_index[2];
 	CM_Field cm_field[2];
 

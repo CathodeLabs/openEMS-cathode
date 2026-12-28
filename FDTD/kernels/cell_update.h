@@ -236,8 +236,9 @@ CM_FN float cm_component_value(CM_GLOBAL const CM_Combo& cb, CM_PRIVATE const CM
 }
 
 //! Update component \a n of field \a X at node \a i (line z), from the curl of \a A (component nPP) and \a B (nP) with neighbour offsets \a dA, \a dB
-CM_FN void cm_update_component(CM_GLOBAL const CM_Combo& cb, CM_PRIVATE const CM_Field& F, int n, uint64_t i, uint64_t sN, uint64_t line, unsigned int z,
-                               CM_GLOBAL float* CM_RESTRICT X, CM_GLOBAL const float* CM_RESTRICT A, CM_GLOBAL const float* CM_RESTRICT B, int64_t dA, int64_t dB, uint32_t slot)
+template <typename Offset>
+CM_FN void cm_update_component(CM_GLOBAL const CM_Combo& cb, CM_PRIVATE const CM_Field& F, int n, Offset i, Offset sN, Offset line, unsigned int z,
+                               CM_GLOBAL float* CM_RESTRICT X, CM_GLOBAL const float* CM_RESTRICT A, CM_GLOBAL const float* CM_RESTRICT B, Offset dA, Offset dB, uint32_t slot)
 {
 	const uint8_t cls = cb.cls[n];
 	if (cls==CM_SKIP)
@@ -287,27 +288,27 @@ CM_FN void cm_voltage_values(CM_GLOBAL const float* CM_RESTRICT V, CM_GLOBAL con
 }
 
 //! The voltages of node (x, y, z), in place
-template <typename Index>
+template <typename Index, typename A = uint64_t>
 CM_FN void cm_update_voltages(CM_GLOBAL float* CM_RESTRICT V, CM_GLOBAL const float* CM_RESTRICT I, CM_GLOBAL const Index* index, CM_PRIVATE const CM_Field& F,
                               unsigned int nx, unsigned int ny, unsigned int nz, unsigned int x, unsigned int y, unsigned int z)
 {
 	float v0, v1, v2;
-	cm_voltage_values<Index>(V, I, index, F, nx, ny, nz, x, y, z, v0, v1, v2, true, F.state);
-	const uint64_t sN = (uint64_t)nx*ny*nz, i = ((uint64_t)x*ny + y)*nz + z;
+	cm_voltage_values<Index, A>(V, I, index, F, nx, ny, nz, x, y, z, v0, v1, v2, true, F.state);
+	const A sN = (A)nx*ny*nz, i = ((A)x*ny + y)*nz + z;
 	V[i] = v0;
 	V[sN+i] = v1;
 	V[2*sN+i] = v2;
 }
 
 //! The currents of node (x, y, z): the voltages at it and above (the last lines are CM_SKIP)
-template <typename Index>
+template <typename Index, typename A = uint64_t>
 CM_FN void cm_update_currents(CM_GLOBAL float* CM_RESTRICT I, CM_GLOBAL const float* CM_RESTRICT V, CM_GLOBAL const Index* index, CM_PRIVATE const CM_Field& F,
                               unsigned int nx, unsigned int ny, unsigned int nz, unsigned int x, unsigned int y, unsigned int z)
 {
-	const uint64_t sz = 1, sy = nz, sx = (uint64_t)ny*nz, sN = (uint64_t)nx*sx;
-	const uint64_t i = x*sx + y*sy + z;
+	const A sz = 1, sy = nz, sx = (A)ny*nz, sN = (A)nx*sx;
+	const A i = x*sx + y*sy + z;
 	CM_GLOBAL const CM_Combo& cb = F.combos[index[i]];
-	const uint64_t line = (uint64_t)x*ny + y;
+	const A line = (A)x*ny + y;
 	if (cb.state & CM_LOSSLESS3)
 	{
 		// the common node, all loads first (never on the last lines: those are CM_SKIP)

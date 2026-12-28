@@ -284,14 +284,14 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 			d->ctx->addresses[f.gpuAddress] = f;
 	}
 
-	d->cm_index16 = m.Index16();
+	const bool index16 = m.Index16();
 	size_t total = 0;
 	for (int f=0; f<2; ++f)
 	{
 		const GPU_CellModel::Field& src = m.field[f];
 		CM_Field& F = d->cm_field[f];
 		std::memset(&F, 0, sizeof(F));
-		if (d->cm_index16)
+		if (index16)
 		{
 			// converted straight into the shared buffer, no host copy of the whole index
 			d->cm_index[f] = d->NewBuffer(src.index.size()*sizeof(uint16_t));
@@ -318,12 +318,15 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 			          << src.numSlots << " state slots of " << src.slotFloats << " floats, " << src.poles.size() << " poles" << std::endl;
 	}
 	if (g_settings.GetVerboseLevel()>0)
-		std::cout << "GPU_Backend_Metal: cell model on the device, " << (total + 2*d->numCells*(d->cm_index16 ? 2 : 4))/1048576
-		          << " MiB, " << (d->cm_index16 ? 16 : 32) << " bit node index" << std::endl;
+		std::cout << "GPU_Backend_Metal: cell model on the device, " << (total + 2*d->numCells*(index16 ? 2 : 4))/1048576
+		          << " MiB, " << (index16 ? 16 : 32) << " bit node index" << std::endl;
 
-	// compile the kernels now, not in the first timestep
-	d->Pipeline(d->cm_index16 ? "cm_voltages16" : "cm_voltages32");
-	d->Pipeline(d->cm_index16 ? "cm_currents16" : "cm_currents32");
+	// Select both kernels once. The material index and the offset in the field are independent.
+	const bool small = GPU_FieldIndex32(d->numCells);
+	d->update[0] = d->Pipeline(small ? (index16 ? "cm_voltages16" : "cm_voltages32")
+	                                 : (index16 ? "cm_voltages16_wide" : "cm_voltages32_wide"));
+	d->update[1] = d->Pipeline(small ? (index16 ? "cm_currents16" : "cm_currents32")
+	                                 : (index16 ? "cm_currents16_wide" : "cm_currents32_wide"));
 	return true;
 }
 
@@ -332,8 +335,7 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 	CM_Box b;
 	if (!GPU_UpdateBox(box, d->dim.nx, d->dim.ny, d->dim.nz, b))
 		return;
-	const char* name = voltages ? (d->cm_index16 ? "cm_voltages16" : "cm_voltages32") : (d->cm_index16 ? "cm_currents16" : "cm_currents32");
-	id<MTLComputePipelineState> pso = d->Pipeline(name);
+	id<MTLComputePipelineState> pso = d->update[voltages ? 0 : 1];
 	id<MTLComputeCommandEncoder> enc = d->Encoder();
 	[enc setComputePipelineState:pso];
 	[enc setBuffer:(voltages ? d->volt : d->curr) offset:0 atIndex:0];

@@ -19,7 +19,7 @@
 // kernels/ext_ops.h), which the build puts in front of this file (metal_cm_source.h, see
 // FDTD/CMakeLists.txt), and the copy of the snapshots and the field energy. The structs of the
 // shared code hold device pointers (MTLBuffer.gpuAddress); a kernel copies them from the constant
-// buffer into its own memory before calling their functions. The node indices are 64 bit.
+// buffer into its own memory before calling their functions. State offsets stay 64 bit even with 32-bit field indices.
 
 //! The grid of a kernel: the lines
 struct CM_Grid
@@ -27,7 +27,7 @@ struct CM_Grid
 	uint nx, ny, nz;
 };
 
-#define CM_UPDATE_KERNEL(name, update, Index) \
+#define CM_UPDATE_KERNEL(name, update, Index, Offset) \
 kernel void name(device float* X [[buffer(0)]], device const float* Y [[buffer(1)]], device const Index* index [[buffer(2)]], \
                  constant CM_Field& field [[buffer(3)]], constant CM_Grid& G [[buffer(4)]], constant CM_Box& B [[buffer(5)]], \
                  uint3 gid [[thread_position_in_grid]]) \
@@ -36,13 +36,17 @@ kernel void name(device float* X [[buffer(0)]], device const float* Y [[buffer(1
 	if ((z>=B.z1) || (y>=B.y1)) \
 		return; \
 	const CM_Field F = field; \
-	update<Index>(X, Y, index, F, G.nx, G.ny, G.nz, B.x0 + gid.z, y, z); \
+	update<Index, Offset>(X, Y, index, F, G.nx, G.ny, G.nz, B.x0 + gid.z, y, z); \
 }
 
-CM_UPDATE_KERNEL(cm_voltages16, cm_update_voltages, ushort)
-CM_UPDATE_KERNEL(cm_voltages32, cm_update_voltages, uint)
-CM_UPDATE_KERNEL(cm_currents16, cm_update_currents, ushort)
-CM_UPDATE_KERNEL(cm_currents32, cm_update_currents, uint)
+#define CM_UPDATES(suffix, Index, Offset) \
+CM_UPDATE_KERNEL(cm_voltages##suffix, cm_update_voltages, Index, Offset) \
+CM_UPDATE_KERNEL(cm_currents##suffix, cm_update_currents, Index, Offset)
+
+CM_UPDATES(16, ushort, uint)
+CM_UPDATES(32, uint, uint)
+CM_UPDATES(16_wide, ushort, ulong)
+CM_UPDATES(32_wide, uint, ulong)
 
 //! The points [r.x, r.y) of a point operation that the filter passes, in parallel; and in order (points sharing a field value)
 #define CM_POINT_KERNELS(name, Op) \

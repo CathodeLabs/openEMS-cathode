@@ -59,6 +59,12 @@ struct GPU_CellModel
 	double NodeBytes() const;
 };
 
+//! All three components of a field must fit the offset type, independently of its material index.
+inline constexpr bool GPU_FieldIndex32(uint64_t nodes)
+{
+	return nodes <= UINT32_MAX / 3;
+}
+
 //! The nodes of \a box on a grid of \a nx x \a ny x \a nz lines as the main update kernels take them; false if there are none
 inline bool GPU_UpdateBox(const Engine_Box& box, unsigned int nx, unsigned int ny, unsigned int nz, CM_Box& b)
 {
