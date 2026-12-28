@@ -163,6 +163,19 @@ bool Operator_Ext_LorentzMaterial::BuildExtension()
 		m_volt_Lor_ADE_On[order]=false;
 		m_curr_Lor_ADE_On[order]=false;
 
+		// Skip the electric or magnetic Yee-grid scan entirely if no Lorentz property defines that dispersion at this order
+		bool anyEpsDisp = false, anyMueDisp = false;
+		for (size_t pi=0; pi<LD_props.size(); ++pi)
+		{
+			CSPropLorentzMaterial* lm = dynamic_cast<CSPropLorentzMaterial*>(LD_props.at(pi));
+			if (!lm) continue;
+			for (int n=0; n<3; ++n)
+			{
+				if (lm->GetEpsPlasmaFreq(order, n) != 0.0) anyEpsDisp = true;
+				if (lm->GetMuePlasmaFreq(order, n) != 0.0) anyMueDisp = true;
+			}
+		}
+
 		// the columns (x, y) on the build threads, their cells joined in the order of the columns;
 		// a column without a primitive of a Lorentz material in its bounding box has none
 		std::vector<Cells> found(m_Op->GetBuildThreads());
@@ -197,6 +210,8 @@ bool Operator_Ext_LorentzMaterial::BuildExtension()
 						L_D[n]=0;
 						R_D[n]=0;
 						C_L[n]=0;
+						if (!anyEpsDisp)
+							continue;
 						if (m_Op->GetYeeCoords(n,pos,coord,false)==false)
 							continue;
 						if (m_CC_R0_included && (n==2) && (pos[0]==0))
@@ -238,6 +253,8 @@ bool Operator_Ext_LorentzMaterial::BuildExtension()
 						C_D[n]=0;
 						G_D[n]=0;
 						L_L[n]=0;
+						if (!anyMueDisp)
+							continue;
 						if (m_Op->GetYeeCoords(n,pos,coord,true)==false)
 							continue;
 						if (m_Op->GetIV(n,pos[0],pos[1],pos[2])==0)
