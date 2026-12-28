@@ -63,6 +63,8 @@ to what a user notices, in a few lines; the details belong in the commit.
 
 ### Changed
 
+- Overlapping excitation curves no longer serialize all GPU source updates.
+  Signals on the same edge are still applied in their original order.
 - The GPU engine runs independent lumped RLC elements in one pass and
   skips work outside the active tile. Metal spends less time choosing
   a tile size at the start of a simulation. Metal field snapshots store

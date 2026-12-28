@@ -48,7 +48,8 @@ struct CM_PointFilter
 struct Op_Excitation
 {
 	CM_GLOBAL float* field;
-	CM_GLOBAL const uint64_t* index;     //!< the flat ArrayNIJK index of each point
+	CM_GLOBAL const uint64_t* index;     //!< the flat ArrayNIJK index of each edge
+	CM_GLOBAL const uint64_t* first;     //!< sources [first[n], first[n+1]), null for one source per edge
 	CM_GLOBAL const float* amp;
 	CM_GLOBAL const uint32_t* delay;
 	CM_GLOBAL const float* signal;
@@ -58,12 +59,17 @@ struct Op_Excitation
 
 	CM_FN void operator()(uint64_t n) const
 	{
-		int exc_pos = numTS - (int)delay[n];
-		if (exc_pos<0)   // delay not yet expired
-			return;
-		exc_pos %= period;
-		exc_pos *= (exc_pos<length);
-		field[index[n]] = field[index[n]] + amp[n]*signal[exc_pos];
+		const uint64_t begin = first ? first[n] : n;
+		const uint64_t end = first ? first[n+1] : n+1;
+		for (uint64_t i=begin; i<end; ++i)
+		{
+			int exc_pos = numTS - (int)delay[i];
+			if (exc_pos<0)   // delay not yet expired
+				continue;
+			exc_pos %= period;
+			exc_pos *= (exc_pos<length);
+			field[index[n]] += amp[i]*signal[exc_pos];
+		}
 	}
 };
 

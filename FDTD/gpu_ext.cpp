@@ -146,26 +146,51 @@ protected:
 	struct Sources
 	{
 		GPU_PointList list;
-		bool serial = false;   //!< points share an edge: in order
-		std::vector<uint64_t> flat;   //!< the flat index of each point
+		std::vector<uint64_t> flat;   //!< the distinct edges
 		Op_Excitation op;
 	};
 
 	void Setup(Sources& s, size_t count, unsigned int* const index[3], const unsigned short* dir, const FDTD_FLOAT* amp,
 	           const unsigned int* delay, const FDTD_FLOAT* signal)
 	{
-		std::vector<uint64_t> flat(count);
-		std::set<uint64_t> edges;
+		// One thread per edge. Keep coincident sources in their original order:
+		// summing their amplitudes would change both rounding and delayed signals.
+		std::vector<std::pair<uint64_t, size_t>> points;
+		points.reserve(count);
 		for (size_t n=0; n<count; ++n)
+			points.emplace_back(FlatIndex(numLines, dir[n], index[0][n], index[1][n], index[2][n]), n);
+		std::sort(points.begin(), points.end());
+		std::vector<size_t> start;
+		for (size_t n=0; n<count; ++n)
+			if (!n || points[n].first!=points[n-1].first)
+			{
+				s.flat.push_back(points[n].first);
+				start.push_back(n);
+			}
+		start.push_back(count);
+		s.list.Init(m_B, numLines, s.flat);
+
+		// Pack the groups in the point list's x order. Only shared edges need offsets.
+		std::vector<uint64_t> first;
+		std::vector<float> amplitudes(count);
+		std::vector<uint32_t> delays(count);
+		size_t pos = 0;
+		for (size_t edge : s.list.Order())
 		{
-			flat[n] = FlatIndex(numLines, dir[n], index[0][n], index[1][n], index[2][n]);
-			s.serial |= !edges.insert(flat[n]).second;
+			if (s.flat.size()!=count)
+				first.push_back(pos);
+			for (size_t i=start[edge]; i<start[edge+1]; ++i)
+			{
+				amplitudes[pos] = amp[points[i].second];
+				delays[pos++] = delay[points[i].second];
+			}
 		}
-		s.list.Init(m_B, numLines, flat);
-		s.op.index = Upload(m_B, s.list.Sorted(flat));
-		s.flat.swap(flat);
-		s.op.amp = Upload(m_B, s.list.Sorted(std::vector<float>(amp, amp+count)));
-		s.op.delay = Upload(m_B, s.list.Sorted(std::vector<uint32_t>(delay, delay+count)));
+		if (!first.empty())
+			first.push_back(count);
+		s.op.first = first.empty() ? NULL : Upload(m_B, first);
+		s.op.index = Upload(m_B, s.list.Sorted(s.flat));
+		s.op.amp = Upload(m_B, amplitudes);
+		s.op.delay = Upload(m_B, delays);
 		const unsigned int length = m_Op->m_Exc->GetLength();
 		s.op.signal = Upload(m_B, std::vector<float>(signal, signal+length));
 		s.op.length = length;
@@ -179,7 +204,7 @@ protected:
 		s.op.period = (int)ts+1;
 		if (m_Op->m_Exc->GetSignalPeriod()>0)
 			s.op.period = m_Op->m_Exc->GetSignalPeriodTS();
-		s.list.Run(GPU_OP_EXCITATION, &s.op, box, s.serial);
+		s.list.Run(GPU_OP_EXCITATION, &s.op, box, false);
 	}
 
 	Operator_Ext_Excitation* m_Op;

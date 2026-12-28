@@ -251,7 +251,10 @@ def case_excitation():
     for ax in 'xyz':
         mesh.AddLine(ax, np.arange(-10, 10.5, 1))
     CSX.AddExcitation('e_soft', exc_type=0, exc_val=[1, 0, 0]).AddBox([0, -2, 2], [4, 2, 2])
-    CSX.AddExcitation('e_soft2', exc_type=0, exc_val=[0.5, 0, 0], delay=0.1e-9).AddBox([2, 0, 2], [6, 0, 2])  # shares edges
+    CSX.AddExcitation('e_soft2', exc_type=0, exc_val=[0.5, 0, 0], delay=0.1e-9).AddBox([2, 0, 2], [6, 0, 2])
+    # Boxes obey priority. A curve really does add a second signal to those edges.
+    CSX.AddExcitation('wire', exc_type=0, exc_val=[-0.3, 0, 0], delay=0.05e-9).AddCurve(
+        [[1, 5, 3], [0, 0, 0], [2, 2, 2]])
     CSX.AddExcitation('h_soft', exc_type=2, exc_val=[0, 0, 1]).AddBox([2, 2, -4], [4, 4, -2])
     CSX.AddProbe('et', p_type=2).AddPoint([5, 5, 5])
     CSX.AddProbe('ht', p_type=3).AddPoint([-5, 5, -5])
