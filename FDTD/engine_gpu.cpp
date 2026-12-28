@@ -63,7 +63,6 @@ Engine_GPU::Engine_GPU(const Operator* op, GPU_Backend* backend, GPU_Backend* pa
 	m_SharedMemory = false;
 	m_SnapshotsUsed = false;
 	m_SnapshotGatherSet = false;
-	m_SnapshotGatherSize[0] = m_SnapshotGatherSize[1] = 0;
 	m_FieldDFTUsed = false;
 	m_DumpPath = 0;
 	m_StaleVolt.stale = m_StaleCurr.stale = false;
@@ -695,9 +694,18 @@ bool Engine_GPU::AddSnapshotGather(bool h_field, const Engine_GatherRegion& regi
 	if (m_SnapshotGatherSet || !CanSnapshotGather())
 		return false;
 	const int f = h_field ? 1 : 0;
-	offset = m_SnapshotGatherSize[f];
+	// Time and frequency dumps of the same region can read the same raw samples.
+	offset = 0;
+	for (const Engine_GatherRegion& prior : m_SnapshotGather[f])
+	{
+		bool same = true;
+		for (int n=0; n<3 && same; ++n)
+			same = std::equal(prior.lines[n], prior.lines[n]+3, region.lines[n]);
+		if (same)
+			return true;
+		offset += prior.Size();
+	}
 	m_SnapshotGather[f].push_back(region);
-	m_SnapshotGatherSize[f] += region.Size();
 	return true;
 }
 

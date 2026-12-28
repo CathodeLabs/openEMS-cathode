@@ -179,7 +179,6 @@ protected:
 	bool m_SharedMemory; //!< the host mirror is the device memory
 	bool m_SnapshotsUsed; //!< SnapshotFields() succeeded once
 	std::vector<Engine_GatherRegion> m_SnapshotGather[2]; //!< raw values of the snapshots: from the voltages, the currents (see AddSnapshotGather())
-	size_t m_SnapshotGatherSize[2];                     //!< their number of raw values
 	bool m_SnapshotGatherSet;                           //!< m_SnapshotGather was passed to the backend
 	bool m_FieldDFTUsed;                                //!< AddFieldDFT() succeeded once
 	//! How far the field dumps may use the device (OPENEMS_GPU_DUMPS, for tests and bug reports):

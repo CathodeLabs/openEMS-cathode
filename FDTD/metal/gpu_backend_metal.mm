@@ -483,7 +483,11 @@ bool GPU_Backend_Metal::SetSnapshotGather(const std::vector<Engine_GatherRegion>
 				if (!count)
 					continue;
 				if (count>UINT32_MAX || count>budget-values)
+				{
+					if (g_settings.GetVerboseLevel()>0)
+						std::cout << "GPU_Backend_Metal: snapshot too large, the dumps read the fields" << std::endl;
 					return false;
+				}
 				Impl::GatherPart part = {f==1, n*d->numCells*sizeof(float), lines.size()*sizeof(uint32_t), values*sizeof(float), {}};
 				for (int k=0; k<3; ++k)
 				{
@@ -491,8 +495,6 @@ bool GPU_Backend_Metal::SetSnapshotGather(const std::vector<Engine_GatherRegion>
 					lines.insert(lines.end(), region.lines[n][k].begin(), region.lines[n][k].end());
 				}
 				values += count;
-				if (lines.size()>budget-values)
-					return false;
 				d->snap_parts.push_back(part);
 			}
 	}
