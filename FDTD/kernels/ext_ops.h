@@ -29,7 +29,8 @@
 #include "cell_update.h"
 #endif
 
-//! The points of a box limited along y or z (GPU_PointList::Run()): point n if its line (yz[2n], yz[2n+1]) is in [y0, y1) x [z0, z1); all points without yz (CM_PointFilter()). With group set, n is a group index whose entries [group[n], group[n+1]) run in order on one thread.
+//! A box filter on (y,z) and optional groups of points that write the same edge.
+//! The entries of each group run in order. Different groups can run in parallel.
 struct CM_PointFilter
 {
 	CM_GLOBAL const uint32_t* yz;

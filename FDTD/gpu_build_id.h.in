@@ -2,7 +2,8 @@
 #ifndef GPU_BUILD_ID_H
 #define GPU_BUILD_ID_H
 
-//! Identifies this build of libopenEMS and its GPU plugins: a plugin fits only its own build
-#define OPENEMS_GPU_BUILD_ID "@VERSION@-@OPENEMS_GPU_BUILD_ID@"
+// Bump the ABI suffix if backend methods or shared kernel argument layouts change.
+// A rebuild in the same directory keeps the cached build id.
+#define OPENEMS_GPU_BUILD_ID "@VERSION@-@OPENEMS_GPU_BUILD_ID@-abi2"
 
 #endif // GPU_BUILD_ID_H

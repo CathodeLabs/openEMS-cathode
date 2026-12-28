@@ -29,6 +29,7 @@
 
 #include "FDTD/cell_model.h"
 #include "FDTD/gpu_cell_model.h"
+#include "FDTD/kernels/ext_ops.h"
 
 #include <iostream>
 #include <random>
@@ -135,8 +136,32 @@ static std::vector<float> RunUpdates()
 	return all;
 }
 
+// Only the middle group belongs to the tile. Its delayed source must follow
+// the large cancelling pair even when the timestep is beyond signed int range.
+static void CheckGroupedExcitation()
+{
+	const uint64_t group[] = {0, 1, 6, 7};
+	const uint32_t yz[] = {0, 2, 1, 2, 1, 3};
+	const CM_PointFilter filter = {yz, group, 1, 2, 2, 3};
+	const uint64_t index[] = {0, 1, 1, 1, 1, 1, 2};
+	const float amp[] = {5, 1e8f, 1, -1e8f, 0.25f, 3, 7};
+	const uint32_t ts = UINT32_MAX-1;
+	const uint32_t delay[] = {0, 0, 0, 0, ts-1, ts+1, 0};
+	const float signal[] = {1, 2};
+	float field[3] = {};
+	const Op_Excitation op = {field, index, amp, delay, signal, ts, 2, 0};
+	for (unsigned int n=0; n<3; ++n)
+		filter.Apply(op, n);
+	if (field[0]!=0 || field[1]!=0.5f || field[2]!=0)
+	{
+		std::cerr << "FAIL: grouped source order, delay or tile filter" << std::endl;
+		++g_failures;
+	}
+}
+
 int main()
 {
+	CheckGroupedExcitation();
 	// grids that need 64-bit offsets are too large for a test: the same kernels on a small one
 	const std::vector<float> expect = RunUpdates<uint16_t, uint32_t>();
 	if ((RunUpdates<uint16_t, uint64_t>()!=expect) || (RunUpdates<uint32_t, uint32_t>()!=expect) ||

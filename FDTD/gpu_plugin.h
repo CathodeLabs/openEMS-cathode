@@ -36,7 +36,7 @@ struct GPU_DeviceInfo
   A plugin is a shared library built from the same sources as libopenEMS. It reads
   its classes directly, so it only fits the build it belongs to: libopenEMS refuses
   a plugin whose build_id differs from its own (OPENEMS_GPU_BUILD_ID from CMake: the
-  version and a random id per build directory, or only the version of a release).
+  version, build id and plugin ABI revision).
   The plugin exports GPU_PLUGIN_ENTRY, which returns this.
 
   On Windows a function of libopenEMS that the plugin calls must be OPENEMS_EXPORT;
