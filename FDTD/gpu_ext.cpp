@@ -373,6 +373,7 @@ class GPU_Ext_LumpedRLC : public GPU_Extension
 public:
 	// Pure resistive ports are already part of the cell model, with no rotating RLC state.
 	virtual bool CanReplayBlock() const override {return m_List.Size()==0;}
+	virtual bool CollectWavefront(std::vector<GPU_WavefrontExcite>&, std::vector<GPU_WavefrontProbe>&) const override {return m_List.Size()==0;}
 
 	GPU_Ext_LumpedRLC(Operator_Ext_LumpedRLC* op, GPU_Backend* b, const unsigned int numLines[3]) : m_B(b)
 	{
