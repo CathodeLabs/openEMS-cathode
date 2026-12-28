@@ -33,6 +33,15 @@
 
 /***************************** Impl *****************************/
 
+// MTLBuffer.contents returns an inner pointer. ARC otherwise autoreleases the
+// buffer, keeping it past the run when the caller (e.g. Python) has no pool.
+// The backend owns the buffer for as long as the returned pointer is used.
+static void* BufferContents(id<MTLBuffer> buffer)
+{
+	__attribute__((objc_precise_lifetime)) id<MTLBuffer> owner = buffer;
+	return owner.contents;
+}
+
 static std::string MetalError(NSError* error)
 {
 	const char* message = [[error localizedDescription] UTF8String];
@@ -146,9 +155,9 @@ id<MTLBuffer> GPU_Backend_Metal::Impl::NewBuffer(size_t bytes, const void* data)
 	id<MTLBuffer> buf = [device newBufferWithLength:std::max(bytes, (size_t)4) options:MTLResourceStorageModeShared];
 	if (!buf)
 		throw std::runtime_error("GPU_Backend_Metal: buffer allocation failed");
-	std::memset([buf contents], 0, [buf length]);
+	std::memset(BufferContents(buf), 0, [buf length]);
 	if (data && bytes)
-		std::memcpy([buf contents], data, bytes);
+		std::memcpy(BufferContents(buf), data, bytes);
 	return buf;
 }
 
@@ -312,7 +321,7 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 		{
 			// converted straight into the shared buffer, no host copy of the whole index
 			d->cm_index[f] = d->NewBuffer(src.index.size()*sizeof(uint16_t));
-			std::copy(src.index.begin(), src.index.end(), static_cast<uint16_t*>([d->cm_index[f] contents]));
+			std::copy(src.index.begin(), src.index.end(), static_cast<uint16_t*>(BufferContents(d->cm_index[f])));
 		}
 		else
 			d->cm_index[f] = d->NewBuffer(src.index.size()*sizeof(uint32_t), src.index.data());
@@ -392,7 +401,7 @@ void GPU_Backend_Metal::DeviceDownload(void* host, const void* dev, size_t bytes
 	size_t offset;
 	id<MTLBuffer> buf = BufferOf(d->ctx->addresses, dev, offset);
 	d->Flush();
-	std::memcpy(host, (const char*)[buf contents] + offset, bytes);
+	std::memcpy(host, (const char*)BufferContents(buf) + offset, bytes);
 }
 
 float* GPU_Backend_Metal::DeviceField(bool currents)
@@ -439,7 +448,7 @@ static void CopyField(const void* src, void* dst, size_t src_bytes, size_t dst_b
 // travel and Download() only has to wait for the device
 FDTD_FLOAT* GPU_Backend_Metal::GetShared(bool currents) const
 {
-	return static_cast<FDTD_FLOAT*>([(currents ? d->curr : d->volt) contents]);
+	return static_cast<FDTD_FLOAT*>(BufferContents(currents ? d->curr : d->volt));
 }
 
 // the host reads the shared buffers directly, so it has to wait for the encoded batch
@@ -482,8 +491,8 @@ bool GPU_Backend_Metal::SnapshotFields(const FDTD_FLOAT* &volt, const FDTD_FLOAT
 	// commit without waiting: the next timesteps are encoded into a new command buffer,
 	// which the device executes after this one
 	d->snap_cmd = d->ctx->Commit();
-	volt = static_cast<const FDTD_FLOAT*>([d->snap_volt contents]);
-	curr = static_cast<const FDTD_FLOAT*>([d->snap_curr contents]);
+	volt = static_cast<const FDTD_FLOAT*>(BufferContents(d->snap_volt));
+	curr = static_cast<const FDTD_FLOAT*>(BufferContents(d->snap_curr));
 	return true;
 }
 
@@ -517,7 +526,7 @@ bool GPU_Backend_Metal::CalcFastEnergy(const unsigned int numNodes[3], double& E
 	d->Dispatch(pso, L.nz, L.ny);
 	d->Flush();
 
-	const float* partial = static_cast<const float*>([d->energy contents]);
+	const float* partial = static_cast<const float*>(BufferContents(d->energy));
 	for (size_t k=0; k<count; ++k)
 	{
 		E_energy += partial[2*k];
@@ -529,5 +538,5 @@ bool GPU_Backend_Metal::CalcFastEnergy(const unsigned int numNodes[3], double& E
 void GPU_Backend_Metal::Download(bool currents, ArrayLib::ArrayNIJK<FDTD_FLOAT>& field)
 {
 	d->Flush();
-	CopyField([(currents ? d->curr : d->volt) contents], field.data(), 3*d->numCells*sizeof(float), field.size()*sizeof(FDTD_FLOAT));
+	CopyField(BufferContents(currents ? d->curr : d->volt), field.data(), 3*d->numCells*sizeof(float), field.size()*sizeof(FDTD_FLOAT));
 }
