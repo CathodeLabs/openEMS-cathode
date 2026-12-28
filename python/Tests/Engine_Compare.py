@@ -24,7 +24,8 @@
  their own), lumped RLC, conducting sheet, surface impedance, TF/SF, local
  absorber, steady-state and cylinder extensions, and cylindrical meshes with
  one and two multi-grid levels. Run on its own (python3 Engine_Compare.py) or by run_testsuite.py;
- without a GPU the device backend is skipped.
+ without a GPU the device backend is skipped. Set OPENEMS_GPU_REPLAY=1 on
+ a replay-capable device to require that the blocked comparisons use it.
 
  Pass criteria, per case
 
@@ -902,6 +903,14 @@ for name, case in cases:
     if 'gpu' in engines:
         backend = re.search(r'Create FDTD engine \(GPU, backend: (\w+)', logs['gpu'])
         backend = backend.group(1) if backend else None
+        if os.environ.get('OPENEMS_GPU_REPLAY') == '1':
+            # The flat run remains the control. A direct-launch fallback is not replay coverage.
+            replay = re.search(r'Engine_GPU: replayed steps (\d+) of (\d+)', logs['gpu-blocked'])
+            if name in ('excitation', 'pml', 'steady_state', 'cylinder_closed', 'coax_resonator'):
+                assert replay and 0 < int(replay[1]) <= int(replay[2]), f'FAIL [{name}]: no GPU block replay'
+                print(f'  {backend} backend replayed {replay[1]} of {replay[2]} steps')
+            elif name == 'mur':
+                assert not replay or int(replay[1]) == 0, 'FAIL [mur]: unexpected replay across a delayed boundary'
         if 'Engine_GPU: fused step' in logs['gpu']:
             gpu_fused_cases.append(name)
             tried = re.search(r'Engine_GPU: tried the fused step \d+ MC/s, the two updates \d+ MC/s', logs['gpu'])
