@@ -45,7 +45,13 @@ __global__ void cm_currents(float* __restrict__ I, const float* __restrict__ V, 
 {
 	const unsigned int z = b.z0 + blockIdx.x*blockDim.x + threadIdx.x;
 	const unsigned int y = b.y0 + blockIdx.y*blockDim.y + threadIdx.y;
+	// Map low block indices to the last voltage planes for L2 reuse on a
+	// flat sweep. Keep the order within tiles and split launches.
+#if defined(OPENEMS_HIP_AS_CUDA) || defined(__HIP_PLATFORM_NVIDIA__)
+	const unsigned int x = (b.x0==0 && b.x1==N.nx) ? b.x1-1-blockIdx.z : b.x0 + blockIdx.z;
+#else
 	const unsigned int x = b.x0 + blockIdx.z;
+#endif
 	if ((z>=b.z1) || (y>=b.y1))
 		return;
 	cm_update_currents<Index, A>(I, V, index, F, N.nx, N.ny, N.nz, x, y, z);

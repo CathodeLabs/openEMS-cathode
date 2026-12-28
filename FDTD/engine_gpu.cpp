@@ -267,7 +267,8 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 		// A cache-resident grid needs no spatial split. Replay a full processing
 		// interval (at most 16 steps) without competing with the user's overrides.
 		auto specified = [](const char* name) {const char* value = getenv(name); return value && *value;};
-		if (tiles.empty() && m_Replay && cache>0 && line*numLines[S]*numLines[M]<=cache &&
+		const bool fits = cache>0 && line*numLines[S]*numLines[M]<=cache;
+		if (tiles.empty() && m_Replay && fits &&
 		    !specified("OPENEMS_GPU_TRIAL") && !specified("OPENEMS_GPU_FUSED") && !specified("OPENEMS_GPU_CACHE"))
 		{
 			// A single startup step (e.g. a Dirac pulse) does not predict later batches.
@@ -280,7 +281,12 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 		// a tile of the full depth streams the fields once per 8 timesteps, the fused step once per timestep:
 		// with the cache known to hold one, the fused step cannot win, so neither its memory nor its trial
 		else if ((cache>0) && std::any_of(tiles.begin(), tiles.end(), [](const Tile& t) {return t.k>=8;}))
+		{
 			skipFused = "the cache holds tiles of 8 timesteps";
+			// A discrete GPU can reuse the full grid without the extra tile launches.
+			if (fits && !m_SharedMemory && !m_Replay && !specified("OPENEMS_GPU_TRIAL"))
+				why = skipFused = "the model fits the cache";
+		}
 	}
 	PrepareFused(skipFused);
 	// the flat sweep: the fused step against the two updates, unless OPENEMS_GPU_FUSED=1 asks for it
@@ -484,11 +490,11 @@ void Engine_GPU::TrialProgress(unsigned int steps)
 	if (m_TrialWarm)
 	{
 		// the first steps of a candidate are not timed (the warm-up of its kernels and caches)
-		TrialClock(false);
+		m_Backend->Synchronize();
+		m_TrialMark = WallSeconds();
 		m_TrialTime = 0;
 		m_TrialSteps = m_TrialNextSync = 0;
 		m_TrialWarm = false;
-		TrialClock(true);
 		return;
 	}
 	m_TrialSteps += steps;
@@ -508,8 +514,8 @@ void Engine_GPU::TrialProgress(unsigned int steps)
 		}
 		return;
 	}
-	TrialClock(false);
-	m_TrialSpeed[m_Trial] = m_TrialSteps/std::max(m_TrialTime, 1e-9);
+	m_TrialMark = -1;
+	m_TrialSpeed[m_Trial] = m_TrialSteps/std::max(elapsed, 1e-9);
 	++m_Trial;
 	m_TrialTime = 0;
 	m_TrialWarm = true;
@@ -517,7 +523,7 @@ void Engine_GPU::TrialProgress(unsigned int steps)
 	const int tiles = m_BlockCandidates.size();
 	if (m_Trial<(int)m_TrialSpeed.size())
 	{
-		TrialClock(true);
+		m_TrialMark = WallSeconds();
 		m_Block = (m_Trial<tiles) ? m_Trial : -1;
 		m_FlatSplit = (m_Trial==tiles+1);
 		return;
