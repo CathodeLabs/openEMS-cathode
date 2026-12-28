@@ -821,12 +821,25 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 			if (rem>=4)
 			{
 				const unsigned int avail = BlockLength(rem, rem);
-				if (avail>=4)
+				unsigned int wfSteps = 0;
+				if (m_WavefrontK >= 4)
+					wfSteps = (avail >= 4) ? avail : 0;
+				else if (m_WavefrontK == 3)
 				{
-					m_Backend->RunWavefront(numTS, avail);
-					for (unsigned int t=0; t<avail; ++t)
+					// Prefer pure K=3 even passes (6, 12, 18, ...) + 1 flat over an extra pair of K=2 passes when avail % 6 == 1
+					if (avail >= 6 && (avail % 6 == 1))
+						wfSteps = avail - 1;
+					else if (avail >= 4)
+						wfSteps = avail;
+				}
+				else
+					wfSteps = (avail / 4) * 4;
+				if (wfSteps>=4)
+				{
+					m_Backend->RunWavefront(numTS, wfSteps);
+					for (unsigned int t=0; t<wfSteps; ++t)
 						NextTimestep();
-					done += avail;
+					done += wfSteps;
 					continue;
 				}
 			}

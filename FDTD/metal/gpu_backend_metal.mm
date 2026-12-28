@@ -442,8 +442,12 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 		F.combos = (const CM_Combo*)res(src.combos);
 		F.slot = (const uint32_t*)res(src.slot);
 		F.numSlots = src.numSlots;
-		F.state = (float*)d->NewResource(src.numSlots*src.slotFloats*sizeof(float));   // zero
-		total += src.numSlots*src.slotFloats*sizeof(float);
+		const size_t stateBytes = src.numSlots*src.slotFloats*sizeof(float);
+		F.state = (float*)d->NewResource(stateBytes);   // zero
+		d->cm_state[f] = d->ctx->resources.back();
+		d->cm_state_bytes[f] = stateBytes;
+		d->cm_slot_floats[f] = src.slotFloats;
+		total += stateBytes;
 		F.poles = (const CM_Pole*)res(src.poles);
 		for (int q=0; q<5; ++q)
 			F.profile[q] = (const float*)res(src.profile[q]);
@@ -858,24 +862,61 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 	ReleaseWavefront();
 	if (!d->wf_index16 || !GPU_FieldIndex32(d->numCells))
 		return 0;
-	// Disjoint stateful wavefront (UPML/DISP) will be enabled separately; never regress stateful models here.
-	if (d->wf_has_state)
-		return 0;
 	const uint32_t nx = d->dim.nx, ny = d->dim.ny, nz = d->dim.nz;
 	if (nx < 24 || ny < 24 || nz < 24)
 		return 0;
-	// Check memory budget for secondary ping-pong field buffers
-	const size_t fbytes = 3 * d->numCells * sizeof(float);
-	const uint64_t maxWS = [d->device recommendedMaxWorkingSetSize];
-	if (maxWS > 0 && 2 * fbytes > maxWS / 2)
-		return 0;
 
-	const uint16_t* idxV = static_cast<const uint16_t*>(BufferContents(d->cm_index[0]));
-	const uint16_t* idxI = static_cast<const uint16_t*>(BufferContents(d->cm_index[1]));
 	const std::vector<CM_Combo>& cV = d->wf_combos[0];
 	const std::vector<CM_Combo>& cI = d->wf_combos[1];
 
-	// Balanced tiling along Y and Z (width <= 24, ZERO sliver tiles!)
+	// Classify combos: check if any dispersive cells exist, and ensure current slots have no DISP and V slots <= 6 floats
+	bool anyDisp = false, anyUpml = false;
+	for (const CM_Combo& cb : cV)
+		for (int c=0; c<3; ++c)
+		{
+			if (cb.cls[c] == CM_DISP) anyDisp = true;
+			else if (cb.cls[c] == CM_UPML || cb.cls[c] == CM_UPML_PROFILE) anyUpml = true;
+		}
+	for (const CM_Combo& cb : cI)
+		for (int c=0; c<3; ++c)
+		{
+			if (cb.cls[c] == CM_DISP) return 0; // magnetic dispersive materials fall back to legacy
+			else if (cb.cls[c] == CM_UPML || cb.cls[c] == CM_UPML_PROFILE) anyUpml = true;
+		}
+	if (anyDisp && d->cm_slot_floats[0] > 6)
+		return 0;
+
+	// Check memory budget for secondary ping-pong field & state buffers
+	const size_t fbytes = 3 * d->numCells * sizeof(float);
+	const size_t sbytes = d->cm_state_bytes[0] + d->cm_state_bytes[1];
+	const uint64_t maxWS = [d->device recommendedMaxWorkingSetSize];
+	if (maxWS > 0 && (2 * fbytes + sbytes) > maxWS / 2)
+		return 0;
+
+	// Wave-optimal K_max selection for Apple Silicon (32-core wave quantization + register budget!):
+	// - Dispersive: K_max = 2 (28x28 tiles, <= 30 pipeline floats -> zero spill!)
+	// - UPML: K_max = 3 (26x26 tiles, 64 TGs = 2.00 exact waves on 200^3, zero spill!)
+	// - Stateless: compare 32-core waves/step for K=3 (26x26) vs K=4 (24x24) -> picks K=3 on 200^3 (64 TGs!), K=4 on 311^3 (169 TGs!)
+	unsigned int kmax = 4;
+	if (anyDisp)
+		kmax = 2;
+	else if (anyUpml)
+		kmax = 3;
+	else
+	{
+		const uint32_t tgs3 = ((ny + 25) / 26) * ((nz + 25) / 26);
+		const uint32_t tgs4 = ((ny + 23) / 24) * ((nz + 23) / 24);
+		const double w3 = (double)((tgs3 + 31) / 32) / 3.0;
+		const double w4 = (double)((tgs4 + 31) / 32) / 4.0;
+		if (w3 <= w4 * 1.02)
+			kmax = 3;
+	}
+	const uint32_t maxTileW = 32u - 2u * kmax; // 24 for K=4, 26 for K=3, 28 for K=2
+
+	const uint16_t* idxV = static_cast<const uint16_t*>(BufferContents(d->cm_index[0]));
+	const uint16_t* idxI = static_cast<const uint16_t*>(BufferContents(d->cm_index[1]));
+
+	// Balanced tiling along Y and Z (width <= maxTileW, ZERO sliver tiles!)
 	auto balancedBorders = [](uint32_t N, uint32_t maxW) {
 		const uint32_t cnt = (N + maxW - 1) / maxW;
 		std::vector<uint32_t> b;
@@ -884,65 +925,82 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 			b.push_back((uint32_t)(((uint64_t)i * N) / cnt));
 		return b;
 	};
-	const uint32_t xChunk = (nx <= 128) ? 32u : nx;
-	const std::vector<uint32_t> bx = balancedBorders(nx, xChunk);
-	const std::vector<uint32_t> by = balancedBorders(ny, 24u);
-	const std::vector<uint32_t> bz = balancedBorders(nz, 24u);
-	const uint32_t nbx = (uint32_t)bx.size() - 1;
+
+	// Detect X-PML shell thickness on interior YZ line (ny/2, nz/2) so interior YZ tiles split X at [0, pmlLo), [pmlLo, pmlHi), [pmlHi, nx)
+	// and run the huge stateless interior [pmlLo, pmlHi) in pure zero-index wf_uniform!
+	uint32_t xPmlLo = 0, xPmlHi = nx;
+	if (anyUpml && nx >= 40)
+	{
+		const size_t yMid = ny / 2, zMid = nz / 2;
+		auto hasStateX = [&](uint32_t x) {
+			const size_t idx = ((size_t)x * ny + yMid) * nz + zMid;
+			return (cV[idxV[idx]].state & CM_STATE) || (cI[idxI[idx]].state & CM_STATE);
+		};
+		uint32_t lo = 0;
+		while (lo < 24 && lo < nx / 4 && hasStateX(lo)) ++lo;
+		if (lo > 0) xPmlLo = std::min(nx / 3, lo + kmax);
+		uint32_t hi = nx;
+		while (hi > nx - 24 && hi > (3 * nx) / 4 && hasStateX(hi - 1)) --hi;
+		if (hi < nx && hi > xPmlLo + 2 * kmax) xPmlHi = std::max(xPmlLo, hi - kmax);
+	}
+
+	const uint32_t xChunk = (!d->wf_has_state && nx <= 128) ? 32u : nx;
+	const std::vector<uint32_t> by = balancedBorders(ny, maxTileW);
+	const std::vector<uint32_t> bz = balancedBorders(nz, maxTileW);
 	const uint32_t nby = (uint32_t)by.size() - 1;
 	const uint32_t nbz = (uint32_t)bz.size() - 1;
 
 	// Build g_axes_uniform with exact outer-face PEC/PMC zeroing baked into the 1D mesh factors!
-	// Reference interior lossless combo taken at domain center.
 	std::vector<float> gUniform = d->wf_g_axes;
 	float refMV[3] = {0, 0, 0}, refMI[3] = {0, 0, 0};
 	bool hasRefUniform = false;
+	uint16_t refIdV = 0, refIdI = 0;
 	{
 		const size_t mid = ((size_t)(nx/2) * ny + (ny/2)) * nz + (nz/2);
-		const CM_Combo& rv = cV[idxV[mid]];
-		const CM_Combo& ri = cI[idxI[mid]];
+		refIdV = idxV[mid]; refIdI = idxI[mid];
+		const CM_Combo& rv = cV[refIdV];
+		const CM_Combo& ri = cI[refIdI];
 		if ((rv.state & CM_LOSSLESS3) && (ri.state & CM_LOSSLESS3))
 		{
 			hasRefUniform = true;
 			for (int c=0; c<3; ++c) { refMV[c] = rv.m[c]; refMI[c] = ri.m[c]; }
-			// Detect outer face zero/scale on each of the 6 faces for V (field=0) and I (field=1)
-			// Packed layout in gUniform: gxv(3*nx), gyv(3*ny), gzv(3*nz), gxi(3*nx), gyi(3*ny), gzi(3*nz)
-			float* gxv = gUniform.data();
-			float* gyv = gxv + 3 * nx;
-			float* gzv = gyv + 3 * ny;
-			float* gxi = gzv + 3 * nz;
-			float* gyi = gxi + 3 * nx;
-			float* gzi = gyi + 3 * ny;
-			auto detectFaceScale = [&](bool isI, int axis, uint32_t plane, int comp) -> float {
-				const uint16_t* idx = isI ? idxI : idxV;
-				const std::vector<CM_Combo>& cb = isI ? cI : cV;
-				const float rm = isI ? refMI[comp] : refMV[comp];
-				// Sample an interior point on this face
-				uint32_t sx = (axis == 0) ? plane : nx / 2;
-				uint32_t sy = (axis == 1) ? plane : ny / 2;
-				uint32_t sz = (axis == 2) ? plane : nz / 2;
-				const CM_Combo& sample = cb[idx[((size_t)sx * ny + sy) * nz + sz]];
-				const uint8_t cls = sample.cls[comp];
-				if (cls == CM_ZERO || cls == CM_SKIP)
-					return 0.0f;
-				if (cls == CM_LOSSLESS && rm != 0.0f)
-					return (sample.m[comp] == rm) ? 1.0f : (sample.m[comp] / rm);
-				return 1.0f;
-			};
-			for (int c=0; c<3; ++c)
+			if (!d->wf_has_state)
 			{
-				gxv[c*nx + 0]      *= detectFaceScale(false, 0, 0,    c);
-				gxv[c*nx + nx - 1] *= detectFaceScale(false, 0, nx-1, c);
-				gyv[c*ny + 0]      *= detectFaceScale(false, 1, 0,    c);
-				gyv[c*ny + ny - 1] *= detectFaceScale(false, 1, ny-1, c);
-				gzv[c*nz + 0]      *= detectFaceScale(false, 2, 0,    c);
-				gzv[c*nz + nz - 1] *= detectFaceScale(false, 2, nz-1, c);
-				gxi[c*nx + 0]      *= detectFaceScale(true,  0, 0,    c);
-				gxi[c*nx + nx - 2] *= detectFaceScale(true,  0, nx-2, c);
-				gyi[c*ny + 0]      *= detectFaceScale(true,  1, 0,    c);
-				gyi[c*ny + ny - 2] *= detectFaceScale(true,  1, ny-2, c);
-				gzi[c*nz + 0]      *= detectFaceScale(true,  2, 0,    c);
-				gzi[c*nz + nz - 2] *= detectFaceScale(true,  2, nz-2, c);
+				float* gxv = gUniform.data();
+				float* gyv = gxv + 3 * nx;
+				float* gzv = gyv + 3 * ny;
+				float* gxi = gzv + 3 * nz;
+				float* gyi = gxi + 3 * nx;
+				float* gzi = gyi + 3 * ny;
+				auto detectFaceScale = [&](bool isI, int axis, uint32_t plane, int comp) -> float {
+					const uint16_t* idx = isI ? idxI : idxV;
+					const std::vector<CM_Combo>& cb = isI ? cI : cV;
+					const float rm = isI ? refMI[comp] : refMV[comp];
+					uint32_t sx = (axis == 0) ? plane : nx / 2;
+					uint32_t sy = (axis == 1) ? plane : ny / 2;
+					uint32_t sz = (axis == 2) ? plane : nz / 2;
+					const CM_Combo& sample = cb[idx[((size_t)sx * ny + sy) * nz + sz]];
+					const uint8_t cls = sample.cls[comp];
+					if (cls == CM_ZERO || cls == CM_SKIP) return 0.0f;
+					if (cls == CM_LOSSLESS && rm != 0.0f)
+						return (sample.m[comp] == rm) ? 1.0f : (sample.m[comp] / rm);
+					return 1.0f;
+				};
+				for (int c=0; c<3; ++c)
+				{
+					gxv[c*nx + 0]      *= detectFaceScale(false, 0, 0,    c);
+					gxv[c*nx + nx - 1] *= detectFaceScale(false, 0, nx-1, c);
+					gyv[c*ny + 0]      *= detectFaceScale(false, 1, 0,    c);
+					gyv[c*ny + ny - 1] *= detectFaceScale(false, 1, ny-1, c);
+					gzv[c*nz + 0]      *= detectFaceScale(false, 2, 0,    c);
+					gzv[c*nz + nz - 1] *= detectFaceScale(false, 2, nz-1, c);
+					gxi[c*nx + 0]      *= detectFaceScale(true,  0, 0,    c);
+					gxi[c*nx + nx - 2] *= detectFaceScale(true,  0, nx-2, c);
+					gyi[c*ny + 0]      *= detectFaceScale(true,  1, 0,    c);
+					gyi[c*ny + ny - 2] *= detectFaceScale(true,  1, ny-2, c);
+					gzi[c*nz + 0]      *= detectFaceScale(true,  2, 0,    c);
+					gzi[c*nz + nz - 2] *= detectFaceScale(true,  2, nz-2, c);
+				}
 			}
 		}
 	}
@@ -977,82 +1035,118 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 		return true;
 	};
 
-	std::vector<WF_Tile> uniformTiles, branchlessTiles, branchlessExcTiles;
+	// Precompute per-combo flags (0 = stateless, 1 = upml, 2 = disp)
+	std::vector<uint8_t> cFlagV(cV.size(), 0), cFlagI(cI.size(), 0);
+	for (size_t i=0; i<cV.size(); ++i)
+		for (int c=0; c<3; ++c)
+		{
+			if (cV[i].cls[c] == CM_DISP) cFlagV[i] |= 2;
+			else if (cV[i].cls[c] == CM_UPML || cV[i].cls[c] == CM_UPML_PROFILE) cFlagV[i] |= 1;
+		}
+	for (size_t i=0; i<cI.size(); ++i)
+		for (int c=0; c<3; ++c)
+			if (cI[i].cls[c] == CM_UPML || cI[i].cls[c] == CM_UPML_PROFILE) cFlagI[i] |= 1;
+
+	std::vector<WF_Tile> uniformTiles, branchlessTiles, branchlessExcTiles, upmlTiles, dispTiles;
+	auto classifyAndAdd = [&](uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, uint32_t z0, uint32_t z1) {
+		WF_Tile tile = {x0, x1, y0, y1, z0, z1, 0, 0, 0, 0, 0, 0, 0, 0};
+		const uint32_t lx0 = (x0 >= kmax) ? x0 - kmax : 0, lx1 = std::min(nx, x1 + kmax);
+		const uint32_t ly0 = (y0 >= kmax) ? y0 - kmax : 0, ly1 = std::min(ny, y1 + kmax);
+		const uint32_t lz0 = (z0 >= kmax) ? z0 - kmax : 0, lz1 = std::min(nz, z1 + kmax);
+		for (const GPU_WavefrontExcite& e : excites)
+			if (e.x >= lx0 && e.x < lx1 && e.y >= ly0 && e.y < ly1 && e.z >= lz0 && e.z < lz1)
+			{ tile.has_exc |= 1u; break; }
+		for (const GPU_WavefrontProbe& p : probes)
+			if (p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1 && p.z >= z0 && p.z < z1)
+			{ tile.has_exc |= 2u; break; }
+
+		uint8_t stateMask = 0;
+		bool isUniform = (tile.has_exc == 0) && hasRefUniform;
+		for (uint32_t x=lx0; x<lx1; ++x)
+		{
+			const bool xBnd = (x == 0 || x >= nx - 2);
+			for (uint32_t y=ly0; y<ly1; ++y)
+			{
+				const bool xyBnd = xBnd || (y == 0 || y >= ny - 2);
+				const size_t base = ((size_t)x * ny + y) * nz;
+				for (uint32_t z=lz0; z<lz1; ++z)
+				{
+					const uint16_t iv = idxV[base + z], ii = idxI[base + z];
+					stateMask |= cFlagV[iv] | cFlagI[ii];
+					if (isUniform)
+					{
+						if (stateMask)
+							isUniform = false;
+						else if (!xyBnd && z > 0 && z < nz - 2)
+						{
+							if (iv != refIdV || ii != refIdI) isUniform = false;
+						}
+						else
+						{
+							if (!checkFaceExact(false, x, y, z, cV[iv])) isUniform = false;
+							else if (x < nx - 1 && y < ny - 1 && z < nz - 1 && !checkFaceExact(true, x, y, z, cI[ii]))
+								isUniform = false;
+						}
+					}
+				}
+			}
+		}
+		if (stateMask & 2)
+			dispTiles.push_back(tile);
+		else if (stateMask & 1)
+			upmlTiles.push_back(tile);
+		else if (isUniform)
+		{
+			tile.mv0 = refMV[0]; tile.mv1 = refMV[1]; tile.mv2 = refMV[2];
+			tile.mi0 = refMI[0]; tile.mi1 = refMI[1]; tile.mi2 = refMI[2];
+			uniformTiles.push_back(tile);
+		}
+		else if (tile.has_exc)
+			branchlessExcTiles.push_back(tile);
+		else
+			branchlessTiles.push_back(tile);
+	};
+
+	const std::vector<uint32_t> bxPlain = balancedBorders(nx, xChunk);
 	for (uint32_t iy=0; iy<nby; ++iy)
 	{
 		const uint32_t y0 = by[iy], y1 = by[iy+1];
 		for (uint32_t iz=0; iz<nbz; ++iz)
 		{
 			const uint32_t z0 = bz[iz], z1 = bz[iz+1];
-			for (uint32_t ix=0; ix<nbx; ++ix)
+			// If UPML shell exists along X, check if the interior X-span [xPmlLo, xPmlHi) is stateless on this YZ tile;
+			// if so, split X into [0, xPmlLo), [xPmlLo, xPmlHi), [xPmlHi, nx) so the interior runs pure wf_uniform!
+			bool splitXForPml = false;
+			if (anyUpml && (xPmlLo > 0 || xPmlHi < nx) && (xPmlHi > xPmlLo + 2 * kmax))
 			{
-				const uint32_t x0 = bx[ix], x1 = bx[ix+1];
-				WF_Tile tile = {x0, x1, y0, y1, z0, z1, 0, 0, 0, 0, 0, 0, 0, 0};
-				const uint32_t lx0 = (x0 >= 4) ? x0 - 4 : 0, lx1 = std::min(nx, x1 + 4);
-				const uint32_t ly0 = (y0 >= 4) ? y0 - 4 : 0, ly1 = std::min(ny, y1 + 4);
-				const uint32_t lz0 = (z0 >= 4) ? z0 - 4 : 0, lz1 = std::min(nz, z1 + 4);
-				for (const GPU_WavefrontExcite& e : excites)
-					if (e.x >= lx0 && e.x < lx1 && e.y >= ly0 && e.y < ly1 && e.z >= lz0 && e.z < lz1)
-					{ tile.has_exc |= 1u; break; }
-				for (const GPU_WavefrontProbe& p : probes)
-					if (p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1 && p.z >= z0 && p.z < z1)
-					{ tile.has_exc |= 2u; break; }
-
-				bool isUniform = (tile.has_exc == 0) && hasRefUniform;
-				if (isUniform)
+				const uint32_t ly0 = (y0 >= kmax) ? y0 - kmax : 0, ly1 = std::min(ny, y1 + kmax);
+				const uint32_t lz0 = (z0 >= kmax) ? z0 - kmax : 0, lz1 = std::min(nz, z1 + kmax);
+				// Quick check at middle X slice: if y/z halo has no UPML/DISP, splitting X unlocks pure stateless interior!
+				const uint32_t xm = (xPmlLo + xPmlHi) / 2;
+				bool yzStateful = false;
+				for (uint32_t y=ly0; y<ly1 && !yzStateful; ++y)
 				{
-					// Fast exact check over load box: interior uses direct combo equality, outer faces use checkFaceExact
-					const size_t mid = ((size_t)(nx/2) * ny + (ny/2)) * nz + (nz/2);
-					const uint16_t refIdV = idxV[mid], refIdI = idxI[mid];
-					for (uint32_t x=lx0; x<lx1 && isUniform; ++x)
-					{
-						const bool xBnd = (x == 0 || x >= nx - 2);
-						for (uint32_t y=ly0; y<ly1 && isUniform; ++y)
-						{
-							const bool xyBnd = xBnd || (y == 0 || y >= ny - 2);
-							const size_t base = ((size_t)x * ny + y) * nz;
-							for (uint32_t z=lz0; z<lz1; ++z)
-							{
-								const uint16_t iv = idxV[base + z], ii = idxI[base + z];
-								if (!xyBnd && z > 0 && z < nz - 2)
-								{
-									if (iv != refIdV || ii != refIdI) { isUniform = false; break; }
-								}
-								else
-								{
-									if (!checkFaceExact(false, x, y, z, cV[iv])) { isUniform = false; break; }
-									if (x < nx - 1 && y < ny - 1 && z < nz - 1 && !checkFaceExact(true, x, y, z, cI[ii]))
-									{ isUniform = false; break; }
-								}
-							}
-						}
-					}
-					if (isUniform)
-					{
-						tile.mv0 = refMV[0]; tile.mv1 = refMV[1]; tile.mv2 = refMV[2];
-						tile.mi0 = refMI[0]; tile.mi1 = refMI[1]; tile.mi2 = refMI[2];
-					}
-					else if (g_settings.GetVerboseLevel() > 1)
-					{
-						// Debug first mismatch once
-						static bool printed = false;
-						if (!printed) {
-							printed = true;
-							std::cout << "wf_uniform mismatch on tile [" << x0 << "," << x1 << ")x[" << y0 << "," << y1 << ")x[" << z0 << "," << z1 << ")" << std::endl;
-						}
-					}
+					const size_t base = ((size_t)xm * ny + y) * nz;
+					for (uint32_t z=lz0; z<lz1; ++z)
+						if (cFlagV[idxV[base + z]] || cFlagI[idxI[base + z]]) { yzStateful = true; break; }
 				}
-				if (isUniform)
-					uniformTiles.push_back(tile);
-				else if (tile.has_exc)
-					branchlessExcTiles.push_back(tile);
-				else
-					branchlessTiles.push_back(tile);
+				splitXForPml = !yzStateful;
+			}
+			if (splitXForPml)
+			{
+				if (xPmlLo > 0) classifyAndAdd(0, xPmlLo, y0, y1, z0, z1);
+				classifyAndAdd(xPmlLo, xPmlHi, y0, y1, z0, z1);
+				if (xPmlHi < nx) classifyAndAdd(xPmlHi, nx, y0, y1, z0, z1);
+			}
+			else
+			{
+				for (size_t ix=0; ix + 1 < bxPlain.size(); ++ix)
+					classifyAndAdd(bxPlain[ix], bxPlain[ix+1], y0, y1, z0, z1);
 			}
 		}
 	}
 
-	// Allocate secondary ping-pong fields (Private storage: fastest GPU memory on Apple Silicon!)
+	// Allocate secondary ping-pong fields & state buffers (Private storage!)
 	Impl::Wavefront& wf = d->wf;
 	wf.volt2 = [d->device newBufferWithLength:fbytes options:MTLResourceStorageModePrivate];
 	wf.curr2 = wf.volt2 ? [d->device newBufferWithLength:fbytes options:MTLResourceStorageModePrivate] : nil;
@@ -1060,6 +1154,16 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 	{
 		ReleaseWavefront();
 		return 0;
+	}
+	if (d->cm_state_bytes[0] > 0)
+	{
+		wf.stateV2 = [d->device newBufferWithLength:d->cm_state_bytes[0] options:MTLResourceStorageModePrivate];
+		if (!wf.stateV2) { ReleaseWavefront(); return 0; }
+	}
+	if (d->cm_state_bytes[1] > 0)
+	{
+		wf.stateI2 = [d->device newBufferWithLength:d->cm_state_bytes[1] options:MTLResourceStorageModePrivate];
+		if (!wf.stateI2) { ReleaseWavefront(); return 0; }
 	}
 	wf.g_axes = d->NewBuffer(d->wf_g_axes.size() * sizeof(float), d->wf_g_axes.data());
 	wf.g_axes_uniform = d->NewBuffer(gUniform.size() * sizeof(float), gUniform.data());
@@ -1071,12 +1175,18 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 	wf.num_uniform = (uint32_t)uniformTiles.size();
 	wf.num_branchless = (uint32_t)branchlessTiles.size();
 	wf.num_branchless_exc = (uint32_t)branchlessExcTiles.size();
+	wf.num_upml = (uint32_t)upmlTiles.size();
+	wf.num_disp = (uint32_t)dispTiles.size();
 	if (wf.num_uniform)
 		wf.uniform_tiles = d->NewBuffer(uniformTiles.size() * sizeof(WF_Tile), uniformTiles.data());
 	if (wf.num_branchless)
 		wf.branchless_tiles = d->NewBuffer(branchlessTiles.size() * sizeof(WF_Tile), branchlessTiles.data());
 	if (wf.num_branchless_exc)
 		wf.branchless_exc_tiles = d->NewBuffer(branchlessExcTiles.size() * sizeof(WF_Tile), branchlessExcTiles.data());
+	if (wf.num_upml)
+		wf.upml_tiles = d->NewBuffer(upmlTiles.size() * sizeof(WF_Tile), upmlTiles.data());
+	if (wf.num_disp)
+		wf.disp_tiles = d->NewBuffer(dispTiles.size() * sizeof(WF_Tile), dispTiles.data());
 
 	std::vector<WF_Excite> wExc;
 	wExc.reserve(excites.size());
@@ -1093,17 +1203,20 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 	wf.probes_buf = d->NewBuffer(std::max<size_t>(wPr.size(), 1) * sizeof(WF_Probe), wPr.empty() ? NULL : wPr.data());
 
 	// Pre-warm only the needed wavefront pipelines once
-	if (wf.num_uniform) { d->Pipeline("wf_uniform_k4"); d->Pipeline("wf_uniform_k3"); d->Pipeline("wf_uniform_k2"); }
-	if (wf.num_branchless) { d->Pipeline("wf_branchless_k4"); d->Pipeline("wf_branchless_k3"); d->Pipeline("wf_branchless_k2"); }
-	if (wf.num_branchless_exc) { d->Pipeline("wf_branchless_exc_k4"); d->Pipeline("wf_branchless_exc_k3"); d->Pipeline("wf_branchless_exc_k2"); }
+	if (wf.num_uniform) { d->Pipeline("wf_uniform_k2"); if (kmax>=3) d->Pipeline("wf_uniform_k3"); if (kmax>=4) d->Pipeline("wf_uniform_k4"); }
+	if (wf.num_branchless) { d->Pipeline("wf_branchless_k2"); if (kmax>=3) d->Pipeline("wf_branchless_k3"); if (kmax>=4) d->Pipeline("wf_branchless_k4"); }
+	if (wf.num_branchless_exc) { d->Pipeline("wf_branchless_exc_k2"); if (kmax>=3) d->Pipeline("wf_branchless_exc_k3"); if (kmax>=4) d->Pipeline("wf_branchless_exc_k4"); }
+	if (wf.num_upml) { d->Pipeline("wf_upml_k2"); if (kmax>=3) d->Pipeline("wf_upml_k3"); }
+	if (wf.num_disp) { d->Pipeline("wf_disp_k2"); }
 
 	wf.active = true;
 	wf.index16 = true;
-	wf.hasState = false;
+	wf.hasState = (wf.num_upml > 0 || wf.num_disp > 0);
+	wf.kmax = kmax;
 	if (g_settings.GetVerboseLevel()>0)
-		std::cout << "GPU_Backend_Metal: wavefront K=2..4 (" << wf.num_uniform << " uniform, " << wf.num_branchless
-		          << " branchless, " << wf.num_branchless_exc << " exc tiles)" << std::endl;
-	return 4;
+		std::cout << "GPU_Backend_Metal: wavefront K<=" << kmax << " (" << wf.num_uniform << " uniform, " << wf.num_branchless
+		          << " branchless, " << wf.num_branchless_exc << " exc, " << wf.num_upml << " upml, " << wf.num_disp << " disp tiles)" << std::endl;
+	return kmax;
 }
 
 void GPU_Backend_Metal::RunWavefront(unsigned int ts, unsigned int steps)
@@ -1112,24 +1225,29 @@ void GPU_Backend_Metal::RunWavefront(unsigned int ts, unsigned int steps)
 	if (!wf.active || steps < 4)
 		throw std::logic_error("GPU_Backend_Metal::RunWavefront: invalid wavefront call");
 
-	// Decompose ANY steps >= 4 into an EVEN number of launches of K in {4, 3, 2}:
-	// even launch count guarantees final fields land directly in (d->volt, d->curr) with ZERO blits!
-	const unsigned int M = 2 * ((steps + 7) / 8);
+	// Decompose steps into an EVEN number of launches of K in [2, wf.kmax]:
+	// even launch count guarantees final fields AND state buffers land directly in primary buffers with ZERO blits!
+	const unsigned int kmax = wf.kmax;
+	const unsigned int M = 2 * ((steps + 2 * kmax - 1) / (2 * kmax));
+	if (2u * M > steps)
+		throw std::logic_error("GPU_Backend_Metal::RunWavefront: cannot decompose steps into even wavefront passes");
 	std::vector<unsigned int> plan(M, 2u);
 	unsigned int rem = steps - 2u * M;
 	for (unsigned int i = 0; i < M && rem > 0; ++i)
 	{
-		const unsigned int add = std::min(2u, rem);
+		const unsigned int add = std::min(kmax - 2u, rem);
 		plan[i] += add;
 		rem -= add;
 	}
 
-	id<MTLComputePipelineState> psoUni[5]   = {nil, nil, wf.num_uniform ? d->Pipeline("wf_uniform_k2") : nil, wf.num_uniform ? d->Pipeline("wf_uniform_k3") : nil, wf.num_uniform ? d->Pipeline("wf_uniform_k4") : nil};
-	id<MTLComputePipelineState> psoBr[5]    = {nil, nil, wf.num_branchless ? d->Pipeline("wf_branchless_k2") : nil, wf.num_branchless ? d->Pipeline("wf_branchless_k3") : nil, wf.num_branchless ? d->Pipeline("wf_branchless_k4") : nil};
-	id<MTLComputePipelineState> psoBrExc[5] = {nil, nil, wf.num_branchless_exc ? d->Pipeline("wf_branchless_exc_k2") : nil, wf.num_branchless_exc ? d->Pipeline("wf_branchless_exc_k3") : nil, wf.num_branchless_exc ? d->Pipeline("wf_branchless_exc_k4") : nil};
+	id<MTLComputePipelineState> psoUni[5]   = {nil, nil, wf.num_uniform ? d->Pipeline("wf_uniform_k2") : nil, (wf.num_uniform && kmax>=3) ? d->Pipeline("wf_uniform_k3") : nil, (wf.num_uniform && kmax>=4) ? d->Pipeline("wf_uniform_k4") : nil};
+	id<MTLComputePipelineState> psoBr[5]    = {nil, nil, wf.num_branchless ? d->Pipeline("wf_branchless_k2") : nil, (wf.num_branchless && kmax>=3) ? d->Pipeline("wf_branchless_k3") : nil, (wf.num_branchless && kmax>=4) ? d->Pipeline("wf_branchless_k4") : nil};
+	id<MTLComputePipelineState> psoBrExc[5] = {nil, nil, wf.num_branchless_exc ? d->Pipeline("wf_branchless_exc_k2") : nil, (wf.num_branchless_exc && kmax>=3) ? d->Pipeline("wf_branchless_exc_k3") : nil, (wf.num_branchless_exc && kmax>=4) ? d->Pipeline("wf_branchless_exc_k4") : nil};
+	id<MTLComputePipelineState> psoUpml[5]  = {nil, nil, wf.num_upml ? d->Pipeline("wf_upml_k2") : nil, (wf.num_upml && kmax>=3) ? d->Pipeline("wf_upml_k3") : nil, nil};
+	id<MTLComputePipelineState> psoDisp     = wf.num_disp ? d->Pipeline("wf_disp_k2") : nil;
 
-	// Use a concurrent compute encoder so disjoint uniform/branchless/exc tiles execute in parallel
-	// on all GPU cores, with a lightweight buffer memory barrier only between time-step passes!
+	// Use a concurrent compute encoder so all disjoint tiers run in parallel across all GPU cores,
+	// with a single lightweight buffer memory barrier between time-step passes!
 	@autoreleasepool
 	{
 		if (d->ctx->enc)
@@ -1153,6 +1271,11 @@ void GPU_Backend_Metal::RunWavefront(unsigned int ts, unsigned int steps)
 		}
 
 		id<MTLBuffer> va = d->volt, ia = d->curr, vb = wf.volt2, ib = wf.curr2;
+		id<MTLBuffer> sva = d->cm_state[0], sia = d->cm_state[1];
+		id<MTLBuffer> svb = wf.stateV2 ? wf.stateV2 : d->cm_state[0];
+		id<MTLBuffer> sib = wf.stateI2 ? wf.stateI2 : d->cm_state[1];
+		const uint32_t sfV = d->cm_slot_floats[0];
+
 		unsigned int off = 0;
 		for (size_t pi = 0; pi < plan.size(); ++pi)
 		{
@@ -1204,11 +1327,56 @@ void GPU_Backend_Metal::RunWavefront(unsigned int ts, unsigned int steps)
 				[enc setBuffer:wf.probes_buf offset:0 atIndex:12];
 				[enc dispatchThreadgroups:MTLSizeMake(wf.num_branchless_exc, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
 			}
+			if (wf.num_upml)
+			{
+				[enc setComputePipelineState:psoUpml[k]];
+				[enc setBuffer:va offset:0 atIndex:0];
+				[enc setBuffer:ia offset:0 atIndex:1];
+				[enc setBuffer:vb offset:0 atIndex:2];
+				[enc setBuffer:ib offset:0 atIndex:3];
+				[enc setBytes:&P length:sizeof(P) atIndex:4];
+				[enc setBuffer:wf.upml_tiles offset:0 atIndex:5];
+				[enc setBuffer:d->cm_index[0] offset:0 atIndex:6];
+				[enc setBuffer:d->cm_index[1] offset:0 atIndex:7];
+				[enc setBytes:&d->cm_field[0] length:sizeof(CM_Field) atIndex:8];
+				[enc setBytes:&d->cm_field[1] length:sizeof(CM_Field) atIndex:9];
+				[enc setBuffer:sva offset:0 atIndex:10];
+				[enc setBuffer:sia offset:0 atIndex:11];
+				[enc setBuffer:svb offset:0 atIndex:12];
+				[enc setBuffer:sib offset:0 atIndex:13];
+				[enc setBuffer:wf.excites_buf offset:0 atIndex:14];
+				[enc setBuffer:wf.probes_buf offset:0 atIndex:15];
+				[enc dispatchThreadgroups:MTLSizeMake(wf.num_upml, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+			}
+			if (wf.num_disp)
+			{
+				[enc setComputePipelineState:psoDisp];
+				[enc setBuffer:va offset:0 atIndex:0];
+				[enc setBuffer:ia offset:0 atIndex:1];
+				[enc setBuffer:vb offset:0 atIndex:2];
+				[enc setBuffer:ib offset:0 atIndex:3];
+				[enc setBytes:&P length:sizeof(P) atIndex:4];
+				[enc setBuffer:wf.disp_tiles offset:0 atIndex:5];
+				[enc setBuffer:d->cm_index[0] offset:0 atIndex:6];
+				[enc setBuffer:d->cm_index[1] offset:0 atIndex:7];
+				[enc setBytes:&d->cm_field[0] length:sizeof(CM_Field) atIndex:8];
+				[enc setBytes:&d->cm_field[1] length:sizeof(CM_Field) atIndex:9];
+				[enc setBuffer:sva offset:0 atIndex:10];
+				[enc setBuffer:sia offset:0 atIndex:11];
+				[enc setBuffer:svb offset:0 atIndex:12];
+				[enc setBuffer:sib offset:0 atIndex:13];
+				[enc setBuffer:wf.excites_buf offset:0 atIndex:14];
+				[enc setBuffer:wf.probes_buf offset:0 atIndex:15];
+				[enc setBytes:&sfV length:sizeof(sfV) atIndex:16];
+				[enc dispatchThreadgroups:MTLSizeMake(wf.num_disp, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+			}
 			if (pi + 1 < plan.size())
 				[enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 			off += k;
 			std::swap(va, vb);
 			std::swap(ia, ib);
+			std::swap(sva, svb);
+			std::swap(sia, sib);
 		}
 		[enc endEncoding];
 	}

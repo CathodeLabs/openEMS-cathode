@@ -86,6 +86,9 @@ struct GPU_Backend_Metal::Impl
 	//! The main updates on the cell model (see Init()): per field the node index (16 or 32 bit) and the kernel arguments
 	id<MTLComputePipelineState> update[2];
 	id<MTLBuffer> cm_index[2];
+	id<MTLBuffer> cm_state[2];
+	size_t cm_state_bytes[2] = {0, 0};
+	unsigned int cm_slot_floats[2] = {0, 0};
 	CM_Field cm_field[2];
 
 	id<MTLBuffer> energy;           //!< per-line energy sums, see GPU_Backend_Metal::CalcFastEnergy()
@@ -116,39 +119,32 @@ struct GPU_Backend_Metal::Impl
 	};
 	std::vector<FieldDFT> field_dfts;
 
-	//! Multi-step 2.5D wavefront temporal blocking (K = 4)
+	//! Multi-step 2.5D wavefront temporal blocking (K = 2..4, disjoint stateless + UPML + dispersive)
 	struct Wavefront
 	{
 		bool active = false;
 		bool index16 = false;
 		bool hasState = false;
+		unsigned int kmax = 4;
 		id<MTLBuffer> volt2, curr2;           //!< ping-pong secondary fields (Private storage!)
+		id<MTLBuffer> stateV2, stateI2;       //!< ping-pong secondary UPML/dispersive state (Private storage!)
 		id<MTLBuffer> g_axes;                 //!< packed 1D gx/gy/gz for V and I
 		id<MTLBuffer> g_axes_uniform;         //!< g_axes with 6 outer PEC/PMC face zeroing baked in for wf_uniform
 		id<MTLBuffer> combosV, combosI;       //!< WF_BranchlessCombo tables
 		id<MTLBuffer> uniform_tiles;
 		id<MTLBuffer> branchless_tiles;
 		id<MTLBuffer> branchless_exc_tiles;
+		id<MTLBuffer> upml_tiles;
+		id<MTLBuffer> disp_tiles;
 		uint32_t num_uniform = 0;
 		uint32_t num_branchless = 0;
 		uint32_t num_branchless_exc = 0;
+		uint32_t num_upml = 0;
+		uint32_t num_disp = 0;
 		id<MTLBuffer> excites_buf;
 		id<MTLBuffer> probes_buf;
 		uint32_t num_exc = 0;
 		uint32_t num_probes = 0;
-		// Hybrid Step B (stateful bricks)
-		id<MTLBuffer> v_bricks[4];
-		id<MTLBuffer> i_bricks[4];
-		uint32_t num_v_bricks[4] = {0, 0, 0, 0};
-		uint32_t num_i_bricks[4] = {0, 0, 0, 0};
-		id<MTLBuffer> copy_bricks;
-		uint32_t num_copy_bricks = 0;
-		id<MTLBuffer> b_v_excites[4];
-		id<MTLBuffer> b_i_excites[4];
-		uint32_t num_b_v_exc[4] = {0, 0, 0, 0};
-		uint32_t num_b_i_exc[4] = {0, 0, 0, 0};
-		id<MTLBuffer> b_probes;
-		uint32_t num_b_probes = 0;
 	};
 	Wavefront wf;
 	// Lightweight host copies kept from Init() for PrepareWavefront() classification
