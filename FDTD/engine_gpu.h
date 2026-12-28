@@ -98,9 +98,10 @@ public:
 	  switches blocking off, =k:W[,k:W...] runs those tiles (W x W lines along x
 	  and y, whole planes where y cannot be cut), tried against each
 	  other and the flat sweep only with OPENEMS_GPU_TRIAL (Engine_TilesFromEnv(),
-	  as OPENEMS_CPU_TBLOCK).
+	  as OPENEMS_CPU_TBLOCK). With OPENEMS_GPU_REPLAY=1, a cache-resident
+	  model with no spatial tiles can replay one full-domain block per batch.
 	  */
-	void PrepareBlocking();
+	void PrepareBlocking(unsigned int batch=0);
 	//! Start the trials of PrepareBlocking() with the first candidate
 	void StartTrials();
 	//! The steps of the next block, up to \a left: until an extension needs a flat step (as Engine_ThreadPool::BlockLength())

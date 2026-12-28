@@ -191,6 +191,8 @@ protected:
 
 	virtual void SortExtensionByPriority();
 
+	//! Initialize the fields and extensions, borrowing device storage when supplied.
+	void InitWithFields(FDTD_FLOAT* volt, FDTD_FLOAT* curr);
 	virtual void InitExtensions();
 	virtual void ClearExtensions();
 	std::vector<Engine_Extension*> m_Eng_exts;

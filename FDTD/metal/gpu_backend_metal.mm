@@ -99,8 +99,8 @@ id<MTLComputeCommandEncoder> Metal_Context::Encoder()
 		cmd = [queue commandBuffer];
 		if (!cmd)
 			throw std::runtime_error("GPU_Backend_Metal: command buffer allocation failed");
-		// concurrent dispatch with explicit barriers, see GPU_Backend_Metal::Impl::Dispatch()
-		enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+		// Each half step reads the previous one's results, in dispatch order.
+		enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
 		if (!enc)
 		{
 			cmd = nil;
@@ -155,9 +155,10 @@ id<MTLBuffer> GPU_Backend_Metal::Impl::NewBuffer(size_t bytes, const void* data)
 	id<MTLBuffer> buf = [device newBufferWithLength:std::max(bytes, (size_t)4) options:MTLResourceStorageModeShared];
 	if (!buf)
 		throw std::runtime_error("GPU_Backend_Metal: buffer allocation failed");
-	std::memset(BufferContents(buf), 0, [buf length]);
 	if (data && bytes)
 		std::memcpy(BufferContents(buf), data, bytes);
+	else
+		std::memset(BufferContents(buf), 0, [buf length]);
 	return buf;
 }
 
@@ -179,7 +180,6 @@ void GPU_Backend_Metal::Impl::Dispatch(id<MTLComputePipelineState> pso, size_t n
 	if (ni==0 || nj==0 || nk==0)
 		return;
 	id<MTLComputeCommandEncoder> enc = Encoder();
-	[enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 	// wide in the first dimension: the callers pass z first, which is contiguous in ArrayNIJK
 	NSUInteger w = pso.threadExecutionWidth;
 	NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(4, pso.maxTotalThreadsPerThreadgroup / w));

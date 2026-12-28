@@ -113,7 +113,7 @@ struct GPU_Backend_Metal::Impl
 
 	//! Dispatch \a pso with one thread per (i,j,k), i fastest; the pipeline and its arguments must be set on Encoder()
 	/*!
-	  A dispatch sees the results of all previous dispatches (a barrier before it).
+	  Serial dispatches see the results of all previous dispatches.
 	  */
 	void Dispatch(id<MTLComputePipelineState> pso, size_t ni, size_t nj=1, size_t nk=1);
 

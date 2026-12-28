@@ -111,18 +111,13 @@ void Engine_GPU::Init()
 		if (!m_Backend->Init(Op, expanded))
 			throw std::runtime_error("Engine_GPU::Init: GPU backend initialization failed");
 	}
-	// allocates the host mirror and creates the extensions
-	Engine::Init();
+	// Shared buffers are the host mirror. Do not first allocate and discard a second set.
+	FDTD_FLOAT* volt = m_Backend->GetShared(false);
+	FDTD_FLOAT* curr = m_Backend->GetShared(true);
+	m_SharedMemory = volt && curr;
+	InitWithFields(m_SharedMemory ? volt : nullptr, m_SharedMemory ? curr : nullptr);
 	model.DropFused(m_Eng_exts);
 	model.FreeFused();
-
-	// with unified memory the host mirror is a view of the device fields
-	m_SharedMemory = m_Backend->GetShared(false) && m_Backend->GetShared(true);
-	if (m_SharedMemory)
-	{
-		volt_ptr->InitView("volt", {numLines[0], numLines[1], numLines[2]}, m_Backend->GetShared(false));
-		curr_ptr->InitView("curr", {numLines[0], numLines[1], numLines[2]}, m_Backend->GetShared(true));
-	}
 
 	// every extension on the device (a device implementation of each, gpu_ext.h): the fields stay there
 	std::string missing;
@@ -139,7 +134,7 @@ void Engine_GPU::Init()
 	m_BlockingPrepared = false;
 }
 
-void Engine_GPU::PrepareBlocking()
+void Engine_GPU::PrepareBlocking(unsigned int batch)
 {
 	// A recording belongs to just one schedule, with fixed bindings for every launch.
 	if (m_Replay)
@@ -151,8 +146,11 @@ void Engine_GPU::PrepareBlocking()
 		if (std::string(replay)!="1")
 			throw std::invalid_argument("OPENEMS_GPU_REPLAY must be 0 or 1");
 		m_Replay = dynamic_cast<GPU_BlockReplay*>(m_Backend);
-		if (!m_Replay)
-			cerr << "Engine_GPU: backend does not support block replay" << endl;
+		if (!m_Replay || !m_Replay->Available())
+		{
+			cerr << "Engine_GPU: block replay unavailable with this backend or configuration" << endl;
+			m_Replay = nullptr;
+		}
 		else if (!std::all_of(m_GPU_exts.begin(), m_GPU_exts.end(), [](const GPU_Extension* e) {return e->CanReplayBlock();}))
 		{
 			cerr << "Engine_GPU: block replay disabled for this model's extensions" << endl;
@@ -271,7 +269,16 @@ void Engine_GPU::PrepareBlocking()
 		}
 		tiles.insert(tiles.end(), squares.begin(), squares.end());
 		tiles.insert(tiles.end(), planes.begin(), planes.end());
-		if (tiles.empty())
+		// A cache-resident grid needs no spatial split. Replay a full processing
+		// interval (at most 16 steps) without competing with the user's overrides.
+		if (tiles.empty() && m_Replay && batch>=2 && cache>0 && line*numLines[S]*numLines[M]<=cache &&
+		    !getenv("OPENEMS_GPU_TRIAL") && !getenv("OPENEMS_GPU_FUSED") && !getenv("OPENEMS_GPU_CACHE"))
+		{
+			tiles.push_back(Tile{std::min(batch, 16u), numLines[S], numLines[M]});
+			m_TrialSeconds = 0;
+			skipFused = "full-domain block replay";
+		}
+		else if (tiles.empty())
 			why = "the model fits the cache, or the smallest tile is too large for it";
 		// a tile of the full depth streams the fields once per 8 timesteps, the fused step once per timestep:
 		// with the cache known to hold one, the fused step cannot win, so neither its memory nor its trial
@@ -736,7 +743,7 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 	// at the first call: a sub-grid is attached after Init() (Operator_CylinderMultiGrid::CreateEngine())
 	if (!m_BlockingPrepared)
 	{
-		PrepareBlocking();
+		PrepareBlocking(iterTS);
 		m_BlockingPrepared = true;
 	}
 	TrialClock(true);

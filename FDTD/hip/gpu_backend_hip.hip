@@ -529,6 +529,11 @@ __global__ void set_time_shift(unsigned int* shift, unsigned int value)
 	*shift = value;
 }
 
+bool GPU_Backend_HIP::Available() const
+{
+	return !HIP_KernelTimes::Enabled();
+}
+
 void GPU_Backend_HIP::DiscardBlock()
 {
 	if (d->block)
@@ -542,11 +547,6 @@ bool GPU_Backend_HIP::ReplayBlock(unsigned int ts, const std::function<void()>& 
 {
 	if (!d->block)
 	{
-		if (HIP_KernelTimes::Enabled())
-		{
-			std::cerr << "CUDA graph capture incompatible with per-kernel timing" << std::endl;
-			return false;
-		}
 		// Decline optional resources only before enqueue. A launch or device
 		// error must fail the run, never repeat a possibly submitted step.
 		auto available = [](cudaError_t err, const char* what) {

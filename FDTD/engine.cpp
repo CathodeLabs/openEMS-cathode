@@ -99,9 +99,16 @@ void Engine::InterpolateFromSubGrid()
 
 void Engine::Init()
 {
+	InitWithFields(nullptr, nullptr);
+}
+
+void Engine::InitWithFields(FDTD_FLOAT* volt, FDTD_FLOAT* curr)
+{
 	numTS = 0;
-	volt_ptr = new ArrayLib::ArrayNIJK<FDTD_FLOAT>("volt", {numLines[0], numLines[1], numLines[2]}, GetFieldLayout());
-	curr_ptr = new ArrayLib::ArrayNIJK<FDTD_FLOAT>("curr", {numLines[0], numLines[1], numLines[2]}, GetFieldLayout());
+	volt_ptr = new ArrayLib::ArrayNIJK<FDTD_FLOAT>();
+	curr_ptr = new ArrayLib::ArrayNIJK<FDTD_FLOAT>();
+	volt_ptr->InitView("volt", {numLines[0], numLines[1], numLines[2]}, volt, GetFieldLayout());
+	curr_ptr->InitView("curr", {numLines[0], numLines[1], numLines[2]}, curr, GetFieldLayout());
 
 	InitExtensions();
 	SortExtensionByPriority();
