@@ -17,7 +17,13 @@ foreach(test ${TESTS})
   add_executable(${test} ${test}.cpp)
   # the tests use the headers of the source tree, not the installed ones
   target_include_directories(${test} PRIVATE ${openEMS_SOURCE_DIR})
-  target_link_libraries(${test} openEMS)
+  if(MSVC)
+    # Tests use unexported internals and must share the solver's static HDF5 state.
+    target_sources(${test} PRIVATE $<TARGET_OBJECTS:openEMS>)
+    target_link_libraries(${test} "$<TARGET_PROPERTY:openEMS,LINK_LIBRARIES>")
+  else()
+    target_link_libraries(${test} openEMS)
+  endif()
   add_test(NAME ${test} COMMAND ${test})
 endforeach()
 
