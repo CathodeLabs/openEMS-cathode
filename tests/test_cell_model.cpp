@@ -71,8 +71,80 @@ static void Check(const std::string& name, size_t nodes, const std::vector<size_
 		}
 }
 
+//! Two steps of the main updates on a small grid of every kind of node, with offsets of type A
+template <typename Index, typename A>
+static std::vector<float> RunUpdates()
+{
+	const unsigned int nx = 4, ny = 5, nz = 6, nodes = nx*ny*nz;
+	// small multiples of powers of two: exact, however the compiler contracts
+	CM_Combo combos[5] = {};
+	for (int k=0; k<5; ++k)
+		for (int n=0; n<3; ++n)
+		{
+			const uint8_t cls[5] = {CM_LOSSLESS, CM_LOSSY, CM_UPML, CM_ZERO, CM_SKIP};
+			combos[k].cls[n] = cls[k];
+			combos[k].vv[n] = 0.5f;
+			combos[k].m[n] = 1+n;
+			combos[k].c[n].uvv = combos[k].c[n].ufo = 0.5f;
+			combos[k].c[n].ufn = 1;
+			combos[k].c[n].state = n;
+		}
+	combos[0].state = CM_LOSSLESS3;
+	combos[2].state = CM_STATE;
+	std::vector<Index> index(nodes);
+	std::vector<uint32_t> slot(nodes);
+	for (unsigned int i=0; i<nodes; ++i)
+	{
+		const unsigned int x = i/(ny*nz), y = (i/nz)%ny, z = i%nz;
+		index[i] = ((x+1==nx) || (y+1==ny) || (z+1==nz)) ? 4 : (x + 2*y + 3*z)%4;
+		slot[i] = i;
+	}
+	std::vector<float> state[2], gxy(nx*ny), gz(nz), field[2];
+	CM_Field F[2] = {};
+	for (unsigned int i=0; i<nx*ny; ++i)
+		gxy[i] = 1 + i%3;
+	for (unsigned int z=0; z<nz; ++z)
+		gz[z] = 1 + z%2;
+	for (int f=0; f<2; ++f)
+	{
+		state[f].assign(3*nodes, 1);
+		for (unsigned int i=0; i<3*nodes; ++i)
+			field[f].push_back((int)((i*(7+f))%11) - 5);
+		F[f].combos = combos;
+		F[f].slot = slot.data();
+		F[f].state = state[f].data();
+		F[f].numSlots = nodes;
+		for (int n=0; n<3; ++n)
+		{
+			F[f].gxy[n] = gxy.data();
+			F[f].gz[n] = gz.data();
+		}
+	}
+	for (int f : {0, 1, 0, 1})
+		for (unsigned int i=0; i<nodes; ++i)
+		{
+			const unsigned int x = i/(ny*nz), y = (i/nz)%ny, z = i%nz;
+			if (f==0)
+				cm_update_voltages<Index, A>(field[0].data(), field[1].data(), index.data(), F[0], nx, ny, nz, x, y, z);
+			else
+				cm_update_currents<Index, A>(field[1].data(), field[0].data(), index.data(), F[1], nx, ny, nz, x, y, z);
+		}
+	std::vector<float> all;
+	for (const std::vector<float>* v : {&field[0], &field[1], &state[0], &state[1]})
+		all.insert(all.end(), v->begin(), v->end());
+	return all;
+}
+
 int main()
 {
+	// grids that need 64-bit offsets are too large for a test: the same kernels on a small one
+	const std::vector<float> expect = RunUpdates<uint16_t, uint32_t>();
+	if ((RunUpdates<uint16_t, uint64_t>()!=expect) || (RunUpdates<uint32_t, uint32_t>()!=expect) ||
+	    (RunUpdates<uint32_t, uint64_t>()!=expect))
+	{
+		std::cerr << "FAIL: the updates depend on the type of the offsets or of the index" << std::endl;
+		++g_failures;
+	}
 	Check("edges", 200, {0, 63, 64, 127, 128, 199});
 	std::vector<size_t> full;
 	for (size_t lin=64; lin<192; ++lin)
