@@ -75,6 +75,14 @@ struct RestoreSIGINT
 	~RestoreSIGINT() {Signal::SetupHandlerForSIGINT(SIGNAL_ORIGINAL);}
 };
 
+// Drain asynchronous dumps before a caller can change directories or
+// restart the simulation, even when a device or file operation fails.
+struct FinishSimulation
+{
+	openEMS* sim;
+	~FinishSimulation() {sim->FreeSimulation();}
+};
+
 double CalcDiffTime(timeval t1, timeval t2)
 {
 	double s_diff = t1.tv_sec - t2.tv_sec;
@@ -1562,6 +1570,7 @@ void openEMS::RunFDTD()
 	// every engine flushes denormals to zero (fast, and the same results for all engines), and
 	// the caller gets its own setting back, e.g. Python for its post-processing
 	Denormal::FlushToZero flushToZero;
+	FinishSimulation finishSimulation{this};
 
 	//special handling of a field processing, needed to realize the end criteria...
 	ProcessFields* ProcField = new ProcessFields(NewEngineInterface());
@@ -1730,10 +1739,6 @@ void openEMS::RunFDTD()
 	m_FDDumpRequest = false;
 	if (m_FDDumpFile)
 		remove(FD_DUMP_FILE);
-
-	// the results are written: free the memory of the operator and the engine,
-	// e.g. for a post-processing in the same process (NF2FF, SAR)
-	FreeSimulation();
 
 	if (overflowTS)
 		throw std::runtime_error("RunFDTD: the simulation is unstable: the fields overflowed before timestep "

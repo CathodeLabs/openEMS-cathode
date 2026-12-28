@@ -121,8 +121,9 @@ to what a user notices, in a few lines; the details belong in the commit.
   including when called from Python.
 - Long, tiled GPU reference runs could exhaust system threads and abort.
 - A failed GPU field snapshot now stops the simulation with an error.
-  Reset closes field dump files even if the run stopped early. Complex
-  field dumps release their HDF5 types after every write.
+  The solver waits for pending writes and closes the files before returning,
+  so a Python caller can retry immediately after an error. Complex field
+  dumps release their HDF5 types after every write.
 - Invalid, non-finite cache sizes and trial times are rejected before
   the engine can use them to schedule updates.
 - Conducting sheets inside the sub-grid of a cylindrical multi-grid could be
