@@ -362,8 +362,19 @@ void RunThreads(unsigned int numThreads, const std::function<void(unsigned int)>
 				error = std::current_exception();
 		}
 	};
-	for (unsigned int t=1; t<numThreads; ++t)
-		threads.push_back(std::thread(run, t));
+	threads.reserve(numThreads-1);
+	try
+	{
+		for (unsigned int t=1; t<numThreads; ++t)
+			threads.emplace_back(run, t);
+	}
+	catch (...)
+	{
+		// A later thread failed to start. Destroying one still joinable would terminate the process.
+		for (std::thread& th : threads)
+			th.join();
+		throw;
+	}
 	run(0);
 	for (std::thread& th : threads)
 		th.join();

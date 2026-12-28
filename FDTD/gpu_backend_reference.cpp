@@ -75,7 +75,11 @@ void GPU_Backend_Reference::Update(bool voltages, const Engine_Box& box)
 	float* I = m_curr.data();
 	const uint32_t* index = m_Model->field[voltages ? 0 : 1].index.data();
 	const CM_Field& F = m_Field[voltages ? 0 : 1];
-	ParallelFor(b.x1-b.x0, AvailableThreads(), [&](unsigned int, size_t begin, size_t end) {
+	// A blocked step can issue hundreds of tiny boxes. ParallelFor creates fresh
+	// threads, so give each at least 32k nodes and run smaller boxes on the caller.
+	const size_t nodes = (size_t)(b.x1-b.x0)*(b.y1-b.y0)*(b.z1-b.z0);
+	const unsigned int threads = (unsigned int)std::min<size_t>(AvailableThreads(), std::max<size_t>(1, nodes/32768));
+	ParallelFor(b.x1-b.x0, threads, [&](unsigned int, size_t begin, size_t end) {
 		for (unsigned int x=b.x0+(unsigned int)begin; x<b.x0+end; ++x)
 			for (unsigned int y=b.y0; y<b.y1; ++y)
 				for (unsigned int z=b.z0; z<b.z1; ++z)

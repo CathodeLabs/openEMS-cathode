@@ -114,6 +114,7 @@ to what a user notices, in a few lines; the details belong in the commit.
 
 ### Fixed
 
+- Long, tiled GPU reference runs could exhaust system threads and abort.
 - A failed GPU field snapshot now stops the simulation with an error.
   Reset closes field dump files even if the run stopped early.
 - Invalid, non-finite cache sizes and trial times are rejected before
