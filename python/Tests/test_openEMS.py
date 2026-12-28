@@ -817,10 +817,13 @@ class Test_GPUPlugins(unittest.TestCase):
         self.assertIn('no GPU backend with a usable device', out.stderr)
 
     def test_unknown_gpu_device(self):
-        # a device number beyond the list is an error that shows the list
+        # Explicit device selection must also show why an installed plugin was rejected.
         with tempfile.TemporaryDirectory() as tmp:
-            out = _run_gpu_engine(tmp, {'gpu_device': 99}, os.environ)
+            bogus = os.path.join(tmp, 'openEMS_gpu_bogus' + ('.dll' if os.name == 'nt' else '.so'))
+            open(bogus, 'w').close()
+            out = _run_gpu_engine(tmp, {'gpu_device': 99}, dict(os.environ, OPENEMS_PLUGIN_PATH=tmp))
         self.assertIn('--gpu-device=99, but there', out.stderr)
+        self.assertIn(bogus, out.stderr)
 
 
 if __name__ == '__main__':

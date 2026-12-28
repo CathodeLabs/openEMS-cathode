@@ -103,6 +103,8 @@ GPU_Backend* GPU_Backend::New(const std::string& name)
 	}
 	if ((chosen<-1) || (chosen>=(int)devices.size()))
 	{
+		for (const std::string& msg : messages)
+			std::cerr << "GPU_Backend::New: Warning: " << msg << std::endl;
 		std::ostringstream err;
 		err << "--gpu-device=" << chosen << ", but there " << (devices.size()==1 ? "is " : "are ")
 		    << devices.size() << " GPU device" << (devices.size()==1 ? "" : "s");
