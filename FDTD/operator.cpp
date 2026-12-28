@@ -2468,6 +2468,23 @@ double min(double* val, unsigned int count)
 double Operator::CalcTimestep_Var3()
 {
 	m_Used_TS_Name = std::string("Rennings_2");
+	// Fast bit-exact skip along uniform-Z runs when geometry and EC_Table entries are identical to z-1
+	const bool canSkipZ = m_TableGeometry && (m_ECTable!=NULL) && (m_ECZeroLines==0) && (numLines[2]>=5);
+	std::vector<uint8_t> zSame(numLines[2], 0);
+	if (canSkipZ)
+	{
+		for (unsigned int z=2; z+2<numLines[2]; ++z)
+		{
+			bool ok = true;
+			for (int d=0; d<2 && ok; ++d)
+				for (int off=-1; off<=1 && ok; ++off)
+					if (m_EdgeLengthTable[d][2][z+off] != m_EdgeLengthTable[d][2][z-1+off])
+						ok = false;
+			zSame[z] = ok ? 1 : 0;
+		}
+	}
+	const uint32_t* ecIdx = canSkipZ ? m_ECIndex.data() : NULL;
+	const size_t ny = numLines[1], nz = numLines[2];
 	// on the build threads along x
 	std::vector<Timestep_Min> found(GetBuildThreads());
 	ParallelFor(numLines[0], [&](unsigned int thread, size_t begin, size_t end) {
@@ -2485,10 +2502,28 @@ double Operator::CalcTimestep_Var3()
 
 			for (pos[0]=begin; pos[0]<end; ++pos[0])
 			{
+				const size_t xm = (pos[0]>0) ? (pos[0]-1) : 0;
+				const size_t xp = (pos[0]+1<numLines[0]) ? (pos[0]+1) : (numLines[0]-1);
 				for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
 				{
+					const size_t ym = (pos[1]>0) ? (pos[1]-1) : 0;
+					const size_t yp = (pos[1]+1<numLines[1]) ? (pos[1]+1) : (numLines[1]-1);
+					const uint32_t* c0  = ecIdx ? ecIdx + (pos[0]*ny + pos[1])*nz : NULL;
+					const uint32_t* cxm = ecIdx ? ecIdx + (xm*ny     + pos[1])*nz : NULL;
+					const uint32_t* cxp = ecIdx ? ecIdx + (xp*ny     + pos[1])*nz : NULL;
+					const uint32_t* cym = ecIdx ? ecIdx + (pos[0]*ny + ym)*nz     : NULL;
+					const uint32_t* cyp = ecIdx ? ecIdx + (pos[0]*ny + yp)*nz     : NULL;
 					for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
 					{
+						if (canSkipZ && zSame[pos[2]])
+						{
+							const unsigned int z = pos[2];
+							// All 6 neighbors (x+-1, y+-1, z+-1) and center must match z-1
+							if (c0[z]==c0[z-1] && c0[z-1]==c0[z-2] && c0[z+1]==c0[z] &&
+							    cxm[z]==cxm[z-1] && cxp[z]==cxp[z-1] &&
+							    cym[z]==cym[z-1] && cyp[z]==cyp[z-1])
+								continue;
+						}
 						// the neighbours, clamped into the mesh at its borders
 						GetShiftedPos(pos, nP, 1, pP);
 						GetShiftedPos(pos, nPP, 1, pPP);
