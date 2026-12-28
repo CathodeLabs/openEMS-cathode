@@ -938,11 +938,11 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 				gzv[c*nz + 0]      *= detectFaceScale(false, 2, 0,    c);
 				gzv[c*nz + nz - 1] *= detectFaceScale(false, 2, nz-1, c);
 				gxi[c*nx + 0]      *= detectFaceScale(true,  0, 0,    c);
-				gxi[c*nx + nx - 1] *= detectFaceScale(true,  0, nx-1, c);
+				gxi[c*nx + nx - 2] *= detectFaceScale(true,  0, nx-2, c);
 				gyi[c*ny + 0]      *= detectFaceScale(true,  1, 0,    c);
-				gyi[c*ny + ny - 1] *= detectFaceScale(true,  1, ny-1, c);
+				gyi[c*ny + ny - 2] *= detectFaceScale(true,  1, ny-2, c);
 				gzi[c*nz + 0]      *= detectFaceScale(true,  2, 0,    c);
-				gzi[c*nz + nz - 1] *= detectFaceScale(true,  2, nz-1, c);
+				gzi[c*nz + nz - 2] *= detectFaceScale(true,  2, nz-2, c);
 			}
 		}
 	}
@@ -1006,15 +1006,15 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 					const uint16_t refIdV = idxV[mid], refIdI = idxI[mid];
 					for (uint32_t x=lx0; x<lx1 && isUniform; ++x)
 					{
-						const bool xBnd = (x == 0 || x == nx - 1);
+						const bool xBnd = (x == 0 || x >= nx - 2);
 						for (uint32_t y=ly0; y<ly1 && isUniform; ++y)
 						{
-							const bool xyBnd = xBnd || (y == 0 || y == ny - 1);
+							const bool xyBnd = xBnd || (y == 0 || y >= ny - 2);
 							const size_t base = ((size_t)x * ny + y) * nz;
 							for (uint32_t z=lz0; z<lz1; ++z)
 							{
 								const uint16_t iv = idxV[base + z], ii = idxI[base + z];
-								if (!xyBnd && z > 0 && z < nz - 1)
+								if (!xyBnd && z > 0 && z < nz - 2)
 								{
 									if (iv != refIdV || ii != refIdI) { isUniform = false; break; }
 								}
@@ -1031,6 +1031,15 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 					{
 						tile.mv0 = refMV[0]; tile.mv1 = refMV[1]; tile.mv2 = refMV[2];
 						tile.mi0 = refMI[0]; tile.mi1 = refMI[1]; tile.mi2 = refMI[2];
+					}
+					else if (g_settings.GetVerboseLevel() > 1)
+					{
+						// Debug first mismatch once
+						static bool printed = false;
+						if (!printed) {
+							printed = true;
+							std::cout << "wf_uniform mismatch on tile [" << x0 << "," << x1 << ")x[" << y0 << "," << y1 << ")x[" << z0 << "," << z1 << ")" << std::endl;
+						}
 					}
 				}
 				if (isUniform)
@@ -1119,61 +1128,88 @@ void GPU_Backend_Metal::RunWavefront(unsigned int ts, unsigned int steps)
 	id<MTLComputePipelineState> psoBr[5]    = {nil, nil, wf.num_branchless ? d->Pipeline("wf_branchless_k2") : nil, wf.num_branchless ? d->Pipeline("wf_branchless_k3") : nil, wf.num_branchless ? d->Pipeline("wf_branchless_k4") : nil};
 	id<MTLComputePipelineState> psoBrExc[5] = {nil, nil, wf.num_branchless_exc ? d->Pipeline("wf_branchless_exc_k2") : nil, wf.num_branchless_exc ? d->Pipeline("wf_branchless_exc_k3") : nil, wf.num_branchless_exc ? d->Pipeline("wf_branchless_exc_k4") : nil};
 
-	id<MTLComputeCommandEncoder> enc = d->Encoder();
-	id<MTLBuffer> va = d->volt, ia = d->curr, vb = wf.volt2, ib = wf.curr2;
-
-	unsigned int off = 0;
-	for (unsigned int k : plan)
+	// Use a concurrent compute encoder so disjoint uniform/branchless/exc tiles execute in parallel
+	// on all GPU cores, with a lightweight buffer memory barrier only between time-step passes!
+	@autoreleasepool
 	{
-		const WF_Params P = {d->dim.nx, d->dim.ny, d->dim.nz, ts + off, wf.num_exc, wf.num_probes};
-		if (wf.num_uniform)
+		if (d->ctx->enc)
 		{
-			[enc setComputePipelineState:psoUni[k]];
-			[enc setBuffer:va offset:0 atIndex:0];
-			[enc setBuffer:ia offset:0 atIndex:1];
-			[enc setBuffer:vb offset:0 atIndex:2];
-			[enc setBuffer:ib offset:0 atIndex:3];
-			[enc setBytes:&P length:sizeof(P) atIndex:4];
-			[enc setBuffer:wf.uniform_tiles offset:0 atIndex:5];
-			[enc setBuffer:wf.g_axes_uniform offset:0 atIndex:6];
-			[enc dispatchThreadgroups:MTLSizeMake(wf.num_uniform, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+			[d->ctx->enc endEncoding];
+			d->ctx->enc = nil;
 		}
-		if (wf.num_branchless)
+		if (!d->ctx->cmd)
 		{
-			[enc setComputePipelineState:psoBr[k]];
-			[enc setBuffer:va offset:0 atIndex:0];
-			[enc setBuffer:ia offset:0 atIndex:1];
-			[enc setBuffer:vb offset:0 atIndex:2];
-			[enc setBuffer:ib offset:0 atIndex:3];
-			[enc setBytes:&P length:sizeof(P) atIndex:4];
-			[enc setBuffer:wf.branchless_tiles offset:0 atIndex:5];
-			[enc setBuffer:wf.g_axes offset:0 atIndex:6];
-			[enc setBuffer:d->cm_index[0] offset:0 atIndex:7];
-			[enc setBuffer:d->cm_index[1] offset:0 atIndex:8];
-			[enc setBuffer:wf.combosV offset:0 atIndex:9];
-			[enc setBuffer:wf.combosI offset:0 atIndex:10];
-			[enc dispatchThreadgroups:MTLSizeMake(wf.num_branchless, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+			d->ctx->cmd = [d->ctx->queue commandBuffer];
+			if (!d->ctx->cmd)
+				throw std::runtime_error("GPU_Backend_Metal: command buffer allocation failed");
 		}
-		if (wf.num_branchless_exc)
+		id<MTLComputeCommandEncoder> enc = [d->ctx->cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+		if (!enc)
+			throw std::runtime_error("GPU_Backend_Metal: concurrent compute encoder allocation failed");
+		if (!d->ctx->resources.empty())
 		{
-			[enc setComputePipelineState:psoBrExc[k]];
-			[enc setBuffer:va offset:0 atIndex:0];
-			[enc setBuffer:ia offset:0 atIndex:1];
-			[enc setBuffer:vb offset:0 atIndex:2];
-			[enc setBuffer:ib offset:0 atIndex:3];
-			[enc setBytes:&P length:sizeof(P) atIndex:4];
-			[enc setBuffer:wf.branchless_exc_tiles offset:0 atIndex:5];
-			[enc setBuffer:wf.g_axes offset:0 atIndex:6];
-			[enc setBuffer:d->cm_index[0] offset:0 atIndex:7];
-			[enc setBuffer:d->cm_index[1] offset:0 atIndex:8];
-			[enc setBuffer:wf.combosV offset:0 atIndex:9];
-			[enc setBuffer:wf.combosI offset:0 atIndex:10];
-			[enc setBuffer:wf.excites_buf offset:0 atIndex:11];
-			[enc setBuffer:wf.probes_buf offset:0 atIndex:12];
-			[enc dispatchThreadgroups:MTLSizeMake(wf.num_branchless_exc, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+			std::vector<__unsafe_unretained id<MTLResource>> list(d->ctx->resources.begin(), d->ctx->resources.end());
+			[enc useResources:list.data() count:list.size() usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
 		}
-		off += k;
-		std::swap(va, vb);
-		std::swap(ia, ib);
+
+		id<MTLBuffer> va = d->volt, ia = d->curr, vb = wf.volt2, ib = wf.curr2;
+		unsigned int off = 0;
+		for (size_t pi = 0; pi < plan.size(); ++pi)
+		{
+			const unsigned int k = plan[pi];
+			const WF_Params P = {d->dim.nx, d->dim.ny, d->dim.nz, ts + off, wf.num_exc, wf.num_probes};
+			if (wf.num_uniform)
+			{
+				[enc setComputePipelineState:psoUni[k]];
+				[enc setBuffer:va offset:0 atIndex:0];
+				[enc setBuffer:ia offset:0 atIndex:1];
+				[enc setBuffer:vb offset:0 atIndex:2];
+				[enc setBuffer:ib offset:0 atIndex:3];
+				[enc setBytes:&P length:sizeof(P) atIndex:4];
+				[enc setBuffer:wf.uniform_tiles offset:0 atIndex:5];
+				[enc setBuffer:wf.g_axes_uniform offset:0 atIndex:6];
+				[enc dispatchThreadgroups:MTLSizeMake(wf.num_uniform, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+			}
+			if (wf.num_branchless)
+			{
+				[enc setComputePipelineState:psoBr[k]];
+				[enc setBuffer:va offset:0 atIndex:0];
+				[enc setBuffer:ia offset:0 atIndex:1];
+				[enc setBuffer:vb offset:0 atIndex:2];
+				[enc setBuffer:ib offset:0 atIndex:3];
+				[enc setBytes:&P length:sizeof(P) atIndex:4];
+				[enc setBuffer:wf.branchless_tiles offset:0 atIndex:5];
+				[enc setBuffer:wf.g_axes offset:0 atIndex:6];
+				[enc setBuffer:d->cm_index[0] offset:0 atIndex:7];
+				[enc setBuffer:d->cm_index[1] offset:0 atIndex:8];
+				[enc setBuffer:wf.combosV offset:0 atIndex:9];
+				[enc setBuffer:wf.combosI offset:0 atIndex:10];
+				[enc dispatchThreadgroups:MTLSizeMake(wf.num_branchless, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+			}
+			if (wf.num_branchless_exc)
+			{
+				[enc setComputePipelineState:psoBrExc[k]];
+				[enc setBuffer:va offset:0 atIndex:0];
+				[enc setBuffer:ia offset:0 atIndex:1];
+				[enc setBuffer:vb offset:0 atIndex:2];
+				[enc setBuffer:ib offset:0 atIndex:3];
+				[enc setBytes:&P length:sizeof(P) atIndex:4];
+				[enc setBuffer:wf.branchless_exc_tiles offset:0 atIndex:5];
+				[enc setBuffer:wf.g_axes offset:0 atIndex:6];
+				[enc setBuffer:d->cm_index[0] offset:0 atIndex:7];
+				[enc setBuffer:d->cm_index[1] offset:0 atIndex:8];
+				[enc setBuffer:wf.combosV offset:0 atIndex:9];
+				[enc setBuffer:wf.combosI offset:0 atIndex:10];
+				[enc setBuffer:wf.excites_buf offset:0 atIndex:11];
+				[enc setBuffer:wf.probes_buf offset:0 atIndex:12];
+				[enc dispatchThreadgroups:MTLSizeMake(wf.num_branchless_exc, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
+			}
+			if (pi + 1 < plan.size())
+				[enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+			off += k;
+			std::swap(va, vb);
+			std::swap(ia, ib);
+		}
+		[enc endEncoding];
 	}
 }

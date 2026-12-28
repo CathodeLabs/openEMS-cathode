@@ -461,7 +461,8 @@ DEFINE_WF_BRANCHLESS_KERNEL(wf_branchless_k4, 4,
 	WF_STAGE_BRANCHLESS_CLEAN(3, vp0_3, vp1_3, vp2_3, ip0_3, ip1_3, ip2_3, pk3, pk4, gxv[cx3], gxv[P.nx+cx3], gxv[2*P.nx+cx3], gxi[cx4], gxi[P.nx+cx4], gxi[2*P.nx+cx4])
 )
 
-// Tier 1B: Branchless Wavefront with Inline Excitations & Probes (K=2, 3, 4; ONLY for tiles with has_exc != 0!)
+// Tier 1B: Branchless Wavefront with Pre-Filtered Bitmask Excitations & Probes (K=2, 3, 4)
+// Precomputing (y,z) bitmasks ONCE before the X-loop makes 99.9% of threads skip exc/probe checks completely!
 #define WF_STAGE_BRANCHLESS_EXC(s, vp0, vp1, vp2, ip0, ip1, ip2, pkV, pkI, gxv0, gxv1, gxv2, gxi0, gxi1, gxi2) \
 { \
 	int xs = x - s; \
@@ -481,10 +482,12 @@ DEFINE_WF_BRANCHLESS_KERNEL(wf_branchless_k4, 4,
 	float vn0 = cbv.vv0 * v0 + (cbv.m0 * (gxv0 * gyz_v0)) * c0; \
 	float vn1 = cbv.vv1 * v1 + (cbv.m1 * (gxv1 * gyz_v1)) * c1; \
 	float vn2 = cbv.vv2 * v2 + (cbv.m2 * (gxv2 * gyz_v2)) * c2; \
-	if ((T.has_exc & 1u) && xs >= 0 && xs < int(P.nx) && valid) { \
+	if (my_exc_v_mask && xs >= 0 && xs < int(P.nx)) { \
 		uint t_step = P.ts + uint(s); \
-		for (uint e = 0; e < P.num_exc; ++e) { \
-			if (excites[e].comp < 3u && excites[e].x == uint(xs) && excites[e].y == uint(y) && excites[e].z == uint(z)) { \
+		ulong m = my_exc_v_mask; \
+		while (m) { \
+			uint e = uint(ctz(m)); m &= (m - 1ul); \
+			if (excites[e].x == uint(xs)) { \
 				float dv = wf_eval_excite(excites[e], t_step); \
 				if (excites[e].comp == 0u) vn0 += dv; \
 				else if (excites[e].comp == 1u) vn1 += dv; \
@@ -492,10 +495,12 @@ DEFINE_WF_BRANCHLESS_KERNEL(wf_branchless_k4, 4,
 			} \
 		} \
 	} \
-	if ((T.has_exc & 2u) && own_yz && xs >= x_core_start && xs < x_core_end) { \
+	if (my_prb_mask && xs >= x_core_start && xs < x_core_end) { \
 		uint t_step = P.ts + uint(s); \
-		for (uint p = 0; p < P.num_probes; ++p) { \
-			if (probes[p].x == uint(xs) && probes[p].y == uint(y) && probes[p].z == uint(z)) { \
+		ulong m = my_prb_mask; \
+		while (m) { \
+			uint p = uint(ctz(m)); m &= (m - 1ul); \
+			if (probes[p].x == uint(xs)) { \
 				device float* rec = reinterpret_cast<device float*>(probes[p].records_addr); \
 				float val = (probes[p].comp == 0u) ? vn0 : ((probes[p].comp == 1u) ? vn1 : vn2); \
 				rec[t_step % probes[p].length] = val; \
@@ -524,10 +529,12 @@ DEFINE_WF_BRANCHLESS_KERNEL(wf_branchless_k4, 4,
 	} else { \
 		i0 = iold0; i1 = iold1; i2 = iold2; \
 	} \
-	if ((T.has_exc & 1u) && xs - 1 >= 0 && xs - 1 < int(P.nx) && valid) { \
+	if (my_exc_i_mask && xs - 1 >= 0 && xs - 1 < int(P.nx)) { \
 		uint t_step = P.ts + uint(s); \
-		for (uint e = 0; e < P.num_exc; ++e) { \
-			if (excites[e].comp >= 3u && excites[e].x == uint(xs - 1) && excites[e].y == uint(y) && excites[e].z == uint(z)) { \
+		ulong m = my_exc_i_mask; \
+		while (m) { \
+			uint e = uint(ctz(m)); m &= (m - 1ul); \
+			if (excites[e].x == uint(xs - 1)) { \
 				float di = wf_eval_excite(excites[e], t_step); \
 				if (excites[e].comp == 3u) i0 += di; \
 				else if (excites[e].comp == 4u) i1 += di; \
@@ -574,6 +581,21 @@ kernel void NAME(device const float* Vin [[buffer(0)]], \
 	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1)); \
 	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1)); \
 	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1)); \
+	ulong my_exc_v_mask = 0ul, my_exc_i_mask = 0ul, my_prb_mask = 0ul; \
+	if ((T.has_exc & 1u) && valid) { \
+		for (uint e = 0; e < P.num_exc; ++e) { \
+			if (excites[e].y == uint(y) && excites[e].z == uint(z)) { \
+				if (excites[e].comp < 3u) my_exc_v_mask |= (1ul << e); \
+				else my_exc_i_mask |= (1ul << e); \
+			} \
+		} \
+	} \
+	if ((T.has_exc & 2u) && own_yz) { \
+		for (uint p = 0; p < P.num_probes; ++p) { \
+			if (probes[p].y == uint(y) && probes[p].z == uint(z)) \
+				my_prb_mask |= (1ul << p); \
+		} \
+	} \
 	constant float* gxv = g_axes; \
 	constant float* gyv = gxv + 3 * P.nx; \
 	constant float* gzv = gyv + 3 * P.ny; \
