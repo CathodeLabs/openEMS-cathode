@@ -601,7 +601,8 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 		[enc setBuffer:d->cm_g_axes offset:gOff atIndex:6];
 		const size_t ni = b.z1 - b.z0, nj = b.y1 - b.y0, nk = ((b.x1 - b.x0) + 3u) / 4u;
 		const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(8, nj));
-		[enc dispatchThreads:MTLSizeMake(ni, nj, nk) threadsPerThreadgroup:MTLSizeMake(32, h, 1)];
+		[enc dispatchThreadgroups:MTLSizeMake((ni + 31u) / 32u, (nj + h - 1u) / h, nk)
+		    threadsPerThreadgroup:MTLSizeMake(32, h, 1)];
 		return;
 	}
 	id<MTLComputePipelineState> pso = d->update[f];
