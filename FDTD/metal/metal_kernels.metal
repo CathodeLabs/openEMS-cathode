@@ -186,7 +186,7 @@ inline float wf_eval_excite(constant WF_Excite& e, uint ts)
 	return e.amp * sig[pos];
 }
 
-// Tier 0: Pure Uniform/Graded Lossless K=4 Wavefront (ZERO index/combo reads, ZERO branches, 6 gyz regs!)
+// Tier 0: Pure Uniform/Graded Lossless Wavefront (K=2, 3, 4; ZERO index/combo reads, ZERO branches!)
 #define WF_STAGE_UNIFORM(s, vp0, vp1, vp2, ip0, ip1, ip2, gxv0, gxv1, gxv2, gxi0, gxi1, gxi2) \
 { \
 	int xs = x - s; \
@@ -229,80 +229,96 @@ inline float wf_eval_excite(constant WF_Excite& e, uint ts)
 	v0 = vprev0; v1 = vprev1; v2 = vprev2; \
 }
 
-kernel void wf_uniform_k4(device const float* Vin [[buffer(0)]],
-                          device const float* Iin [[buffer(1)]],
-                          device float* Vout [[buffer(2)]],
-                          device float* Iout [[buffer(3)]],
-                          constant WF_Params& P [[buffer(4)]],
-                          device const WF_Tile* tiles [[buffer(5)]],
-                          constant float* g_axes [[buffer(6)]],
-                          uint3 tgid [[threadgroup_position_in_grid]],
-                          uint3 tid [[thread_position_in_threadgroup]])
-{
-	constexpr uint TZ = 32, TY = 32, K = 4;
-	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ];
-	const WF_Tile T = tiles[tgid.x];
-	const uint tz = tid.x, ty = tid.y;
-	const int z = int(T.z0) + int(tz) - int(K);
-	const int y = int(T.y0) + int(ty) - int(K);
-	const int x_core_start = int(T.x0), x_core_end = int(T.x1);
-	const int x_load_start = max(0, x_core_start - int(K));
-	const int x_load_end   = min(int(P.nx), x_core_end + int(K));
-	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny));
-	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K)
-	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1));
-	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx;
-	const uint cy = uint(clamp(y, 0, int(P.ny - 1)));
-	const uint cz = uint(clamp(z, 0, int(P.nz - 1)));
-	const uint base_yz = cy * sy + cz;
-	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1));
-	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1));
-	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1));
-
-	constant float* gxv = g_axes;
-	constant float* gyv = gxv + 3 * P.nx;
-	constant float* gzv = gyv + 3 * P.ny;
-	constant float* gxi = gzv + 3 * P.nz;
-	constant float* gyi = gxi + 3 * P.nx;
-	constant float* gzi = gyi + 3 * P.ny;
-	const float gyz_v0 = T.mv0 * gyv[cy] * gzv[cz];
-	const float gyz_v1 = T.mv1 * gyv[P.ny + cy] * gzv[P.nz + cz];
-	const float gyz_v2 = T.mv2 * gyv[2*P.ny + cy] * gzv[2*P.nz + cz];
-	const float gyz_i0 = T.mi0 * gyi[cy] * gzi[cz];
-	const float gyz_i1 = T.mi1 * gyi[P.ny + cy] * gzi[P.nz + cz];
-	const float gyz_i2 = T.mi2 * gyi[2*P.ny + cy] * gzi[2*P.nz + cz];
-
-	float vp0_0=0, vp1_0=0, vp2_0=0, ip0_0=0, ip1_0=0, ip2_0=0;
-	float vp0_1=0, vp1_1=0, vp2_1=0, ip0_1=0, ip1_1=0, ip2_1=0;
-	float vp0_2=0, vp1_2=0, vp2_2=0, ip0_2=0, ip1_2=0, ip2_2=0;
-	float vp0_3=0, vp1_3=0, vp2_3=0, ip0_3=0, ip1_3=0, ip2_3=0;
-
-	for (int x = x_load_start; x < x_load_end + int(K); ++x) {
-		float v0 = 0, v1 = 0, v2 = 0, i0 = 0, i1 = 0, i2 = 0;
-		if (x < int(P.nx) && valid) {
-			uint idx = uint(x) * sx + base_yz;
-			v0 = Vin[idx]; v1 = Vin[sN + idx]; v2 = Vin[2*sN + idx];
-			i0 = Iin[idx]; i1 = Iin[sN + idx]; i2 = Iin[2*sN + idx];
-		}
-		uint cx0 = uint(clamp(x,     0, int(P.nx - 1)));
-		uint cx1 = uint(clamp(x - 1, 0, int(P.nx - 1)));
-		uint cx2 = uint(clamp(x - 2, 0, int(P.nx - 1)));
-		uint cx3 = uint(clamp(x - 3, 0, int(P.nx - 1)));
-		uint cx4 = uint(clamp(x - 4, 0, int(P.nx - 1)));
-		WF_STAGE_UNIFORM(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
-		WF_STAGE_UNIFORM(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
-		WF_STAGE_UNIFORM(2, vp0_2, vp1_2, vp2_2, ip0_2, ip1_2, ip2_2, gxv[cx2], gxv[P.nx+cx2], gxv[2*P.nx+cx2], gxi[cx3], gxi[P.nx+cx3], gxi[2*P.nx+cx3])
-		WF_STAGE_UNIFORM(3, vp0_3, vp1_3, vp2_3, ip0_3, ip1_3, ip2_3, gxv[cx3], gxv[P.nx+cx3], gxv[2*P.nx+cx3], gxi[cx4], gxi[P.nx+cx4], gxi[2*P.nx+cx4])
-		int x_out = x - int(K);
-		if (x_out >= x_core_start && x_out < x_core_end && own_yz) {
-			uint idx = uint(x_out) * sx + base_yz;
-			Vout[idx] = v0; Vout[sN + idx] = v1; Vout[2*sN + idx] = v2;
-			Iout[idx] = i0; Iout[sN + idx] = i1; Iout[2*sN + idx] = i2;
-		}
-	}
+#define DEFINE_WF_UNIFORM_KERNEL(NAME, KVAL, STAGES_CODE) \
+kernel void NAME(device const float* Vin [[buffer(0)]], \
+                 device const float* Iin [[buffer(1)]], \
+                 device float* Vout [[buffer(2)]], \
+                 device float* Iout [[buffer(3)]], \
+                 constant WF_Params& P [[buffer(4)]], \
+                 device const WF_Tile* tiles [[buffer(5)]], \
+                 constant float* g_axes [[buffer(6)]], \
+                 uint3 tgid [[threadgroup_position_in_grid]], \
+                 uint3 tid [[thread_position_in_threadgroup]]) \
+{ \
+	constexpr uint TZ = 32, TY = 32, K = KVAL; \
+	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ]; \
+	const WF_Tile T = tiles[tgid.x]; \
+	const uint tz = tid.x, ty = tid.y; \
+	const int z = int(T.z0) + int(tz) - int(K); \
+	const int y = int(T.y0) + int(ty) - int(K); \
+	const int x_core_start = int(T.x0), x_core_end = int(T.x1); \
+	const int x_load_start = max(0, x_core_start - int(K)); \
+	const int x_load_end   = min(int(P.nx), x_core_end + int(K)); \
+	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny)); \
+	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K) \
+	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1)); \
+	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx; \
+	const uint cy = uint(clamp(y, 0, int(P.ny - 1))); \
+	const uint cz = uint(clamp(z, 0, int(P.nz - 1))); \
+	const uint base_yz = cy * sy + cz; \
+	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1)); \
+	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1)); \
+	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1)); \
+	constant float* gxv = g_axes; \
+	constant float* gyv = gxv + 3 * P.nx; \
+	constant float* gzv = gyv + 3 * P.ny; \
+	constant float* gxi = gzv + 3 * P.nz; \
+	constant float* gyi = gxi + 3 * P.nx; \
+	constant float* gzi = gyi + 3 * P.ny; \
+	const float gyz_v0 = T.mv0 * gyv[cy] * gzv[cz]; \
+	const float gyz_v1 = T.mv1 * gyv[P.ny + cy] * gzv[P.nz + cz]; \
+	const float gyz_v2 = T.mv2 * gyv[2*P.ny + cy] * gzv[2*P.nz + cz]; \
+	const float gyz_i0 = T.mi0 * gyi[cy] * gzi[cz]; \
+	const float gyz_i1 = T.mi1 * gyi[P.ny + cy] * gzi[P.nz + cz]; \
+	const float gyz_i2 = T.mi2 * gyi[2*P.ny + cy] * gzi[2*P.nz + cz]; \
+	float vp0_0=0, vp1_0=0, vp2_0=0, ip0_0=0, ip1_0=0, ip2_0=0; \
+	float vp0_1=0, vp1_1=0, vp2_1=0, ip0_1=0, ip1_1=0, ip2_1=0; \
+	float vp0_2=0, vp1_2=0, vp2_2=0, ip0_2=0, ip1_2=0, ip2_2=0; \
+	float vp0_3=0, vp1_3=0, vp2_3=0, ip0_3=0, ip1_3=0, ip2_3=0; \
+	for (int x = x_load_start; x < x_load_end + int(K); ++x) { \
+		float v0 = 0, v1 = 0, v2 = 0, i0 = 0, i1 = 0, i2 = 0; \
+		if (x < int(P.nx) && valid) { \
+			uint idx = uint(x) * sx + base_yz; \
+			v0 = Vin[idx]; v1 = Vin[sN + idx]; v2 = Vin[2*sN + idx]; \
+			i0 = Iin[idx]; i1 = Iin[sN + idx]; i2 = Iin[2*sN + idx]; \
+		} \
+		uint cx0 = uint(clamp(x,     0, int(P.nx - 1))); \
+		uint cx1 = uint(clamp(x - 1, 0, int(P.nx - 1))); \
+		uint cx2 = uint(clamp(x - 2, 0, int(P.nx - 1))); \
+		uint cx3 = uint(clamp(x - 3, 0, int(P.nx - 1))); \
+		uint cx4 = uint(clamp(x - 4, 0, int(P.nx - 1))); \
+		(void)cx2; (void)cx3; (void)cx4; \
+		(void)vp0_2; (void)vp1_2; (void)vp2_2; (void)ip0_2; (void)ip1_2; (void)ip2_2; \
+		(void)vp0_3; (void)vp1_3; (void)vp2_3; (void)ip0_3; (void)ip1_3; (void)ip2_3; \
+		STAGES_CODE \
+		int x_out = x - int(K); \
+		if (x_out >= x_core_start && x_out < x_core_end && own_yz) { \
+			uint idx = uint(x_out) * sx + base_yz; \
+			Vout[idx] = v0; Vout[sN + idx] = v1; Vout[2*sN + idx] = v2; \
+			Iout[idx] = i0; Iout[sN + idx] = i1; Iout[2*sN + idx] = i2; \
+		} \
+	} \
 }
 
-// Tier 1A: Clean Branchless General Stateless K=4 (NO excite/probe bloat -> ZERO register spill!)
+DEFINE_WF_UNIFORM_KERNEL(wf_uniform_k2, 2,
+	WF_STAGE_UNIFORM(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
+	WF_STAGE_UNIFORM(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
+)
+
+DEFINE_WF_UNIFORM_KERNEL(wf_uniform_k3, 3,
+	WF_STAGE_UNIFORM(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
+	WF_STAGE_UNIFORM(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
+	WF_STAGE_UNIFORM(2, vp0_2, vp1_2, vp2_2, ip0_2, ip1_2, ip2_2, gxv[cx2], gxv[P.nx+cx2], gxv[2*P.nx+cx2], gxi[cx3], gxi[P.nx+cx3], gxi[2*P.nx+cx3])
+)
+
+DEFINE_WF_UNIFORM_KERNEL(wf_uniform_k4, 4,
+	WF_STAGE_UNIFORM(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
+	WF_STAGE_UNIFORM(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
+	WF_STAGE_UNIFORM(2, vp0_2, vp1_2, vp2_2, ip0_2, ip1_2, ip2_2, gxv[cx2], gxv[P.nx+cx2], gxv[2*P.nx+cx2], gxi[cx3], gxi[P.nx+cx3], gxi[2*P.nx+cx3])
+	WF_STAGE_UNIFORM(3, vp0_3, vp1_3, vp2_3, ip0_3, ip1_3, ip2_3, gxv[cx3], gxv[P.nx+cx3], gxv[2*P.nx+cx3], gxi[cx4], gxi[P.nx+cx4], gxi[2*P.nx+cx4])
+)
+
+// Tier 1A: Clean Branchless General Stateless Wavefront (K=2, 3, 4; device const combos -> no 64KB cap!)
 #define WF_STAGE_BRANCHLESS_CLEAN(s, vp0, vp1, vp2, ip0, ip1, ip2, pkV, pkI, gxv0, gxv1, gxv2, gxi0, gxi1, gxi2) \
 { \
 	int xs = x - s; \
@@ -318,7 +334,7 @@ kernel void wf_uniform_k4(device const float* Vin [[buffer(0)]],
 	float c0 = ((i2 - iz_ym1) - i1) + iy_zm1; \
 	float c1 = ((i0 - ix_zm1) - i2) + iz_xm1; \
 	float c2 = ((i1 - iy_xm1) - i0) + ix_ym1; \
-	constant WF_BranchlessCombo& cbv = combosV[pkV & 0xFFFFu]; \
+	device const WF_BranchlessCombo& cbv = combosV[pkV & 0xFFFFu]; \
 	float vn0 = cbv.vv0 * v0 + (cbv.m0 * (gxv0 * gyz_v0)) * c0; \
 	float vn1 = cbv.vv1 * v1 + (cbv.m1 * (gxv1 * gyz_v1)) * c1; \
 	float vn2 = cbv.vv2 * v2 + (cbv.m2 * (gxv2 * gyz_v2)) * c2; \
@@ -337,7 +353,7 @@ kernel void wf_uniform_k4(device const float* Vin [[buffer(0)]],
 		float d0 = ((vprev2 - vz_yp1) - vprev1) + vy_zp1; \
 		float d1 = ((vprev0 - vx_zp1) - vprev2) + vn2; \
 		float d2 = ((vprev1 - vn1)    - vprev0) + vx_yp1; \
-		constant WF_BranchlessCombo& cbi = combosI[pkI >> 16]; \
+		device const WF_BranchlessCombo& cbi = combosI[pkI >> 16]; \
 		i0 = cbi.vv0 * iold0 + (cbi.m0 * (gxi0 * gyz_i0)) * d0; \
 		i1 = cbi.vv1 * iold1 + (cbi.m1 * (gxi1 * gyz_i1)) * d1; \
 		i2 = cbi.vv2 * iold2 + (cbi.m2 * (gxi2 * gyz_i2)) * d2; \
@@ -347,89 +363,105 @@ kernel void wf_uniform_k4(device const float* Vin [[buffer(0)]],
 	v0 = vprev0; v1 = vprev1; v2 = vprev2; \
 }
 
-kernel void wf_branchless_k4(device const float* Vin [[buffer(0)]],
-                             device const float* Iin [[buffer(1)]],
-                             device float* Vout [[buffer(2)]],
-                             device float* Iout [[buffer(3)]],
-                             constant WF_Params& P [[buffer(4)]],
-                             device const WF_Tile* tiles [[buffer(5)]],
-                             constant float* g_axes [[buffer(6)]],
-                             device const ushort* idxV [[buffer(7)]],
-                             device const ushort* idxI [[buffer(8)]],
-                             constant WF_BranchlessCombo* combosV [[buffer(9)]],
-                             constant WF_BranchlessCombo* combosI [[buffer(10)]],
-                             uint3 tgid [[threadgroup_position_in_grid]],
-                             uint3 tid [[thread_position_in_threadgroup]])
-{
-	constexpr uint TZ = 32, TY = 32, K = 4;
-	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ];
-	const WF_Tile T = tiles[tgid.x];
-	const uint tz = tid.x, ty = tid.y;
-	const int z = int(T.z0) + int(tz) - int(K);
-	const int y = int(T.y0) + int(ty) - int(K);
-	const int x_core_start = int(T.x0), x_core_end = int(T.x1);
-	const int x_load_start = max(0, x_core_start - int(K));
-	const int x_load_end   = min(int(P.nx), x_core_end + int(K));
-	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny));
-	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K)
-	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1));
-	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx;
-	const uint cy = uint(clamp(y, 0, int(P.ny - 1)));
-	const uint cz = uint(clamp(z, 0, int(P.nz - 1)));
-	const uint base_yz = cy * sy + cz;
-	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1));
-	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1));
-	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1));
-
-	constant float* gxv = g_axes;
-	constant float* gyv = gxv + 3 * P.nx;
-	constant float* gzv = gyv + 3 * P.ny;
-	constant float* gxi = gzv + 3 * P.nz;
-	constant float* gyi = gxi + 3 * P.nx;
-	constant float* gzi = gyi + 3 * P.ny;
-	const float gyz_v0 = gyv[cy] * gzv[cz];
-	const float gyz_v1 = gyv[P.ny + cy] * gzv[P.nz + cz];
-	const float gyz_v2 = gyv[2*P.ny + cy] * gzv[2*P.nz + cz];
-	const float gyz_i0 = gyi[cy] * gzi[cz];
-	const float gyz_i1 = gyi[P.ny + cy] * gzi[P.nz + cz];
-	const float gyz_i2 = gyi[2*P.ny + cy] * gzi[2*P.nz + cz];
-
-	float vp0_0=0, vp1_0=0, vp2_0=0, ip0_0=0, ip1_0=0, ip2_0=0;
-	float vp0_1=0, vp1_1=0, vp2_1=0, ip0_1=0, ip1_1=0, ip2_1=0;
-	float vp0_2=0, vp1_2=0, vp2_2=0, ip0_2=0, ip1_2=0, ip2_2=0;
-	float vp0_3=0, vp1_3=0, vp2_3=0, ip0_3=0, ip1_3=0, ip2_3=0;
-	uint pk0 = 0, pk1 = 0, pk2 = 0, pk3 = 0, pk4 = 0;
-
-	for (int x = x_load_start; x < x_load_end + int(K); ++x) {
-		float v0 = 0, v1 = 0, v2 = 0, i0 = 0, i1 = 0, i2 = 0;
-		pk4 = pk3; pk3 = pk2; pk2 = pk1; pk1 = pk0;
-		if (x < int(P.nx) && valid) {
-			uint idx = uint(x) * sx + base_yz;
-			v0 = Vin[idx]; v1 = Vin[sN + idx]; v2 = Vin[2*sN + idx];
-			i0 = Iin[idx]; i1 = Iin[sN + idx]; i2 = Iin[2*sN + idx];
-			pk0 = uint(idxV[idx]) | (uint(idxI[idx]) << 16);
-		} else {
-			pk0 = 0;
-		}
-		uint cx0 = uint(clamp(x,     0, int(P.nx - 1)));
-		uint cx1 = uint(clamp(x - 1, 0, int(P.nx - 1)));
-		uint cx2 = uint(clamp(x - 2, 0, int(P.nx - 1)));
-		uint cx3 = uint(clamp(x - 3, 0, int(P.nx - 1)));
-		uint cx4 = uint(clamp(x - 4, 0, int(P.nx - 1)));
-		WF_STAGE_BRANCHLESS_CLEAN(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, pk0, pk1, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
-		WF_STAGE_BRANCHLESS_CLEAN(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, pk1, pk2, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
-		WF_STAGE_BRANCHLESS_CLEAN(2, vp0_2, vp1_2, vp2_2, ip0_2, ip1_2, ip2_2, pk2, pk3, gxv[cx2], gxv[P.nx+cx2], gxv[2*P.nx+cx2], gxi[cx3], gxi[P.nx+cx3], gxi[2*P.nx+cx3])
-		WF_STAGE_BRANCHLESS_CLEAN(3, vp0_3, vp1_3, vp2_3, ip0_3, ip1_3, ip2_3, pk3, pk4, gxv[cx3], gxv[P.nx+cx3], gxv[2*P.nx+cx3], gxi[cx4], gxi[P.nx+cx4], gxi[2*P.nx+cx4])
-		int x_out = x - int(K);
-		if (x_out >= x_core_start && x_out < x_core_end && own_yz) {
-			uint idx = uint(x_out) * sx + base_yz;
-			Vout[idx] = v0; Vout[sN + idx] = v1; Vout[2*sN + idx] = v2;
-			Iout[idx] = i0; Iout[sN + idx] = i1; Iout[2*sN + idx] = i2;
-		}
-	}
+#define DEFINE_WF_BRANCHLESS_KERNEL(NAME, KVAL, STAGES_CODE) \
+kernel void NAME(device const float* Vin [[buffer(0)]], \
+                 device const float* Iin [[buffer(1)]], \
+                 device float* Vout [[buffer(2)]], \
+                 device float* Iout [[buffer(3)]], \
+                 constant WF_Params& P [[buffer(4)]], \
+                 device const WF_Tile* tiles [[buffer(5)]], \
+                 constant float* g_axes [[buffer(6)]], \
+                 device const ushort* idxV [[buffer(7)]], \
+                 device const ushort* idxI [[buffer(8)]], \
+                 device const WF_BranchlessCombo* combosV [[buffer(9)]], \
+                 device const WF_BranchlessCombo* combosI [[buffer(10)]], \
+                 uint3 tgid [[threadgroup_position_in_grid]], \
+                 uint3 tid [[thread_position_in_threadgroup]]) \
+{ \
+	constexpr uint TZ = 32, TY = 32, K = KVAL; \
+	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ]; \
+	const WF_Tile T = tiles[tgid.x]; \
+	const uint tz = tid.x, ty = tid.y; \
+	const int z = int(T.z0) + int(tz) - int(K); \
+	const int y = int(T.y0) + int(ty) - int(K); \
+	const int x_core_start = int(T.x0), x_core_end = int(T.x1); \
+	const int x_load_start = max(0, x_core_start - int(K)); \
+	const int x_load_end   = min(int(P.nx), x_core_end + int(K)); \
+	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny)); \
+	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K) \
+	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1)); \
+	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx; \
+	const uint cy = uint(clamp(y, 0, int(P.ny - 1))); \
+	const uint cz = uint(clamp(z, 0, int(P.nz - 1))); \
+	const uint base_yz = cy * sy + cz; \
+	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1)); \
+	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1)); \
+	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1)); \
+	constant float* gxv = g_axes; \
+	constant float* gyv = gxv + 3 * P.nx; \
+	constant float* gzv = gyv + 3 * P.ny; \
+	constant float* gxi = gzv + 3 * P.nz; \
+	constant float* gyi = gxi + 3 * P.nx; \
+	constant float* gzi = gyi + 3 * P.ny; \
+	const float gyz_v0 = gyv[cy] * gzv[cz]; \
+	const float gyz_v1 = gyv[P.ny + cy] * gzv[P.nz + cz]; \
+	const float gyz_v2 = gyv[2*P.ny + cy] * gzv[2*P.nz + cz]; \
+	const float gyz_i0 = gyi[cy] * gzi[cz]; \
+	const float gyz_i1 = gyi[P.ny + cy] * gzi[P.nz + cz]; \
+	const float gyz_i2 = gyi[2*P.ny + cy] * gzi[2*P.nz + cz]; \
+	float vp0_0=0, vp1_0=0, vp2_0=0, ip0_0=0, ip1_0=0, ip2_0=0; \
+	float vp0_1=0, vp1_1=0, vp2_1=0, ip0_1=0, ip1_1=0, ip2_1=0; \
+	float vp0_2=0, vp1_2=0, vp2_2=0, ip0_2=0, ip1_2=0, ip2_2=0; \
+	float vp0_3=0, vp1_3=0, vp2_3=0, ip0_3=0, ip1_3=0, ip2_3=0; \
+	uint pk0 = 0, pk1 = 0, pk2 = 0, pk3 = 0, pk4 = 0; \
+	for (int x = x_load_start; x < x_load_end + int(K); ++x) { \
+		float v0 = 0, v1 = 0, v2 = 0, i0 = 0, i1 = 0, i2 = 0; \
+		pk4 = pk3; pk3 = pk2; pk2 = pk1; pk1 = pk0; \
+		if (x < int(P.nx) && valid) { \
+			uint idx = uint(x) * sx + base_yz; \
+			v0 = Vin[idx]; v1 = Vin[sN + idx]; v2 = Vin[2*sN + idx]; \
+			i0 = Iin[idx]; i1 = Iin[sN + idx]; i2 = Iin[2*sN + idx]; \
+			pk0 = uint(idxV[idx]) | (uint(idxI[idx]) << 16); \
+		} else { \
+			pk0 = 0; \
+		} \
+		uint cx0 = uint(clamp(x,     0, int(P.nx - 1))); \
+		uint cx1 = uint(clamp(x - 1, 0, int(P.nx - 1))); \
+		uint cx2 = uint(clamp(x - 2, 0, int(P.nx - 1))); \
+		uint cx3 = uint(clamp(x - 3, 0, int(P.nx - 1))); \
+		uint cx4 = uint(clamp(x - 4, 0, int(P.nx - 1))); \
+		(void)cx2; (void)cx3; (void)cx4; (void)pk3; (void)pk4; \
+		(void)vp0_2; (void)vp1_2; (void)vp2_2; (void)ip0_2; (void)ip1_2; (void)ip2_2; \
+		(void)vp0_3; (void)vp1_3; (void)vp2_3; (void)ip0_3; (void)ip1_3; (void)ip2_3; \
+		STAGES_CODE \
+		int x_out = x - int(K); \
+		if (x_out >= x_core_start && x_out < x_core_end && own_yz) { \
+			uint idx = uint(x_out) * sx + base_yz; \
+			Vout[idx] = v0; Vout[sN + idx] = v1; Vout[2*sN + idx] = v2; \
+			Iout[idx] = i0; Iout[sN + idx] = i1; Iout[2*sN + idx] = i2; \
+		} \
+	} \
 }
 
-// Tier 1B: Branchless K=4 with Inline Excitations & Probes (ONLY for the few tiles with has_exc != 0!)
+DEFINE_WF_BRANCHLESS_KERNEL(wf_branchless_k2, 2,
+	WF_STAGE_BRANCHLESS_CLEAN(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, pk0, pk1, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
+	WF_STAGE_BRANCHLESS_CLEAN(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, pk1, pk2, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
+)
+
+DEFINE_WF_BRANCHLESS_KERNEL(wf_branchless_k3, 3,
+	WF_STAGE_BRANCHLESS_CLEAN(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, pk0, pk1, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
+	WF_STAGE_BRANCHLESS_CLEAN(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, pk1, pk2, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
+	WF_STAGE_BRANCHLESS_CLEAN(2, vp0_2, vp1_2, vp2_2, ip0_2, ip1_2, ip2_2, pk2, pk3, gxv[cx2], gxv[P.nx+cx2], gxv[2*P.nx+cx2], gxi[cx3], gxi[P.nx+cx3], gxi[2*P.nx+cx3])
+)
+
+DEFINE_WF_BRANCHLESS_KERNEL(wf_branchless_k4, 4,
+	WF_STAGE_BRANCHLESS_CLEAN(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, pk0, pk1, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
+	WF_STAGE_BRANCHLESS_CLEAN(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, pk1, pk2, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
+	WF_STAGE_BRANCHLESS_CLEAN(2, vp0_2, vp1_2, vp2_2, ip0_2, ip1_2, ip2_2, pk2, pk3, gxv[cx2], gxv[P.nx+cx2], gxv[2*P.nx+cx2], gxi[cx3], gxi[P.nx+cx3], gxi[2*P.nx+cx3])
+	WF_STAGE_BRANCHLESS_CLEAN(3, vp0_3, vp1_3, vp2_3, ip0_3, ip1_3, ip2_3, pk3, pk4, gxv[cx3], gxv[P.nx+cx3], gxv[2*P.nx+cx3], gxi[cx4], gxi[P.nx+cx4], gxi[2*P.nx+cx4])
+)
+
+// Tier 1B: Branchless Wavefront with Inline Excitations & Probes (K=2, 3, 4; ONLY for tiles with has_exc != 0!)
 #define WF_STAGE_BRANCHLESS_EXC(s, vp0, vp1, vp2, ip0, ip1, ip2, pkV, pkI, gxv0, gxv1, gxv2, gxi0, gxi1, gxi2) \
 { \
 	int xs = x - s; \
@@ -445,7 +477,7 @@ kernel void wf_branchless_k4(device const float* Vin [[buffer(0)]],
 	float c0 = ((i2 - iz_ym1) - i1) + iy_zm1; \
 	float c1 = ((i0 - ix_zm1) - i2) + iz_xm1; \
 	float c2 = ((i1 - iy_xm1) - i0) + ix_ym1; \
-	constant WF_BranchlessCombo& cbv = combosV[pkV & 0xFFFFu]; \
+	device const WF_BranchlessCombo& cbv = combosV[pkV & 0xFFFFu]; \
 	float vn0 = cbv.vv0 * v0 + (cbv.m0 * (gxv0 * gyz_v0)) * c0; \
 	float vn1 = cbv.vv1 * v1 + (cbv.m1 * (gxv1 * gyz_v1)) * c1; \
 	float vn2 = cbv.vv2 * v2 + (cbv.m2 * (gxv2 * gyz_v2)) * c2; \
@@ -485,7 +517,7 @@ kernel void wf_branchless_k4(device const float* Vin [[buffer(0)]],
 		float d0 = ((vprev2 - vz_yp1) - vprev1) + vy_zp1; \
 		float d1 = ((vprev0 - vx_zp1) - vprev2) + vn2; \
 		float d2 = ((vprev1 - vn1)    - vprev0) + vx_yp1; \
-		constant WF_BranchlessCombo& cbi = combosI[pkI >> 16]; \
+		device const WF_BranchlessCombo& cbi = combosI[pkI >> 16]; \
 		i0 = cbi.vv0 * iold0 + (cbi.m0 * (gxi0 * gyz_i0)) * d0; \
 		i1 = cbi.vv1 * iold1 + (cbi.m1 * (gxi1 * gyz_i1)) * d1; \
 		i2 = cbi.vv2 * iold2 + (cbi.m2 * (gxi2 * gyz_i2)) * d2; \
@@ -506,89 +538,105 @@ kernel void wf_branchless_k4(device const float* Vin [[buffer(0)]],
 	v0 = vprev0; v1 = vprev1; v2 = vprev2; \
 }
 
-kernel void wf_branchless_exc_k4(device const float* Vin [[buffer(0)]],
-                                 device const float* Iin [[buffer(1)]],
-                                 device float* Vout [[buffer(2)]],
-                                 device float* Iout [[buffer(3)]],
-                                 constant WF_Params& P [[buffer(4)]],
-                                 device const WF_Tile* tiles [[buffer(5)]],
-                                 constant float* g_axes [[buffer(6)]],
-                                 device const ushort* idxV [[buffer(7)]],
-                                 device const ushort* idxI [[buffer(8)]],
-                                 constant WF_BranchlessCombo* combosV [[buffer(9)]],
-                                 constant WF_BranchlessCombo* combosI [[buffer(10)]],
-                                 constant WF_Excite* excites [[buffer(11)]],
-                                 constant WF_Probe* probes [[buffer(12)]],
-                                 uint3 tgid [[threadgroup_position_in_grid]],
-                                 uint3 tid [[thread_position_in_threadgroup]])
-{
-	constexpr uint TZ = 32, TY = 32, K = 4;
-	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ];
-	const WF_Tile T = tiles[tgid.x];
-	const uint tz = tid.x, ty = tid.y;
-	const int z = int(T.z0) + int(tz) - int(K);
-	const int y = int(T.y0) + int(ty) - int(K);
-	const int x_core_start = int(T.x0), x_core_end = int(T.x1);
-	const int x_load_start = max(0, x_core_start - int(K));
-	const int x_load_end   = min(int(P.nx), x_core_end + int(K));
-	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny));
-	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K)
-	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1));
-	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx;
-	const uint cy = uint(clamp(y, 0, int(P.ny - 1)));
-	const uint cz = uint(clamp(z, 0, int(P.nz - 1)));
-	const uint base_yz = cy * sy + cz;
-	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1));
-	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1));
-	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1));
-
-	constant float* gxv = g_axes;
-	constant float* gyv = gxv + 3 * P.nx;
-	constant float* gzv = gyv + 3 * P.ny;
-	constant float* gxi = gzv + 3 * P.nz;
-	constant float* gyi = gxi + 3 * P.nx;
-	constant float* gzi = gyi + 3 * P.ny;
-	const float gyz_v0 = gyv[cy] * gzv[cz];
-	const float gyz_v1 = gyv[P.ny + cy] * gzv[P.nz + cz];
-	const float gyz_v2 = gyv[2*P.ny + cy] * gzv[2*P.nz + cz];
-	const float gyz_i0 = gyi[cy] * gzi[cz];
-	const float gyz_i1 = gyi[P.ny + cy] * gzi[P.nz + cz];
-	const float gyz_i2 = gyi[2*P.ny + cy] * gzi[2*P.nz + cz];
-
-	float vp0_0=0, vp1_0=0, vp2_0=0, ip0_0=0, ip1_0=0, ip2_0=0;
-	float vp0_1=0, vp1_1=0, vp2_1=0, ip0_1=0, ip1_1=0, ip2_1=0;
-	float vp0_2=0, vp1_2=0, vp2_2=0, ip0_2=0, ip1_2=0, ip2_2=0;
-	float vp0_3=0, vp1_3=0, vp2_3=0, ip0_3=0, ip1_3=0, ip2_3=0;
-	uint pk0 = 0, pk1 = 0, pk2 = 0, pk3 = 0, pk4 = 0;
-
-	for (int x = x_load_start; x < x_load_end + int(K); ++x) {
-		float v0 = 0, v1 = 0, v2 = 0, i0 = 0, i1 = 0, i2 = 0;
-		pk4 = pk3; pk3 = pk2; pk2 = pk1; pk1 = pk0;
-		if (x < int(P.nx) && valid) {
-			uint idx = uint(x) * sx + base_yz;
-			v0 = Vin[idx]; v1 = Vin[sN + idx]; v2 = Vin[2*sN + idx];
-			i0 = Iin[idx]; i1 = Iin[sN + idx]; i2 = Iin[2*sN + idx];
-			pk0 = uint(idxV[idx]) | (uint(idxI[idx]) << 16);
-		} else {
-			pk0 = 0;
-		}
-		uint cx0 = uint(clamp(x,     0, int(P.nx - 1)));
-		uint cx1 = uint(clamp(x - 1, 0, int(P.nx - 1)));
-		uint cx2 = uint(clamp(x - 2, 0, int(P.nx - 1)));
-		uint cx3 = uint(clamp(x - 3, 0, int(P.nx - 1)));
-		uint cx4 = uint(clamp(x - 4, 0, int(P.nx - 1)));
-		WF_STAGE_BRANCHLESS_EXC(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, pk0, pk1, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
-		WF_STAGE_BRANCHLESS_EXC(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, pk1, pk2, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
-		WF_STAGE_BRANCHLESS_EXC(2, vp0_2, vp1_2, vp2_2, ip0_2, ip1_2, ip2_2, pk2, pk3, gxv[cx2], gxv[P.nx+cx2], gxv[2*P.nx+cx2], gxi[cx3], gxi[P.nx+cx3], gxi[2*P.nx+cx3])
-		WF_STAGE_BRANCHLESS_EXC(3, vp0_3, vp1_3, vp2_3, ip0_3, ip1_3, ip2_3, pk3, pk4, gxv[cx3], gxv[P.nx+cx3], gxv[2*P.nx+cx3], gxi[cx4], gxi[P.nx+cx4], gxi[2*P.nx+cx4])
-		int x_out = x - int(K);
-		if (x_out >= x_core_start && x_out < x_core_end && own_yz) {
-			uint idx = uint(x_out) * sx + base_yz;
-			Vout[idx] = v0; Vout[sN + idx] = v1; Vout[2*sN + idx] = v2;
-			Iout[idx] = i0; Iout[sN + idx] = i1; Iout[2*sN + idx] = i2;
-		}
-	}
+#define DEFINE_WF_BRANCHLESS_EXC_KERNEL(NAME, KVAL, STAGES_CODE) \
+kernel void NAME(device const float* Vin [[buffer(0)]], \
+                 device const float* Iin [[buffer(1)]], \
+                 device float* Vout [[buffer(2)]], \
+                 device float* Iout [[buffer(3)]], \
+                 constant WF_Params& P [[buffer(4)]], \
+                 device const WF_Tile* tiles [[buffer(5)]], \
+                 constant float* g_axes [[buffer(6)]], \
+                 device const ushort* idxV [[buffer(7)]], \
+                 device const ushort* idxI [[buffer(8)]], \
+                 device const WF_BranchlessCombo* combosV [[buffer(9)]], \
+                 device const WF_BranchlessCombo* combosI [[buffer(10)]], \
+                 constant WF_Excite* excites [[buffer(11)]], \
+                 constant WF_Probe* probes [[buffer(12)]], \
+                 uint3 tgid [[threadgroup_position_in_grid]], \
+                 uint3 tid [[thread_position_in_threadgroup]]) \
+{ \
+	constexpr uint TZ = 32, TY = 32, K = KVAL; \
+	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ]; \
+	const WF_Tile T = tiles[tgid.x]; \
+	const uint tz = tid.x, ty = tid.y; \
+	const int z = int(T.z0) + int(tz) - int(K); \
+	const int y = int(T.y0) + int(ty) - int(K); \
+	const int x_core_start = int(T.x0), x_core_end = int(T.x1); \
+	const int x_load_start = max(0, x_core_start - int(K)); \
+	const int x_load_end   = min(int(P.nx), x_core_end + int(K)); \
+	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny)); \
+	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K) \
+	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1)); \
+	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx; \
+	const uint cy = uint(clamp(y, 0, int(P.ny - 1))); \
+	const uint cz = uint(clamp(z, 0, int(P.nz - 1))); \
+	const uint base_yz = cy * sy + cz; \
+	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1)); \
+	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1)); \
+	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1)); \
+	constant float* gxv = g_axes; \
+	constant float* gyv = gxv + 3 * P.nx; \
+	constant float* gzv = gyv + 3 * P.ny; \
+	constant float* gxi = gzv + 3 * P.nz; \
+	constant float* gyi = gxi + 3 * P.nx; \
+	constant float* gzi = gyi + 3 * P.ny; \
+	const float gyz_v0 = gyv[cy] * gzv[cz]; \
+	const float gyz_v1 = gyv[P.ny + cy] * gzv[P.nz + cz]; \
+	const float gyz_v2 = gyv[2*P.ny + cy] * gzv[2*P.nz + cz]; \
+	const float gyz_i0 = gyi[cy] * gzi[cz]; \
+	const float gyz_i1 = gyi[P.ny + cy] * gzi[P.nz + cz]; \
+	const float gyz_i2 = gyi[2*P.ny + cy] * gzi[2*P.nz + cz]; \
+	float vp0_0=0, vp1_0=0, vp2_0=0, ip0_0=0, ip1_0=0, ip2_0=0; \
+	float vp0_1=0, vp1_1=0, vp2_1=0, ip0_1=0, ip1_1=0, ip2_1=0; \
+	float vp0_2=0, vp1_2=0, vp2_2=0, ip0_2=0, ip1_2=0, ip2_2=0; \
+	float vp0_3=0, vp1_3=0, vp2_3=0, ip0_3=0, ip1_3=0, ip2_3=0; \
+	uint pk0 = 0, pk1 = 0, pk2 = 0, pk3 = 0, pk4 = 0; \
+	for (int x = x_load_start; x < x_load_end + int(K); ++x) { \
+		float v0 = 0, v1 = 0, v2 = 0, i0 = 0, i1 = 0, i2 = 0; \
+		pk4 = pk3; pk3 = pk2; pk2 = pk1; pk1 = pk0; \
+		if (x < int(P.nx) && valid) { \
+			uint idx = uint(x) * sx + base_yz; \
+			v0 = Vin[idx]; v1 = Vin[sN + idx]; v2 = Vin[2*sN + idx]; \
+			i0 = Iin[idx]; i1 = Iin[sN + idx]; i2 = Iin[2*sN + idx]; \
+			pk0 = uint(idxV[idx]) | (uint(idxI[idx]) << 16); \
+		} else { \
+			pk0 = 0; \
+		} \
+		uint cx0 = uint(clamp(x,     0, int(P.nx - 1))); \
+		uint cx1 = uint(clamp(x - 1, 0, int(P.nx - 1))); \
+		uint cx2 = uint(clamp(x - 2, 0, int(P.nx - 1))); \
+		uint cx3 = uint(clamp(x - 3, 0, int(P.nx - 1))); \
+		uint cx4 = uint(clamp(x - 4, 0, int(P.nx - 1))); \
+		(void)cx2; (void)cx3; (void)cx4; (void)pk3; (void)pk4; \
+		(void)vp0_2; (void)vp1_2; (void)vp2_2; (void)ip0_2; (void)ip1_2; (void)ip2_2; \
+		(void)vp0_3; (void)vp1_3; (void)vp2_3; (void)ip0_3; (void)ip1_3; (void)ip2_3; \
+		STAGES_CODE \
+		int x_out = x - int(K); \
+		if (x_out >= x_core_start && x_out < x_core_end && own_yz) { \
+			uint idx = uint(x_out) * sx + base_yz; \
+			Vout[idx] = v0; Vout[sN + idx] = v1; Vout[2*sN + idx] = v2; \
+			Iout[idx] = i0; Iout[sN + idx] = i1; Iout[2*sN + idx] = i2; \
+		} \
+	} \
 }
+
+DEFINE_WF_BRANCHLESS_EXC_KERNEL(wf_branchless_exc_k2, 2,
+	WF_STAGE_BRANCHLESS_EXC(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, pk0, pk1, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
+	WF_STAGE_BRANCHLESS_EXC(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, pk1, pk2, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
+)
+
+DEFINE_WF_BRANCHLESS_EXC_KERNEL(wf_branchless_exc_k3, 3,
+	WF_STAGE_BRANCHLESS_EXC(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, pk0, pk1, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
+	WF_STAGE_BRANCHLESS_EXC(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, pk1, pk2, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
+	WF_STAGE_BRANCHLESS_EXC(2, vp0_2, vp1_2, vp2_2, ip0_2, ip1_2, ip2_2, pk2, pk3, gxv[cx2], gxv[P.nx+cx2], gxv[2*P.nx+cx2], gxi[cx3], gxi[P.nx+cx3], gxi[2*P.nx+cx3])
+)
+
+DEFINE_WF_BRANCHLESS_EXC_KERNEL(wf_branchless_exc_k4, 4,
+	WF_STAGE_BRANCHLESS_EXC(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, pk0, pk1, gxv[cx0], gxv[P.nx+cx0], gxv[2*P.nx+cx0], gxi[cx1], gxi[P.nx+cx1], gxi[2*P.nx+cx1])
+	WF_STAGE_BRANCHLESS_EXC(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, pk1, pk2, gxv[cx1], gxv[P.nx+cx1], gxv[2*P.nx+cx1], gxi[cx2], gxi[P.nx+cx2], gxi[2*P.nx+cx2])
+	WF_STAGE_BRANCHLESS_EXC(2, vp0_2, vp1_2, vp2_2, ip0_2, ip1_2, ip2_2, pk2, pk3, gxv[cx2], gxv[P.nx+cx2], gxv[2*P.nx+cx2], gxi[cx3], gxi[P.nx+cx3], gxi[2*P.nx+cx3])
+	WF_STAGE_BRANCHLESS_EXC(3, vp0_3, vp1_3, vp2_3, ip0_3, ip1_3, ip2_3, pk3, pk4, gxv[cx3], gxv[P.nx+cx3], gxv[2*P.nx+cx3], gxi[cx4], gxi[P.nx+cx4], gxi[2*P.nx+cx4])
+)
 
 // Step B kernels for hybrid stateful models (UPML / Dispersive): 1 TG of (8,8,8)=512 threads per 8x8x8 micro-brick!
 kernel void wf_bricks_volt16(device float* X [[buffer(0)]], device const float* Y [[buffer(1)]], device const ushort* index [[buffer(2)]],

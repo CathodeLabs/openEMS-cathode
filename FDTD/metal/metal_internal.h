@@ -47,6 +47,8 @@ struct Metal_Context
 
 	std::map<std::string, id<MTLComputePipelineState>> pipelines;
 	id<MTLLibrary> library;   //!< all kernels, see Pipeline()
+	id<MTLBinaryArchive> binaryArchive;
+	std::string archivePath;
 
 	//! the buffers the kernels reach through pointers in their arguments (the cell model, the device extensions):
 	//! every encoder declares them resident (useResources), see Encoder()
@@ -122,6 +124,7 @@ struct GPU_Backend_Metal::Impl
 		bool hasState = false;
 		id<MTLBuffer> volt2, curr2;           //!< ping-pong secondary fields (Private storage!)
 		id<MTLBuffer> g_axes;                 //!< packed 1D gx/gy/gz for V and I
+		id<MTLBuffer> g_axes_uniform;         //!< g_axes with 6 outer PEC/PMC face zeroing baked in for wf_uniform
 		id<MTLBuffer> combosV, combosI;       //!< WF_BranchlessCombo tables
 		id<MTLBuffer> uniform_tiles;
 		id<MTLBuffer> branchless_tiles;

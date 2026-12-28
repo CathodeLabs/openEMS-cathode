@@ -817,18 +817,16 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 	{
 		if (m_WavefrontK>=2)
 		{
-			const unsigned int unit = 2*m_WavefrontK;
 			const unsigned int rem = iterTS - done;
-			if (rem>=unit)
+			if (rem>=4)
 			{
 				const unsigned int avail = BlockLength(rem, rem);
-				const unsigned int wfSteps = (avail/unit)*unit;
-				if (wfSteps>=unit)
+				if (avail>=4)
 				{
-					m_Backend->RunWavefront(numTS, wfSteps);
-					for (unsigned int t=0; t<wfSteps; ++t)
+					m_Backend->RunWavefront(numTS, avail);
+					for (unsigned int t=0; t<avail; ++t)
 						NextTimestep();
-					done += wfSteps;
+					done += avail;
 					continue;
 				}
 			}
