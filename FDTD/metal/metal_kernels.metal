@@ -48,6 +48,132 @@ CM_UPDATES(32, uint, uint)
 CM_UPDATES(16_wide, ushort, ulong)
 CM_UPDATES(32_wide, uint, ulong)
 
+// Compact 24-byte branchless stateless combo (vv0 = NAN signals stateful UPML/DISP fallback to CM_Combo)
+struct WF_BranchlessCombo
+{
+	float vv0, vv1, vv2;
+	float m0, m1, m2;
+};
+
+// Pure stateless X4-unrolled 3D cell-model kernels for Metal (ZERO UPML/DISP register bloat!):
+// Dispatched ONLY on boxes verified stateless in O(1) via 3D prefix sum (100% of cylindrical,
+// 100% of dispersive currents, all interior tiles of pml/inhomogeneous/antenna).
+kernel void cm_voltages16_fast_x4(device float* V [[buffer(0)]], device const float* I [[buffer(1)]],
+                                  device const ushort* index [[buffer(2)]],
+                                  constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
+                                  device const WF_BranchlessCombo* fast [[buffer(5)]], constant float* g_axes [[buffer(6)]],
+                                  uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
+{
+	const uint z = B.z0 + gid.x, y = B.y0 + gid.y;
+	const uint x_start = B.x0 + gid.z * 4u;
+	const uint x_end = min(x_start + 4u, B.x1);
+	const bool act = (z < B.z1 && y < B.y1 && x_start < B.x1);
+	const uint sy = G.nz, sx = G.ny * G.nz, sN = G.nx * sx;
+	const uint cz = min(z, G.nz - 1u), cy = min(y, G.ny - 1u);
+	const uint base_yz = cy * sy + cz;
+	const uint dy = (cy > 0u) ? sy : 0u;
+	const uint dz = (cz > 0u) ? 1u : 0u;
+	const bool can_z_shuf = (tid.x > 0u && cz > 0u);
+	constant float* gx = g_axes;
+	constant float* gy = gx + 3u * G.nx;
+	constant float* gz = gy + 3u * G.ny;
+	const float gyz0 = gy[cy]             * gz[cz];
+	const float gyz1 = gy[G.ny + cy]      * gz[G.nz + cz];
+	const float gyz2 = gy[2u * G.ny + cy] * gz[2u * G.nz + cz];
+	float iy_prev = 0.0f, iz_prev = 0.0f;
+	if (act)
+	{
+		const uint xp = (x_start > 0u) ? (x_start - 1u) : 0u;
+		const uint ip = xp * sx + base_yz;
+		iy_prev = I[sN + ip];
+		iz_prev = I[2u * sN + ip];
+	}
+	for (uint x = x_start; x < x_start + 4u; ++x)
+	{
+		const bool a = act && (x < x_end);
+		const uint cx = min(x, G.nx - 1u);
+		const uint i = cx * sx + base_yz;
+		const float i0 = a ? I[i] : 0.0f;
+		const float i1 = a ? I[sN + i] : 0.0f;
+		float ix_zm1 = simd_shuffle_up(i0, 1);
+		float iy_zm1 = simd_shuffle_up(i1, 1);
+		if (a)
+		{
+			if (!can_z_shuf) { ix_zm1 = I[i - dz]; iy_zm1 = I[sN + i - dz]; }
+			const float i2 = I[2u * sN + i];
+			const float iy_xm1 = (x > 0u) ? iy_prev : i1;
+			const float iz_xm1 = (x > 0u) ? iz_prev : i2;
+			const float c0 = ((i2 - I[2u * sN + i - dy]) - i1) + iy_zm1;
+			const float c1 = ((i0 - ix_zm1) - i2) + iz_xm1;
+			const float c2 = ((i1 - iy_xm1) - i0) + I[i - dy];
+			device const WF_BranchlessCombo& fc = fast[index[i]];
+			V[i]           = fc.vv0 * V[i]           + (fc.m0 * (gx[x]            * gyz0)) * c0;
+			V[sN + i]      = fc.vv1 * V[sN + i]      + (fc.m1 * (gx[G.nx + x]     * gyz1)) * c1;
+			V[2u * sN + i] = fc.vv2 * V[2u * sN + i] + (fc.m2 * (gx[2u * G.nx + x] * gyz2)) * c2;
+			iy_prev = i1;
+			iz_prev = i2;
+		}
+	}
+}
+
+kernel void cm_currents16_fast_x4(device float* I [[buffer(0)]], device const float* V [[buffer(1)]],
+                                  device const ushort* index [[buffer(2)]],
+                                  constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
+                                  device const WF_BranchlessCombo* fast [[buffer(5)]], constant float* g_axes [[buffer(6)]],
+                                  uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
+{
+	const uint z = B.z0 + gid.x, y = B.y0 + gid.y;
+	const uint z_lim = min(B.z1, G.nz - 1u);
+	const uint y_lim = min(B.y1, G.ny - 1u);
+	const uint x_lim = min(B.x1, G.nx - 1u);
+	const uint x_start = B.x0 + gid.z * 4u;
+	const uint x_end = min(x_start + 4u, x_lim);
+	const bool act = (z < z_lim && y < y_lim && x_start < x_end);
+	const uint sy = G.nz, sx = G.ny * G.nz, sN = G.nx * sx;
+	const uint cz = min(z, G.nz - 1u), cy = min(y, G.ny - 1u);
+	const uint base_yz = cy * sy + cz;
+	// Safe shuffle_down ONLY when lane tid.x+1 is active (z+1 < z_lim)!
+	const bool can_z_shuf = (tid.x < 31u && (z + 1u) < z_lim);
+	constant float* gx = g_axes;
+	constant float* gy = gx + 3u * G.nx;
+	constant float* gz = gy + 3u * G.ny;
+	const float gyz0 = gy[cy]             * gz[cz];
+	const float gyz1 = gy[G.ny + cy]      * gz[G.nz + cz];
+	const float gyz2 = gy[2u * G.ny + cy] * gz[2u * G.nz + cz];
+	float vy_next = 0.0f, vz_next = 0.0f;
+	if (act)
+	{
+		const uint ip = x_end * sx + base_yz;
+		vy_next = V[sN + ip];
+		vz_next = V[2u * sN + ip];
+	}
+	for (int s = 3; s >= 0; --s)
+	{
+		const uint x = x_start + uint(s);
+		const bool a = act && (x < x_end);
+		const uint cx = min(x, G.nx - 1u);
+		const uint i = cx * sx + base_yz;
+		const float v0 = a ? V[i] : 0.0f;
+		const float v1 = a ? V[sN + i] : 0.0f;
+		float vx_zp1 = simd_shuffle_down(v0, 1);
+		float vy_zp1 = simd_shuffle_down(v1, 1);
+		if (a)
+		{
+			if (!can_z_shuf) { vx_zp1 = V[i + 1u]; vy_zp1 = V[sN + i + 1u]; }
+			const float v2 = V[2u * sN + i];
+			const float c0 = ((v2 - V[2u * sN + i + sy]) - v1) + vy_zp1;
+			const float c1 = ((v0 - vx_zp1) - v2) + vz_next;
+			const float c2 = ((v1 - vy_next) - v0) + V[i + sy];
+			device const WF_BranchlessCombo& fc = fast[index[i]];
+			I[i]           = fc.vv0 * I[i]           + (fc.m0 * (gx[x]            * gyz0)) * c0;
+			I[sN + i]      = fc.vv1 * I[sN + i]      + (fc.m1 * (gx[G.nx + x]     * gyz1)) * c1;
+			I[2u * sN + i] = fc.vv2 * I[2u * sN + i] + (fc.m2 * (gx[2u * G.nx + x] * gyz2)) * c2;
+			vy_next = v1;
+			vz_next = v2;
+		}
+	}
+}
+
 //! The points [r.x, r.y) of a point operation that the filter passes (and any grouped entries in order)
 #define CM_POINT_KERNELS(name, Op) \
 kernel void name(constant Op& op [[buffer(0)]], constant ulong2& r [[buffer(1)]], constant CM_PointFilter& filter [[buffer(2)]], \
@@ -124,14 +250,8 @@ kernel void energy_lines(const device float* volt [[buffer(0)]], const device fl
 }
 
 // =========================================================================
-// Multi-step 2.5D Wavefront Temporal Blocking Kernels (K = 4)
+// Multi-step 2.5D Wavefront Temporal Blocking Kernels (K = 2, 3, 4)
 // =========================================================================
-
-struct WF_BranchlessCombo
-{
-	float vv0, vv1, vv2;
-	float m0, m1, m2;
-};
 
 struct WF_Tile
 {
@@ -186,7 +306,8 @@ inline float wf_eval_excite(constant WF_Excite& e, uint ts)
 	return e.amp * sig[pos];
 }
 
-// Tier 0: Pure Uniform/Graded Lossless Wavefront (K=2, 3, 4; ZERO index/combo reads, ZERO branches!)
+// Tier 0: Single-Dispatch Uniform/Graded Lossless Wavefront (K=2, 3, 4)
+// Includes pre-filtered bitmask excites/probes so ALL tiles of a uniform model run in ONE dispatch (ZERO PSO switch!).
 #define WF_STAGE_UNIFORM(s, vp0, vp1, vp2, ip0, ip1, ip2, gxv0, gxv1, gxv2, gxi0, gxi1, gxi2) \
 { \
 	int xs = x - s; \
@@ -205,6 +326,31 @@ inline float wf_eval_excite(constant WF_Excite& e, uint ts)
 	float vn0 = v0 + (gxv0 * gyz_v0) * c0; \
 	float vn1 = v1 + (gxv1 * gyz_v1) * c1; \
 	float vn2 = v2 + (gxv2 * gyz_v2) * c2; \
+	if (my_exc_v_mask && xs >= 0 && xs < int(P.nx)) { \
+		uint t_step = P.ts + uint(s); \
+		ulong m = my_exc_v_mask; \
+		while (m) { \
+			uint e = uint(ctz(m)); m &= (m - 1ul); \
+			if (excites[e].x == uint(xs)) { \
+				float dv = wf_eval_excite(excites[e], t_step); \
+				if (excites[e].comp == 0u) vn0 += dv; \
+				else if (excites[e].comp == 1u) vn1 += dv; \
+				else vn2 += dv; \
+			} \
+		} \
+	} \
+	if (my_prb_mask && xs >= x_core_start && xs < x_core_end) { \
+		uint t_step = P.ts + uint(s); \
+		ulong m = my_prb_mask; \
+		while (m) { \
+			uint p = uint(ctz(m)); m &= (m - 1ul); \
+			if (probes[p].x == uint(xs)) { \
+				device float* rec = reinterpret_cast<device float*>(probes[p].records_addr); \
+				float val = (probes[p].comp == 0u) ? vn0 : ((probes[p].comp == 1u) ? vn1 : vn2); \
+				rec[t_step % probes[p].length] = val; \
+			} \
+		} \
+	} \
 	float iold0 = ip0, iold1 = ip1, iold2 = ip2; \
 	ip0 = i0; ip1 = i1; ip2 = i2; \
 	float vprev0 = vp0, vprev1 = vp1, vprev2 = vp2; \
@@ -226,6 +372,19 @@ inline float wf_eval_excite(constant WF_Excite& e, uint ts)
 	} else { \
 		i0 = iold0; i1 = iold1; i2 = iold2; \
 	} \
+	if (my_exc_i_mask && xs - 1 >= 0 && xs - 1 < int(P.nx)) { \
+		uint t_step = P.ts + uint(s); \
+		ulong m = my_exc_i_mask; \
+		while (m) { \
+			uint e = uint(ctz(m)); m &= (m - 1ul); \
+			if (excites[e].x == uint(xs - 1)) { \
+				float di = wf_eval_excite(excites[e], t_step); \
+				if (excites[e].comp == 3u) i0 += di; \
+				else if (excites[e].comp == 4u) i1 += di; \
+				else i2 += di; \
+			} \
+		} \
+	} \
 	v0 = vprev0; v1 = vprev1; v2 = vprev2; \
 }
 
@@ -237,6 +396,8 @@ kernel void NAME(device const float* Vin [[buffer(0)]], \
                  constant WF_Params& P [[buffer(4)]], \
                  device const WF_Tile* tiles [[buffer(5)]], \
                  constant float* g_axes [[buffer(6)]], \
+                 constant WF_Excite* excites [[buffer(7)]], \
+                 constant WF_Probe* probes [[buffer(8)]], \
                  uint3 tgid [[threadgroup_position_in_grid]], \
                  uint3 tid [[thread_position_in_threadgroup]]) \
 { \
@@ -259,6 +420,21 @@ kernel void NAME(device const float* Vin [[buffer(0)]], \
 	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1)); \
 	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1)); \
 	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1)); \
+	ulong my_exc_v_mask = 0ul, my_exc_i_mask = 0ul, my_prb_mask = 0ul; \
+	if ((T.has_exc & 1u) && valid) { \
+		for (uint e = 0; e < P.num_exc; ++e) { \
+			if (excites[e].y == uint(y) && excites[e].z == uint(z)) { \
+				if (excites[e].comp < 3u) my_exc_v_mask |= (1ul << e); \
+				else my_exc_i_mask |= (1ul << e); \
+			} \
+		} \
+	} \
+	if ((T.has_exc & 2u) && own_yz) { \
+		for (uint p = 0; p < P.num_probes; ++p) { \
+			if (probes[p].y == uint(y) && probes[p].z == uint(z)) \
+				my_prb_mask |= (1ul << p); \
+		} \
+	} \
 	constant float* gxv = g_axes; \
 	constant float* gyv = gxv + 3 * P.nx; \
 	constant float* gzv = gyv + 3 * P.ny; \

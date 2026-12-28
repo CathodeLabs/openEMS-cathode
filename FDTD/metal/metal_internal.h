@@ -85,7 +85,14 @@ struct GPU_Backend_Metal::Impl
 	id<MTLBuffer> volt, curr;
 	//! The main updates on the cell model (see Init()): per field the node index (16 or 32 bit) and the kernel arguments
 	id<MTLComputePipelineState> update[2];
+	id<MTLComputePipelineState> update_fast[2];
+	bool has_fast_x4 = false;
+	bool field_stateless[2] = {false, false};
+	uint32_t sp_nx = 0, sp_ny = 0, sp_nz = 0;
+	std::vector<uint32_t> state_prefix[2]; // 3D prefix sum over 4x4x4 blocks for O(1) box-stateless test
 	id<MTLBuffer> cm_index[2];
+	id<MTLBuffer> cm_fast[2];
+	id<MTLBuffer> cm_g_axes;
 	id<MTLBuffer> cm_state[2];
 	size_t cm_state_bytes[2] = {0, 0};
 	unsigned int cm_slot_floats[2] = {0, 0};

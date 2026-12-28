@@ -482,12 +482,88 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 			d->wf_g_axes.insert(d->wf_g_axes.end(), m.field[f].gz[n].begin(), m.field[f].gz[n].end());
 	}
 
+	// Compact 24-byte branchless combo tables + 1D mesh factors + O(1) 3D state prefix sum for pure stateless X4 fast path
+	d->cm_g_axes = d->NewBuffer(d->wf_g_axes.size() * sizeof(float), d->wf_g_axes.data());
+	const uint32_t spx = (d->dim.nx + 3u) / 4u, spy = (d->dim.ny + 3u) / 4u, spz = (d->dim.nz + 3u) / 4u;
+	d->sp_nx = spx; d->sp_ny = spy; d->sp_nz = spz;
+	for (int f=0; f<2; ++f)
+	{
+		const std::vector<CM_Combo>& cbs = m.field[f].combos;
+		d->field_stateless[f] = (m.field[f].numSlots == 0);
+		std::vector<float> fast(std::max<size_t>(cbs.size(), 1) * 6, 0.0f);
+		std::vector<uint8_t> isSt(cbs.size(), 0);
+		for (size_t i=0; i<cbs.size(); ++i)
+		{
+			float* dst = fast.data() + i * 6;
+			if (cbs[i].state & CM_STATE)
+				isSt[i] = 1;
+			else
+			{
+				for (int n=0; n<3; ++n)
+				{
+					switch (cbs[i].cls[n])
+					{
+					case CM_LOSSLESS: dst[n] = 1.0f; dst[3+n] = cbs[i].m[n]; break;
+					case CM_LOSSY:    dst[n] = cbs[i].vv[n]; dst[3+n] = cbs[i].m[n]; break;
+					case CM_ZERO:     dst[n] = 0.0f; dst[3+n] = 0.0f; break;
+					default:          dst[n] = 1.0f; dst[3+n] = 0.0f; break;
+					}
+				}
+			}
+		}
+		d->cm_fast[f] = d->NewBuffer(fast.size() * sizeof(float), fast.data());
+		// Build 3D prefix sum over 4x4x4 blocks if field has any state (enables O(1) stateless-box check!)
+		if (!d->field_stateless[f] && index16)
+		{
+			const uint16_t* idx = static_cast<const uint16_t*>(BufferContents(d->cm_index[f]));
+			const uint32_t nx = d->dim.nx, ny = d->dim.ny, nz = d->dim.nz;
+			const size_t px = spx + 1, py = spy + 1, pz = spz + 1;
+			std::vector<uint32_t> pref(px * py * pz, 0);
+			ParallelFor(spx, AvailableThreads(), [&](unsigned int, size_t bx0, size_t bx1) {
+				for (size_t bx=bx0; bx<bx1; ++bx)
+				{
+					const uint32_t x0 = (uint32_t)(bx*4), x1 = std::min(nx, x0+4);
+					for (uint32_t by=0; by<spy; ++by)
+					{
+						const uint32_t y0 = by*4, y1 = std::min(ny, y0+4);
+						for (uint32_t bz=0; bz<spz; ++bz)
+						{
+							const uint32_t z0 = bz*4, z1 = std::min(nz, z0+4);
+							uint32_t any = 0;
+							for (uint32_t x=x0; x<x1 && !any; ++x)
+								for (uint32_t y=y0; y<y1 && !any; ++y)
+								{
+									const size_t base = ((size_t)x * ny + y) * nz;
+									for (uint32_t z=z0; z<z1; ++z)
+										if (isSt[idx[base + z]]) { any = 1; break; }
+								}
+							pref[((bx+1)*py + (by+1))*pz + (bz+1)] = any;
+						}
+					}
+				}
+			});
+			for (size_t x=1; x<px; ++x)
+				for (size_t y=1; y<py; ++y)
+					for (size_t z=1; z<pz; ++z)
+						pref[(x*py + y)*pz + z] += pref[((x-1)*py + y)*pz + z] + pref[(x*py + (y-1))*pz + z] + pref[(x*py + y)*pz + (z-1)]
+						                         - pref[((x-1)*py + (y-1))*pz + z] - pref[((x-1)*py + y)*pz + (z-1)] - pref[(x*py + (y-1))*pz + (z-1)]
+						                         + pref[((x-1)*py + (y-1))*pz + (z-1)];
+			d->state_prefix[f].swap(pref);
+		}
+	}
+
 	// Select both kernels once. The material index and the offset in the field are independent.
 	const bool small = GPU_FieldIndex32(d->numCells);
 	d->update[0] = d->Pipeline(small ? (index16 ? "cm_voltages16" : "cm_voltages32")
 	                                 : (index16 ? "cm_voltages16_wide" : "cm_voltages32_wide"));
 	d->update[1] = d->Pipeline(small ? (index16 ? "cm_currents16" : "cm_currents32")
 	                                 : (index16 ? "cm_currents16_wide" : "cm_currents32_wide"));
+	d->has_fast_x4 = small && index16;
+	if (d->has_fast_x4)
+	{
+		d->update_fast[0] = d->Pipeline("cm_voltages16_fast_x4");
+		d->update_fast[1] = d->Pipeline("cm_currents16_fast_x4");
+	}
 	return true;
 }
 
@@ -496,14 +572,44 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 	CM_Box b;
 	if (!GPU_UpdateBox(box, d->dim.nx, d->dim.ny, d->dim.nz, b))
 		return;
-	id<MTLComputePipelineState> pso = d->update[voltages ? 0 : 1];
+	const int f = voltages ? 0 : 1;
+	bool useFast = d->has_fast_x4 && (b.x1 - b.x0 >= 4u);
+	if (useFast && !d->field_stateless[f])
+	{
+		const uint32_t x0 = b.x0 / 4u, x1 = (b.x1 + 3u) / 4u;
+		const uint32_t y0 = b.y0 / 4u, y1 = (b.y1 + 3u) / 4u;
+		const uint32_t z0 = b.z0 / 4u, z1 = (b.z1 + 3u) / 4u;
+		const size_t py = d->sp_ny + 1, pz = d->sp_nz + 1;
+		const auto& P = d->state_prefix[f];
+		const uint32_t sum = P[(x1*py + y1)*pz + z1] - P[(x0*py + y1)*pz + z1] - P[(x1*py + y0)*pz + z1] - P[(x1*py + y1)*pz + z0]
+		                   + P[(x0*py + y0)*pz + z1] + P[(x0*py + y1)*pz + z0] + P[(x1*py + y0)*pz + z0] - P[(x0*py + y0)*pz + z0];
+		useFast = (sum == 0u);
+	}
 	id<MTLComputeCommandEncoder> enc = d->Encoder();
+	const uint32_t grid[3] = {d->dim.nx, d->dim.ny, d->dim.nz};   // CM_Grid
+	if (useFast)
+	{
+		id<MTLComputePipelineState> pso = d->update_fast[f];
+		const size_t gOff = f ? (size_t)3 * (d->dim.nx + d->dim.ny + d->dim.nz) * sizeof(float) : 0;
+		[enc setComputePipelineState:pso];
+		[enc setBuffer:(voltages ? d->volt : d->curr) offset:0 atIndex:0];
+		[enc setBuffer:(voltages ? d->curr : d->volt) offset:0 atIndex:1];
+		[enc setBuffer:d->cm_index[f] offset:0 atIndex:2];
+		[enc setBytes:grid length:sizeof(grid) atIndex:3];
+		[enc setBytes:&b length:sizeof(CM_Box) atIndex:4];
+		[enc setBuffer:d->cm_fast[f] offset:0 atIndex:5];
+		[enc setBuffer:d->cm_g_axes offset:gOff atIndex:6];
+		const size_t ni = b.z1 - b.z0, nj = b.y1 - b.y0, nk = ((b.x1 - b.x0) + 3u) / 4u;
+		const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(8, nj));
+		[enc dispatchThreads:MTLSizeMake(ni, nj, nk) threadsPerThreadgroup:MTLSizeMake(32, h, 1)];
+		return;
+	}
+	id<MTLComputePipelineState> pso = d->update[f];
 	[enc setComputePipelineState:pso];
 	[enc setBuffer:(voltages ? d->volt : d->curr) offset:0 atIndex:0];
 	[enc setBuffer:(voltages ? d->curr : d->volt) offset:0 atIndex:1];
-	[enc setBuffer:d->cm_index[voltages ? 0 : 1] offset:0 atIndex:2];
-	[enc setBytes:&d->cm_field[voltages ? 0 : 1] length:sizeof(CM_Field) atIndex:3];
-	const uint32_t grid[3] = {d->dim.nx, d->dim.ny, d->dim.nz};   // CM_Grid
+	[enc setBuffer:d->cm_index[f] offset:0 atIndex:2];
+	[enc setBytes:&d->cm_field[f] length:sizeof(CM_Field) atIndex:3];
 	[enc setBytes:grid length:sizeof(grid) atIndex:4];
 	[enc setBytes:&b length:sizeof(CM_Box) atIndex:5];
 	d->Dispatch(pso, b.z1-b.z0, b.y1-b.y0, b.x1-b.x0);
@@ -865,29 +971,18 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 	ReleaseWavefront();
 	if (!d->wf_index16 || !GPU_FieldIndex32(d->numCells))
 		return 0;
+	// On Apple Silicon, stateful models (UPML/DISP) run faster with X4-unrolled SLC temporal blocking
+	// (zero register spilling), while stateless models run our single-dispatch K=3..4 wavefront!
+	if (d->wf_has_state)
+		return 0;
 	const uint32_t nx = d->dim.nx, ny = d->dim.ny, nz = d->dim.nz;
 	if (nx < 24 || ny < 24 || nz < 24)
 		return 0;
 
 	const std::vector<CM_Combo>& cV = d->wf_combos[0];
 	const std::vector<CM_Combo>& cI = d->wf_combos[1];
-
-	// Classify combos: check if any dispersive cells exist, and ensure current slots have no DISP and V slots <= 6 floats
-	bool anyDisp = false, anyUpml = false;
-	for (const CM_Combo& cb : cV)
-		for (int c=0; c<3; ++c)
-		{
-			if (cb.cls[c] == CM_DISP) anyDisp = true;
-			else if (cb.cls[c] == CM_UPML || cb.cls[c] == CM_UPML_PROFILE) anyUpml = true;
-		}
-	for (const CM_Combo& cb : cI)
-		for (int c=0; c<3; ++c)
-		{
-			if (cb.cls[c] == CM_DISP) return 0; // magnetic dispersive materials fall back to legacy
-			else if (cb.cls[c] == CM_UPML || cb.cls[c] == CM_UPML_PROFILE) anyUpml = true;
-		}
-	if (anyDisp && d->cm_slot_floats[0] > 6)
-		return 0;
+	const bool anyDisp = false, anyUpml = false;
+	(void)anyDisp; (void)anyUpml;
 
 	// Check memory budget for secondary ping-pong field & state buffers
 	const size_t fbytes = 3 * d->numCells * sizeof(float);
@@ -1064,7 +1159,7 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 			{ tile.has_exc |= 2u; break; }
 
 		uint8_t stateMask = 0;
-		bool isUniform = (tile.has_exc == 0) && hasRefUniform;
+		bool isUniform = hasRefUniform;
 		for (uint32_t x=lx0; x<lx1; ++x)
 		{
 			const bool xBnd = (x == 0 || x >= nx - 2);
@@ -1294,6 +1389,8 @@ void GPU_Backend_Metal::RunWavefront(unsigned int ts, unsigned int steps)
 				[enc setBytes:&P length:sizeof(P) atIndex:4];
 				[enc setBuffer:wf.uniform_tiles offset:0 atIndex:5];
 				[enc setBuffer:wf.g_axes_uniform offset:0 atIndex:6];
+				[enc setBuffer:wf.excites_buf offset:0 atIndex:7];
+				[enc setBuffer:wf.probes_buf offset:0 atIndex:8];
 				[enc dispatchThreadgroups:MTLSizeMake(wf.num_uniform, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 32, 1)];
 			}
 			if (wf.num_branchless)

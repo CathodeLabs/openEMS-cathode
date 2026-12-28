@@ -279,8 +279,9 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 			else
 				cout << "Engine_GPU: last-level cache unknown, tiles for 8 to 256 MiB" << endl;
 		}
+		const unsigned int maxK = m_SharedMemory ? 13u : 8u;
 		auto add = [&](std::vector<Tile>& list, unsigned int wS, unsigned int wM) {
-			const unsigned int k = std::min(8u, (std::min(wS, wM)>0) ? (std::min(wS, wM)-1)/2 : 0);
+			const unsigned int k = std::min(maxK, (std::min(wS, wM)>0) ? (std::min(wS, wM)-1)/2 : 0);
 			const unsigned int count = Engine_BlockedPlan::TileCount(numLines[S], wS)*Engine_BlockedPlan::TileCount(numLines[M], wM);
 			if ((k>=2) && (count>=2) && (list.empty() || (list.back().wS!=wS)))
 				list.push_back(Tile{k, wS, wM});
