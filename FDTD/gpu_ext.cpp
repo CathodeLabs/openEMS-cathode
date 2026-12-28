@@ -76,7 +76,10 @@ void GPU_PointList::Init(GPU_Backend* b, const unsigned int numLines[3], const s
 {
 	m_B = b;
 	for (int a=0; a<3; ++a)
-		m_Lines[a] = numLines[a];
+	{
+		m_Bounds.start[a] = numLines[a];
+		m_Bounds.stop[a] = 0;
+	}
 	std::vector<uint64_t> nodes;
 	AddNodes(nodes, flat, numLines);
 	const uint64_t nyz = (uint64_t)numLines[1]*numLines[2];
@@ -94,18 +97,28 @@ void GPU_PointList::Init(GPU_Backend* b, const unsigned int numLines[3], const s
 		m_X[n] = x[m_Order[n]];
 		yz[2*n] = (uint32_t)((node/numLines[2])%numLines[1]);
 		yz[2*n+1] = (uint32_t)(node%numLines[2]);
+		const unsigned int pos[3] = {m_X[n], yz[2*n], yz[2*n+1]};
+		for (int a=0; a<3; ++a)
+		{
+			m_Bounds.start[a] = std::min(m_Bounds.start[a], pos[a]);
+			m_Bounds.stop[a] = std::max(m_Bounds.stop[a], pos[a]+1);
+		}
 	}
 	m_YZ = Upload(b, yz);
 }
 
 void GPU_PointList::Run(GPU_PointOp kind, const void* op, const Engine_Box& box, bool serial) const
 {
+	for (int a=0; a<3; ++a)
+		if ((box.stop[a]<=m_Bounds.start[a]) || (box.start[a]>=m_Bounds.stop[a]))
+			return;
 	const uint64_t begin = std::lower_bound(m_X.begin(), m_X.end(), box.start[0]) - m_X.begin();
 	const uint64_t end = std::lower_bound(m_X.begin(), m_X.end(), box.stop[0]) - m_X.begin();
 	if (begin>=end)
 		return;
 	CM_PointFilter filter = CM_PointFilter();
-	if ((box.start[1]>0) || (box.stop[1]<m_Lines[1]) || (box.start[2]>0) || (box.stop[2]<m_Lines[2]))
+	if ((box.start[1]>m_Bounds.start[1]) || (box.stop[1]<m_Bounds.stop[1]) ||
+	    (box.start[2]>m_Bounds.start[2]) || (box.stop[2]<m_Bounds.stop[2]))
 		filter = CM_PointFilter{m_YZ, box.start[1], box.stop[1], box.start[2], box.stop[2]};
 	m_B->RunPoints(kind, op, begin, end, serial, filter);
 }
@@ -350,14 +363,14 @@ public:
 
 	virtual void Hook(bool currents, GPU_Hook h, const Engine_Box& box, unsigned int ts)
 	{
-		if (!currents && (h!=GPU_POST))
-			Run(box, ts, h==GPU_PRE);
+		if (!currents && (h==GPU_APPLY))
+			Run(box, ts);
 	}
 	virtual bool MidStepNodes(std::vector<uint64_t>& volt, std::vector<uint64_t>&) const {volt.insert(volt.end(), m_Nodes.begin(), m_Nodes.end()); return true;}
 
 protected:
 	// the rings hold timesteps ts, ts-1, ts-2 at [ts%3], [(ts+2)%3], [(ts+1)%3], see Engine_Ext_LumpedRLC
-	void Run(const Engine_Box& box, unsigned int ts, bool pre)
+	void Run(const Engine_Box& box, unsigned int ts)
 	{
 		m_Op.volt = m_B->DeviceField(false);
 		m_Op.Vd0 = m_Vd[ts%3];
@@ -366,17 +379,13 @@ protected:
 		m_Op.J0 = m_J[ts%3];
 		m_Op.J1 = m_J[(ts+2)%3];
 		m_Op.J2 = m_J[(ts+1)%3];
-		if (pre)
+		// Every element on a shared edge must read the same voltage before the last writer wins.
+		m_Op.mode = m_Serial ? Op_LumpedRLC::COMPUTE : Op_LumpedRLC::APPLY;
+		m_List.Run(GPU_OP_LUMPED_RLC, &m_Op, box, false);
+		if (m_Serial)
 		{
-			m_Op.mode = 0;
-			m_List.Run(GPU_OP_LUMPED_RLC, &m_Op, box, false);
-			return;
-		}
-		// the passes of the engine extension: elements on one edge see each other's values as there
-		for (int mode=1; mode<=3; ++mode)
-		{
-			m_Op.mode = mode;
-			m_List.Run(GPU_OP_LUMPED_RLC, &m_Op, box, m_Serial && (mode==3));
+			m_Op.mode = Op_LumpedRLC::WRITE_BACK;
+			m_List.Run(GPU_OP_LUMPED_RLC, &m_Op, box, true);
 		}
 	}
 

@@ -102,7 +102,7 @@ protected:
 	GPU_Backend* m_B = NULL;
 	std::vector<size_t> m_Order;
 	std::vector<unsigned int> m_X;   //!< x of the sorted points
-	unsigned int m_Lines[3] = {0, 0, 0};
+	Engine_Box m_Bounds = {};   //!< points outside a tile need no device dispatch
 	const uint32_t* m_YZ = NULL;   //!< on the device: y and z of the sorted points
 };
 

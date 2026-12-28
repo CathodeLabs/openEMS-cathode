@@ -99,8 +99,7 @@ struct Op_Sheet
 	}
 };
 
-//! Lumped RLC elements (Engine_Ext_LumpedRLC): mode 0 the parallel inductor current (pre),
-//! 1 read the node voltage, 2 the new node voltage and J, 3 write it (the passes of the engine extension)
+//! Lumped RLC elements (Engine_Ext_LumpedRLC): independent edges in one pass, shared edges with a separate write.
 struct Op_LumpedRLC
 {
 	CM_GLOBAL float* volt;
@@ -111,23 +110,21 @@ struct Op_LumpedRLC
 	CM_GLOBAL float* Il;
 	CM_GLOBAL float *Vd0, *Vd1, *Vd2;   //!< the rings at this timestep: ts, ts-1, ts-2
 	CM_GLOBAL float *J0, *J1, *J2;
+	enum {APPLY, COMPUTE, WRITE_BACK};
 	int32_t mode;
 
 	CM_FN void operator()(uint64_t n) const
 	{
-		switch (mode)
+		if (mode!=WRITE_BACK)
 		{
-		case 0: Il[n] += (i2v[n])*(ilv[n])*Vd1[n]; break;
-		case 1: Vd0[n] = volt[index[n]]; break;
-		case 2:
-		{
-			const float Y = Vd0[n] - Il[n] + (vv1[n])*Vd1[n] + (vv2[n])*Vd2[n] + (vj1[n])*J1[n] + (vj2[n])*J2[n];
+			// The pre-update only reads the previous voltage and changes this element's private state.
+			Il[n] += (i2v[n])*(ilv[n])*Vd1[n];
+			const float Y = volt[index[n]] - Il[n] + (vv1[n])*Vd1[n] + (vv2[n])*Vd2[n] + (vj1[n])*J1[n] + (vj2[n])*J2[n];
 			Vd0[n] = Y - (share[n])*Y;
 			J0[n] = (jv0[n])*Vd0[n] + (jv1[n])*Vd1[n] + (jv2[n])*Vd2[n] + (jj1[n])*J1[n] + (jj2[n])*J2[n];
-			break;
 		}
-		default: volt[index[n]] = Vd0[n]; break;
-		}
+		if (mode!=COMPUTE)
+			volt[index[n]] = Vd0[n];
 	}
 };
 
