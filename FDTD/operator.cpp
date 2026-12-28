@@ -2286,6 +2286,12 @@ void Operator::Calc_EC_Range(unsigned int xStart, unsigned int xStop, EC_Table* 
 	double inEC[4];
 	EC_Table::Entry entry;
 	std::memset(&entry, 0, sizeof(entry));
+	bool hasBgId = false;
+	uint32_t bgId = 0;
+	const bool noMatArrays = (!m_epsR_ptr && !m_kappa_ptr && !m_mueR_ptr && !m_sigma_ptr);
+	const bool bgValid = (GetBackgroundMueR()!=0) && std::isfinite(GetBackgroundEpsR())
+	                     && std::isfinite(GetBackgroundKappa()) && std::isfinite(GetBackgroundMueR())
+	                     && std::isfinite(GetBackgroundSigma());
 	for (pos[0]=xStart; pos[0]<=xStop; ++pos[0])
 	{
 		for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
@@ -2294,6 +2300,23 @@ void Operator::Calc_EC_Range(unsigned int xStart, unsigned int xStop, EC_Table* 
 				pos[0], pos[1], -1,
 				CSProperties::MATERIAL
 			);
+
+			if (table && vPrims.empty() && noMatArrays && bgValid)
+			{
+				if (!hasBgId)
+				{
+					EC_Table::Entry bg;
+					std::memset(&bg, 0, sizeof(bg));
+					const double bgMat[4] = {GetBackgroundEpsR()*EPS0, GetBackgroundKappa(), GetBackgroundMueR()*MUE0, GetBackgroundSigma()};
+					for (int n=0; n<3; ++n)
+						for (int k=0; k<4; ++k)
+							bg.v[4*n + k] = bgMat[k];
+					bgId = table->Intern(bg);
+					hasBgId = true;
+				}
+				std::fill_n(&m_ECIndex(pos[0], pos[1], 0), numLines[2], bgId);
+				continue;
+			}
 
 			for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
 			{
@@ -2590,6 +2613,22 @@ void Operator::CalcPEC_Range(unsigned int startX, unsigned int stopX, unsigned i
 				pos[0], pos[1], -1,
 				(CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL)
 			);
+
+			if (!m_Snap)
+			{
+				bool needScan = false;
+				for (CSPrimitives* prim : vPrims)
+				{
+					CSProperties* prop = prim->GetProperty();
+					if ((prop && (prop->GetType()==CSProperties::METAL)) || !prim->GetPrimitiveUsed())
+					{
+						needScan = true;
+						break;
+					}
+				}
+				if (!needScan)
+					continue;
+			}
 
 			for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
 			{
