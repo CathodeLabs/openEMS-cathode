@@ -146,7 +146,7 @@ void Engine_GPU::PrepareBlocking()
 		m_Replay->DiscardBlock();
 	m_Replay = nullptr;
 	const char* replay = getenv("OPENEMS_GPU_REPLAY");
-	if (replay && std::string(replay)!="0" && !m_ParentBackend && !m_SubGrid)
+	if (replay && *replay && std::string(replay)!="0" && !m_ParentBackend && !m_SubGrid)
 	{
 		if (std::string(replay)!="1")
 			throw std::invalid_argument("OPENEMS_GPU_REPLAY must be 0 or 1");
