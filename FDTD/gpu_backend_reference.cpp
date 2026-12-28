@@ -64,6 +64,13 @@ bool GPU_Backend_Reference::Init(const Operator* op, const GPU_CellModel& model)
 	return true;
 }
 
+// ParallelFor creates new threads for each call. Run small tiles and point
+// lists on the caller to avoid exhausting system threads in long simulations.
+static unsigned int ReferenceThreads(size_t count)
+{
+	return (unsigned int)std::min<size_t>(AvailableThreads(), std::max<size_t>(1, count/32768));
+}
+
 // the kernels of the device backends (kernels/cell_update.h) on the nodes of the box, an x plane per item
 void GPU_Backend_Reference::Update(bool voltages, const Engine_Box& box)
 {
@@ -75,11 +82,8 @@ void GPU_Backend_Reference::Update(bool voltages, const Engine_Box& box)
 	float* I = m_curr.data();
 	const uint32_t* index = m_Model->field[voltages ? 0 : 1].index.data();
 	const CM_Field& F = m_Field[voltages ? 0 : 1];
-	// A blocked step can issue hundreds of tiny boxes. ParallelFor creates fresh
-	// threads, so give each at least 32k nodes and run smaller boxes on the caller.
 	const size_t nodes = (size_t)(b.x1-b.x0)*(b.y1-b.y0)*(b.z1-b.z0);
-	const unsigned int threads = (unsigned int)std::min<size_t>(AvailableThreads(), std::max<size_t>(1, nodes/32768));
-	ParallelFor(b.x1-b.x0, threads, [&](unsigned int, size_t begin, size_t end) {
+	ParallelFor(b.x1-b.x0, ReferenceThreads(nodes), [&](unsigned int, size_t begin, size_t end) {
 		for (unsigned int x=b.x0+(unsigned int)begin; x<b.x0+end; ++x)
 			for (unsigned int y=b.y0; y<b.y1; ++y)
 				for (unsigned int z=b.z0; z<b.z1; ++z)
@@ -142,14 +146,7 @@ template <typename Op>
 void Run(const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& f)
 {
 	const Op& o = *(const Op*)op;
-	if (serial || (end-begin<1024))
-	{
-		for (uint64_t n=begin; n<end; ++n)
-			if (f(n))
-				o(n);
-		return;
-	}
-	ParallelFor(end-begin, AvailableThreads(), [&](unsigned int, size_t b, size_t e) {
+	ParallelFor(end-begin, serial ? 1 : ReferenceThreads(end-begin), [&](unsigned int, size_t b, size_t e) {
 		for (size_t n=b; n<e; ++n)
 			if (f(begin+n))
 				o(begin+n);
