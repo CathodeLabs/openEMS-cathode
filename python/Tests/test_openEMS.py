@@ -429,9 +429,11 @@ class Test_Run(unittest.TestCase):
         self.assertInDir(os.path.join(self.tmp.name, 'real'))
 
     def test_nonfinite_gpu_cache(self):
-        with patch.dict(os.environ, OPENEMS_GPU_CACHE='inf', OPENEMS_GPU_TBLOCK=''):
-            with self.assertRaisesRegex(ValueError, 'OPENEMS_GPU_CACHE'):
-                self.fdtd.Run('sim', engine='gpu-reference', numThreads=1, verbose=0)
+        # 1e303 is finite in MiB but overflows in bytes.
+        for value in ('inf', '1e303'):
+            with self.subTest(value=value), patch.dict(os.environ, OPENEMS_GPU_CACHE=value, OPENEMS_GPU_TBLOCK=''):
+                with self.assertRaisesRegex(ValueError, 'OPENEMS_GPU_CACHE'):
+                    self.fdtd.Run('sim', engine='gpu-reference', numThreads=1, verbose=0)
 
     def test_memory_check(self):
         # too little free memory for the fields of the mesh stops the setup before the build, unless told not to check

@@ -198,17 +198,19 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 		// its size, if the backend tells it (or OPENEMS_GPU_CACHE): whole planes in 1/2, 3/4 and all of it, square
 		// tiles in 1/8, 1/4 and 1/2 (they drift along two axes, measured: smaller ones faster); otherwise use a range of sizes.
 		// The trials keep the fastest
+		const double MiB = 1048576.0;
 		std::string source;
 		double cache = (double)m_Backend->CacheBytes(source);
 		if (const double mib = Engine_NumberFromEnv("OPENEMS_GPU_CACHE", 0, false))
 		{
-			cache = mib*1048576.0;
+			cache = mib*MiB;
+			if (!std::isfinite(cache))
+				throw std::invalid_argument("OPENEMS_GPU_CACHE is too large to represent in bytes");
 			source = "OPENEMS_GPU_CACHE";
 		}
 		const double line = (double)numLines[2]*m_NodeBytes;   // along z, which every tile spans
 		// Without a reported cache size on shared memory, start near the middle of the useful
 		// range. Keep the wider search if even a two-timestep tile (5 planes) will not fit.
-		const double MiB = 1048576.0;
 		const bool compact = m_SharedMemory && cache==0 && 5*line*numLines[M]<=48*MiB;
 		std::vector<double> planeBudgets, squareBudgets;
 		if (cache>0)
@@ -224,13 +226,13 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 		else
 			for (double mib=8; mib<=256; mib*=2)
 			{
-				planeBudgets.push_back(mib*1048576.0);
-				squareBudgets.push_back(mib*1048576.0/4);
+				planeBudgets.push_back(mib*MiB);
+				squareBudgets.push_back(mib*MiB/4);
 			}
 		if (g_settings.GetVerboseLevel()>0)
 		{
 			if (cache>0)
-				cout << "Engine_GPU: last-level cache " << cache/1048576.0 << " MiB, " << source << endl;
+				cout << "Engine_GPU: last-level cache " << cache/MiB << " MiB, " << source << endl;
 			else if (compact)
 				cout << "Engine_GPU: shared memory, tiles for 10 to 48 MiB" << endl;
 			else
