@@ -228,22 +228,25 @@ const GPU_Plugin* GPU_Backend_Metal::Plugin()
 
 GPU_Backend_Metal* GPU_Backend_Metal::New()
 {
-	id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-	if (!device)
-		return NULL;
-	id<MTLCommandQueue> queue = [device newCommandQueue];
-	if (!queue)
+	@autoreleasepool   // a Python caller has none
 	{
-		std::cerr << "GPU_Backend_Metal: command queue allocation failed" << std::endl;
-		return NULL;
+		id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+		if (!device)
+			return NULL;
+		id<MTLCommandQueue> queue = [device newCommandQueue];
+		if (!queue)
+		{
+			std::cerr << "GPU_Backend_Metal: command queue allocation failed" << std::endl;
+			return NULL;
+		}
+		auto impl = std::make_unique<Impl>();
+		impl->ctx = std::make_shared<Metal_Context>();
+		impl->ctx->device = device;
+		impl->ctx->queue = queue;
+		impl->device = device;
+		impl->numCells = 0;
+		return new GPU_Backend_Metal(impl.release());
 	}
-	auto impl = std::make_unique<Impl>();
-	impl->ctx = std::make_shared<Metal_Context>();
-	impl->ctx->device = device;
-	impl->ctx->queue = queue;
-	impl->device = device;
-	impl->numCells = 0;
-	return new GPU_Backend_Metal(impl.release());
 }
 
 GPU_Backend* GPU_Backend_Metal::NewSubGridBackend()
@@ -277,7 +280,10 @@ GPU_Backend_Metal::~GPU_Backend_Metal()
 
 std::string GPU_Backend_Metal::GetName() const
 {
-	return std::string("Metal (") + [[d->device name] UTF8String] + ")";
+	@autoreleasepool   // a Python caller has none
+	{
+		return std::string("Metal (") + [[d->device name] UTF8String] + ")";
+	}
 }
 
 bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
