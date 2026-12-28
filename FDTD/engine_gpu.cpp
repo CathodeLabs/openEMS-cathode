@@ -138,24 +138,19 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 {
 	// A recording belongs to just one schedule, with fixed bindings for every launch.
 	if (m_Replay)
-		m_Replay->DiscardBlock();
-	m_Replay = nullptr;
+		m_Backend->DiscardBlock();
+	m_Replay = false;
 	const char* replay = getenv("OPENEMS_GPU_REPLAY");
 	if (replay && *replay && std::string(replay)!="0" && !m_ParentBackend && !m_SubGrid)
 	{
 		if (std::string(replay)!="1")
 			throw std::invalid_argument("OPENEMS_GPU_REPLAY must be 0 or 1");
-		m_Replay = dynamic_cast<GPU_BlockReplay*>(m_Backend);
-		if (!m_Replay || !m_Replay->Available())
-		{
+		if (!m_Backend->CanReplayBlock())
 			cerr << "Engine_GPU: block replay unavailable with this backend or configuration" << endl;
-			m_Replay = nullptr;
-		}
 		else if (!std::all_of(m_GPU_exts.begin(), m_GPU_exts.end(), [](const GPU_Extension* e) {return e->CanReplayBlock();}))
-		{
 			cerr << "Engine_GPU: block replay disabled for this model's extensions" << endl;
-			m_Replay = nullptr;
-		}
+		else
+			m_Replay = true;
 	}
 	m_BlockCandidates.clear();
 	m_Block = -1;
@@ -332,7 +327,7 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 void Engine_GPU::StartTrials()
 {
 	if (m_Replay)
-		m_Replay->DiscardBlock();
+		m_Backend->DiscardBlock();
 	MarkTrialsStart();
 	m_Trial = 0;
 	m_TrialSteps = 0;
@@ -437,12 +432,12 @@ void Engine_GPU::RunBlock(const Engine_BlockedPlan& plan)
 	// BlockLength already excludes the host-side periodic checks. Short tails stay direct.
 	if (m_Replay && m_Block>=0 && m_Trial<0 && !m_Fused && &plan==&m_BlockCandidates[m_Block].front())
 	{
-		if (m_Replay->ReplayBlock(numTS, submit))
+		if (m_Backend->ReplayBlock(numTS, submit))
 			m_ReplaySteps += plan.k;
 		else
 		{
 			cerr << "Engine_GPU: block replay unavailable: direct launches for remaining blocks" << endl;
-			m_Replay = nullptr;
+			m_Replay = false;
 			submit();
 		}
 	}
@@ -569,7 +564,7 @@ void Engine_GPU::Reset()
 	if (m_Replay && g_settings.GetVerboseLevel()>0)
 		cout << "Engine_GPU: replayed steps " << m_ReplaySteps << " of " << numTS
 		     << (m_ReplaySteps ? "" : " (no eligible full block after trials)") << endl;
-	m_Replay = nullptr;
+	m_Replay = false;
 	m_ReplaySteps = 0;
 	// the sub-grid backend shares the work stream of ours, the coupling refers to both
 	ClearSubGrid();

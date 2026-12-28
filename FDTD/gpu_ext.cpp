@@ -87,7 +87,7 @@ void GPU_PointList::Init(GPU_Backend* b, const unsigned int numLines[3], const s
 	for (size_t n=0; n<nodes.size(); ++n)
 		x[n] = (unsigned int)(nodes[n]/nyz);
 	m_Order.resize(nodes.size());
-	std::iota(m_Order.begin(), m_Order.end(), 0);
+	std::iota(m_Order.begin(), m_Order.end(), size_t(0));
 	std::stable_sort(m_Order.begin(), m_Order.end(), [&](size_t p, size_t q) {
 		if (x[p]!=x[q])
 			return x[p]<x[q];
@@ -194,6 +194,8 @@ protected:
 	void Apply(int f, const Engine_Box& box, unsigned int ts)
 	{
 		Sources& s = m_Src[f];
+		if (!s.list.Size())
+			return;
 		s.op.field = m_B->DeviceField(f==1);
 		s.op.numTS = ts;
 		s.op.period = 0;
@@ -354,6 +356,8 @@ public:
 	GPU_Ext_LumpedRLC(Operator_Ext_LumpedRLC* op, GPU_Backend* b, const unsigned int numLines[3]) : m_B(b)
 	{
 		const size_t count = op->RLC_count;
+		if (!count)
+			return;
 		std::vector<uint64_t> flat(count);
 		for (size_t n=0; n<count; ++n)
 			flat[n] = FlatIndex(numLines, op->v_RLC_dir[n], op->v_RLC_pos[0][n], op->v_RLC_pos[1][n], op->v_RLC_pos[2][n]);
@@ -384,7 +388,7 @@ public:
 
 	virtual void Hook(bool currents, GPU_Hook h, const Engine_Box& box, unsigned int ts)
 	{
-		if (!currents && (h==GPU_APPLY))
+		if (!currents && (h==GPU_APPLY) && m_List.Size())
 			Run(box, ts);
 	}
 	virtual bool MidStepNodes(std::vector<uint64_t>& volt, std::vector<uint64_t>&) const {volt.insert(volt.end(), m_Nodes.begin(), m_Nodes.end()); return true;}

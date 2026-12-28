@@ -84,20 +84,6 @@ enum GPU_PointOp
 	GPU_OP_DISPERSIVE,
 };
 
-//! Optional backend capability for the selected, full-length blocked plan only.
-struct GPU_BlockReplay
-{
-	//! False when runtime options require individual kernel launches.
-	virtual bool Available() const = 0;
-	//! Invalidate the recording before a plan or a field buffer changes.
-	virtual void DiscardBlock() = 0;
-	//! Record submit() once, then enqueue the same block at ts on the work stream.
-	//! False means nothing was submitted and the caller should revert to direct launches.
-	virtual bool ReplayBlock(unsigned int ts, const std::function<void()>& submit) = 0;
-protected:
-	~GPU_BlockReplay() = default;
-};
-
 //! Abstract interface to the device used by Engine_GPU
 /*!
   A backend owns the device memory: the voltage and current fields and the cell
@@ -162,6 +148,14 @@ public:
 	//! The main voltage or current update on the cell model of the nodes in \a box: a tile of the temporal blocking, or the whole domain
 	virtual void UpdateVoltages(const Engine_Box& box) = 0;
 	virtual void UpdateCurrents(const Engine_Box& box) = 0;
+	//! Can this backend record and replay a fixed block of kernel launches?
+	virtual bool CanReplayBlock() const {return false;}
+	//! Discard the recording before a plan or a field buffer changes.
+	virtual void DiscardBlock() {}
+	//! Record submit() once, then enqueue the block at ts on the work stream.
+	//! False means nothing ran: the caller should issue direct launches instead.
+	virtual bool ReplayBlock(unsigned int ts, const std::function<void()>& submit) {UNUSED(ts); UNUSED(submit); return false;}
+
 	//! Prepare the fused step: the main voltage and current update in one pass over the fields, see FusedUpdate()
 	/*!
 	  \a late are the nodes (x*ny + y)*nz + z, sorted, whose currents must wait for

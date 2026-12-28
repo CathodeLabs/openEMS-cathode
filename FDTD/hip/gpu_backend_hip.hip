@@ -529,7 +529,7 @@ __global__ void set_time_shift(unsigned int* shift, unsigned int value)
 	*shift = value;
 }
 
-bool GPU_Backend_HIP::Available() const
+bool GPU_Backend_HIP::CanReplayBlock() const
 {
 	return !HIP_KernelTimes::Enabled();
 }
