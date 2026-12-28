@@ -758,7 +758,7 @@ class Test_FDDumpRequest(unittest.TestCase):
 
 
 _GPU_ENGINE_SCRIPT = """
-import sys
+import ast, sys
 from CSXCAD import ContinuousStructure
 from openEMS.openEMS import openEMS
 fdtd = openEMS(NrTS=10, EndCriteria=0)
@@ -768,10 +768,13 @@ csx = ContinuousStructure()
 fdtd.SetCSX(csx)
 grid = csx.GetGrid()
 grid.SetDeltaUnit(1e-3)
+kw = dict(verbose=0, engine='gpu')
+kw.update(ast.literal_eval(sys.argv[2]))
+n = kw.pop('lines', 10)
 for d in 'xyz':
-    grid.SetLines(d, range(10))
+    grid.SetLines(d, range(n))
 csx.AddExcitation('ex', 0, [0, 0, 1]).AddBox([4, 4, 4], [4, 4, 6])
-fdtd.Run(sys.argv[1], verbose=0, engine='gpu', **eval(sys.argv[2]))
+fdtd.Run(sys.argv[1], **kw)
 """
 
 
@@ -779,6 +782,22 @@ def _run_gpu_engine(tmp, kw, env):
     return subprocess.run([sys.executable, '-c', _GPU_ENGINE_SCRIPT, os.path.join(tmp, 'sim'), repr(kw)],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           universal_newlines=True, env=env, cwd=tmp)
+
+
+class Test_GPUBlocking(unittest.TestCase):
+    def test_cache_fit(self):
+        # 48**3 nodes at 28 bytes fit in 4 MiB. An explicit tile still takes precedence.
+        kw = dict(engine='gpu-reference', numThreads=1, lines=48, verbose=1)
+        for tile in ('', '4:17'):
+            env = dict(os.environ, OPENEMS_GPU_CACHE='4', OPENEMS_GPU_TBLOCK=tile,
+                       OPENEMS_GPU_REPLAY='0', OPENEMS_GPU_FUSED='0')
+            env.pop('OPENEMS_GPU_TRIAL', None)
+            with self.subTest(tile=tile), tempfile.TemporaryDirectory() as tmp:
+                out = _run_gpu_engine(tmp, kw, env)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual('Engine_GPU: temporal blocking along' in out.stdout, bool(tile))
+                if not tile:
+                    self.assertIn('no temporal blocking: the model fits the cache', out.stdout)
 
 
 class Test_GPUPlugins(unittest.TestCase):
