@@ -121,6 +121,12 @@ GPU_Backend_SYCL::Impl::~Impl()
 	try
 	{
 		Queue().wait();
+	}
+	catch (...)
+	{
+	}
+	try
+	{
 		ctx->copy_queue.wait();
 	}
 	catch (...)
