@@ -149,7 +149,8 @@ void Engine_GPU::PrepareBlocking()
 	// as Engine_CPU: tiles given (no trials then, unless asked for), or the cache size to choose them from
 	std::vector< std::pair<unsigned int, unsigned int> > given;   // (k, W)
 	const bool explicitTile = Engine_TilesFromEnv("OPENEMS_GPU_TBLOCK", given);
-	m_TrialSeconds = Engine_NumberFromEnv("OPENEMS_GPU_TRIAL", given.empty() ? 0.3 : 0, true);
+	const double seconds = m_SharedMemory ? 0.04 : 0.3;
+	m_TrialSeconds = Engine_NumberFromEnv("OPENEMS_GPU_TRIAL", given.empty() ? seconds : 0, true);
 	// tiles of whole planes, cut along x (wM the lines of y), and tiles cut along x and y as well, for planes too large for
 	// the cache: those do not grow with the cross-section. Not along y with a cylinder (its hooks need the whole alpha
 	// axis, y; cutting z, the fast axis, instead was slower than whole planes, measured at 100 and 200 million cells)
@@ -185,7 +186,7 @@ void Engine_GPU::PrepareBlocking()
 	{
 		// the tile: what the main updates read of its lines (GPU_CellModel::NodeBytes()) in the last-level cache. Of
 		// its size, if the backend tells it (or OPENEMS_GPU_CACHE): whole planes in 1/2, 3/4 and all of it, square
-		// tiles in 1/8, 1/4 and 1/2 (they drift along two axes, measured: smaller ones faster); else of 8 to 256 MiB.
+		// tiles in 1/8, 1/4 and 1/2 (they drift along two axes, measured: smaller ones faster); otherwise use a range of sizes.
 		// The trials keep the fastest
 		std::string source;
 		double cache = (double)m_Backend->CacheBytes(source);
@@ -194,11 +195,21 @@ void Engine_GPU::PrepareBlocking()
 			cache = mib*1048576.0;
 			source = "OPENEMS_GPU_CACHE";
 		}
+		const double line = (double)numLines[2]*m_NodeBytes;   // along z, which every tile spans
+		// Without a reported cache size on shared memory, start near the middle of the useful
+		// range. Keep the wider search if even a two-timestep tile (5 planes) will not fit.
+		const double MiB = 1048576.0;
+		const bool compact = m_SharedMemory && cache==0 && 5*line*numLines[M]<=48*MiB;
 		std::vector<double> planeBudgets, squareBudgets;
 		if (cache>0)
 		{
 			planeBudgets = {0.5*cache, 0.75*cache, cache};
 			squareBudgets = {0.125*cache, 0.25*cache, 0.5*cache};
+		}
+		else if (compact)
+		{
+			planeBudgets = {24*MiB, 12*MiB, 48*MiB};
+			squareBudgets = {10*MiB};
 		}
 		else
 			for (double mib=8; mib<=256; mib*=2)
@@ -210,10 +221,11 @@ void Engine_GPU::PrepareBlocking()
 		{
 			if (cache>0)
 				cout << "Engine_GPU: last-level cache " << cache/1048576.0 << " MiB, " << source << endl;
+			else if (compact)
+				cout << "Engine_GPU: shared memory, tiles for 10 to 48 MiB" << endl;
 			else
 				cout << "Engine_GPU: last-level cache unknown, tiles for 8 to 256 MiB" << endl;
 		}
-		const double line = (double)numLines[2]*m_NodeBytes;   // along z, which every tile spans
 		auto add = [&](std::vector<Tile>& list, unsigned int wS, unsigned int wM) {
 			const unsigned int k = std::min(8u, (std::min(wS, wM)>0) ? (std::min(wS, wM)-1)/2 : 0);
 			const unsigned int count = Engine_BlockedPlan::TileCount(numLines[S], wS)*Engine_BlockedPlan::TileCount(numLines[M], wM);
@@ -222,16 +234,18 @@ void Engine_GPU::PrepareBlocking()
 		};
 		std::vector<Tile> planes, squares;
 		for (double bytes : planeBudgets)
-			add(planes, (unsigned int)(bytes/(line*numLines[M])), numLines[M]);
-		// squares only where whole planes hold fewer than 8 timesteps: else those are as fast or faster (measured)
-		if (cutM && (planes.empty() || (planes.back().k<8)))
+			add(planes, (unsigned int)std::min<double>(numLines[S], bytes/(line*numLines[M])), numLines[M]);
+		// On shared memory, a square can win even where whole planes hold 8 timesteps.
+		if (cutM && (compact || planes.empty() || (planes.back().k<8)))
 			for (double bytes : squareBudgets)
 			{
-				const unsigned int w = (unsigned int)std::sqrt(bytes/line);
-				if (w<numLines[M])
+				const unsigned int w = (unsigned int)std::min<double>(numLines[M], std::sqrt(bytes/line));
+				if ((w<numLines[M]) && (!compact || planes.empty() || (w<=numLines[S]/3)))
 					add(squares, w, w);
 			}
-		// the first is the start without trials: the middle square if any, else the smallest plane
+		// Start the short search with a plane tile, the wide search with the middle square if any.
+		if (compact)
+			tiles.swap(planes);
 		if (!squares.empty())
 		{
 			const size_t mid = squares.size()/2;
@@ -432,19 +446,28 @@ void Engine_GPU::TrialProgress(unsigned int steps)
 		// the first steps of a candidate are not timed (the warm-up of its kernels and caches)
 		TrialClock(false);
 		m_TrialTime = 0;
-		m_TrialSteps = 0;
+		m_TrialSteps = m_TrialNextSync = 0;
 		m_TrialWarm = false;
 		TrialClock(true);
 		return;
 	}
 	m_TrialSteps += steps;
-	// the launches are asynchronous: the host would queue far more than the trial's time of work (a few
-	// hundred timesteps fit in the queue of HIP, seconds of a large model), so it waits for the device after
-	// every block or flat step of a trial (a few 10 us; the candidates of a model small enough for that to
-	// matter are flat steps alike)
-	m_Backend->Synchronize();
-	if (m_TrialTime + WallSeconds()-m_TrialMark < m_TrialSeconds)
+	// Bound the work in the asynchronous queue. On shared memory, waiting after
+	// each flat step charges it a whole command buffer, but a tile only one per
+	// block. Time up to 5 ms together instead, from the speed measured so far.
+	if (m_TrialSteps<m_TrialNextSync)
 		return;
+	m_Backend->Synchronize();
+	const double elapsed = m_TrialTime + WallSeconds()-m_TrialMark;
+	if (elapsed<m_TrialSeconds)
+	{
+		if (m_SharedMemory && elapsed>0)
+		{
+			const double next = std::min(0.005, m_TrialSeconds-elapsed);
+			m_TrialNextSync = m_TrialSteps + (unsigned int)std::min(64.0, m_TrialSteps*next/elapsed);
+		}
+		return;
+	}
 	TrialClock(false);
 	m_TrialSpeed[m_Trial] = m_TrialSteps/std::max(m_TrialTime, 1e-9);
 	++m_Trial;

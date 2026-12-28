@@ -87,8 +87,10 @@ public:
 	  fewer than 8 timesteps also square tiles cut along x and y in 1/8, 1/4
 	  and 1/2 of it, which do not shrink with the cross-section (not with a
 	  cylinder, whose hooks need the whole alpha axis y, or a local absorber
-	  normal to y); else of 8 to 256 MiB. They and the flat sweep are tried for
-	  OPENEMS_GPU_TRIAL seconds each (default 0.3) at the start, the fastest is
+	  normal to y). Without the cache size: 8 to 256 MiB, or 10 to 48 MiB on shared
+	  memory if five planes fit, including a square even if planes hold 8 timesteps.
+	  They and the flat sweep are tried for OPENEMS_GPU_TRIAL seconds each
+	  (default 0.3, on shared memory 0.04) at the start, the fastest is
 	  kept. With the fused step (see
 	  PrepareFused(): the choice for a small cache) the flat sweep is two
 	  candidates, the fused step and the two updates, also without temporal
@@ -221,6 +223,7 @@ protected:
 	int m_Trial = -1;
 	double m_TrialSeconds = 0.3;
 	unsigned int m_TrialSteps = 0;
+	unsigned int m_TrialNextSync = 0;   //!< timestep of the next wait for the device in this trial
 	double m_TrialTime = 0;        //!< the seconds of the running trial so far, inside IterateTS() only
 	double m_TrialMark = -1;       //!< when the clock was started, -1 paused
 	bool m_TrialWarm = false;      //!< the first steps of the running trial are still to come (not timed)
