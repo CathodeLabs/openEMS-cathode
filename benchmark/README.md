@@ -99,6 +99,26 @@ it chose: the kernels, the fast axis, the timesteps per block and the tile
 width (`k8 W19`) or why it ran flat, and the cache size it detected. They are
 in `result.json` too (`engine_info` of each point).
 
+## Measuring GPU block replay
+
+The CUDA Toolkit build can replay complete blocks with fixed device
+buffers. Small grids that fit in cache can use a single full-domain block.
+Try both modes on the same device and compare the reported speed, total
+run time and probe deviations.
+
+```bash
+python3 benchmark/bench.py run --engine gpu --size XS,S,M --cases ideal,pml \
+    --variant direct:OPENEMS_GPU_REPLAY=0 --variant replay:OPENEMS_GPU_REPLAY=1
+```
+
+Check the verbose logs for a nonzero `Engine_GPU: replayed steps` count.
+The solver issues ordinary launches during tuning, for partial blocks,
+and at host-side steady-state checks. It also uses ordinary launches for
+fused sweeps, multi-grid meshes and models with unsupported extensions
+such as Mur boundaries or dynamic lumped circuits. Kernel timing disables
+replay. For the automatic cache-resident plan leave `OPENEMS_GPU_TBLOCK`,
+`OPENEMS_GPU_CACHE`, `OPENEMS_GPU_FUSED` and `OPENEMS_GPU_TRIAL` unset.
+
 ## The CPU engine on other machines
 
 The CPU engine (`--engine=cpu`, experimental) is tuned on one 8-core desktop

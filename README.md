@@ -100,6 +100,14 @@ openEMS model.xml --engine=gpu -v
 
 In Python use `FDTD.Run(Sim_Path, engine='gpu', verbose=1)`. Use
 `--gpu-device=N` or `gpu_device=N` to select a device from the list.
+
+For simulations limited by launch overhead, the CUDA Toolkit build can
+record a block of timesteps once and replay it with CUDA Graphs. To opt in,
+set `OPENEMS_GPU_REPLAY=1` before launching openEMS or Python. With `-v`,
+the `Engine_GPU: replayed steps` line reports how many steps used a graph.
+The default is direct submission. Both paths use the same precision and
+update order. Rebuild GPU plugins together with the solver.
+
 See the [benchmark guide](benchmark/README.md) for interleaved comparisons
 with the CPU engine and other builds.
 

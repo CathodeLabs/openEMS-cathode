@@ -16,13 +16,11 @@ to what a user notices, in a few lines; the details belong in the commit.
 
 ### Added
 
-- On NVIDIA, set `OPENEMS_GPU_REPLAY=1` to try faster repeated blocks
-  with the CUDA build. Full blocks after tuning can replay on the GPU
-  with excitation and steady-state detection. Other steps run as usual.
 - **A GPU engine**, `--engine=gpu` (`engine='gpu'` from Python), for AMD and
   NVIDIA GPUs (HIP/CUDA), Intel GPUs (SYCL) and on macOS (Metal), with
   Cartesian and cylindrical meshes and the usual extensions.
-  `--gpu-device=N` picks one of the GPUs listed at `--verbose=1`.
+  `--gpu-device=N` picks one of the GPUs listed at `--verbose=1`. The CUDA
+  Toolkit build can replay repeated blocks with `OPENEMS_GPU_REPLAY=1`.
 - **A CPU engine, experimental**, `--engine=cpu` (`engine='cpu'`): on an
   8-core Ryzen 7 5800X it runs typical models 3-6x faster than the
   `sse-compressed` engine, with dispersive materials up to 10x, at about half
@@ -63,12 +61,9 @@ to what a user notices, in a few lines; the details belong in the commit.
 
 ### Changed
 
-- Overlapping excitation curves no longer serialize all GPU source updates.
-  Signals on the same edge are still applied in their original order.
-- The GPU engine runs independent lumped RLC elements in one pass and
-  skips work outside the active tile. Metal spends less time choosing
-  a tile size at the start of a simulation. Metal field snapshots store
-  only the values requested by the dumps.
+- The GPU engine updates independent source edges in parallel even when
+  excitation curves overlap. Metal uses less memory for field dumps and
+  spends less time choosing tiles at startup.
 - `ConductingSheet` bodies, and tilted or curved sheets, were metal without
   loss. They have the loss of their surface now and are meshed like seamless
   metal: the results of such models change.
