@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -236,7 +237,7 @@ double Engine_NumberFromEnv(const char* name, double fallback, bool zero)
 		return fallback;
 	char* end = NULL;
 	const double v = std::strtod(env, &end);
-	if ((end==env) || (*end!='\0') || (v<0) || ((v==0) && !zero))
-		throw std::invalid_argument(std::string(name) + " must be a number " + (zero ? "of 0 or more" : "greater than 0"));
+	if ((end==env) || (*end!='\0') || !std::isfinite(v) || (v<0) || ((v==0) && !zero))
+		throw std::invalid_argument(std::string(name) + " must be a finite number " + (zero ? "of 0 or more" : "greater than 0"));
 	return v;
 }
