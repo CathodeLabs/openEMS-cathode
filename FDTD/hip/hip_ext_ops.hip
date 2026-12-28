@@ -74,17 +74,12 @@ struct TimedPoint
 {
 	Op captured;
 	const unsigned int* shift;
-	bool periodic;
 
 	__device__ void operator()(uint64_t n) const
 	{
 		Op op = captured;
 		if constexpr (std::is_same_v<Op, Op_Excitation>)
-		{
 			op.numTS += *shift;
-			if (!periodic)
-				op.period = op.numTS+1;
-		}
 		else
 			op.pos = ((uint64_t)op.pos + *shift)%op.length;
 		op(n);
@@ -101,14 +96,14 @@ void GPU_Backend_HIP::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin
 	{
 		auto timed = [&](const auto& captured) {
 			using Point = TimedPoint<std::decay_t<decltype(captured)>>;
-			Point point{captured, d->timeShift, d->periodic};
+			Point point{captured, d->timeShift};
 			Run<Point>(d, "timed point", &point, begin, end, serial, filter);
 		};
 		if (kind==GPU_OP_EXCITATION)
 			return timed(*static_cast<const Op_Excitation*>(op));
 		if (kind==GPU_OP_STEADY_STATE)
 			return timed(*static_cast<const Op_SteadyState*>(op));
-		throw std::logic_error("CUDA graph: unexpected point operation");
+		// Time-independent operations use the ordinary kernels below.
 	}
 #endif
 	switch (kind)

@@ -62,6 +62,7 @@ public:
 	virtual void RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& filter);
 
 #ifdef OPENEMS_HIP_AS_CUDA
+	virtual void DiscardBlock() override;
 	virtual bool ReplayBlock(unsigned int ts, const std::function<void()>& submit) override;
 #endif
 	virtual void UpdateVoltages(const Engine_Box& box);

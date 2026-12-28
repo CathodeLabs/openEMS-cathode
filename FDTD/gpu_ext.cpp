@@ -200,8 +200,8 @@ protected:
 	{
 		Sources& s = m_Src[f];
 		s.op.field = m_B->DeviceField(f==1);
-		s.op.numTS = (int)ts;
-		s.op.period = (int)ts+1;
+		s.op.numTS = ts;
+		s.op.period = 0;
 		if (m_Op->m_Exc->GetSignalPeriod()>0)
 			s.op.period = m_Op->m_Exc->GetSignalPeriodTS();
 		s.list.Run(GPU_OP_EXCITATION, &s.op, box, false);
@@ -353,6 +353,9 @@ public:
 class GPU_Ext_LumpedRLC : public GPU_Extension
 {
 public:
+	// Pure resistive ports are already part of the cell model, with no rotating RLC state.
+	virtual bool CanReplayBlock() const override {return m_List.Size()==0;}
+
 	GPU_Ext_LumpedRLC(Operator_Ext_LumpedRLC* op, GPU_Backend* b, const unsigned int numLines[3]) : m_B(b)
 	{
 		const size_t count = op->RLC_count;
@@ -602,6 +605,8 @@ protected:
 class GPU_Ext_Cylinder : public GPU_Extension
 {
 public:
+	virtual bool CanReplayBlock() const override {return true;}
+
 	GPU_Ext_Cylinder(Operator_Ext_Cylinder* op, GPU_Backend* b, const unsigned int lines[3]) : m_B(b), m_Closed(op->CC_closedAlpha), m_R0(op->CC_R0_included)
 	{
 		for (int a=0; a<3; ++a)

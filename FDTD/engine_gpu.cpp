@@ -138,24 +138,28 @@ void Engine_GPU::Init()
 	if (!missing.empty())
 		throw std::runtime_error("Engine_GPU: no device implementation (gpu_ext.h) of the " + missing);
 	m_BlockingPrepared = false;
-	const char* graphs = getenv("OPENEMS_CUDA_GRAPHS");
-	if (graphs && std::string(graphs)!="0")
-	{
-		if (std::string(graphs)!="1")
-			throw std::invalid_argument("OPENEMS_CUDA_GRAPHS must be 0 or 1");
-		m_Replay = dynamic_cast<GPU_BlockReplay*>(m_Backend);
-		if (!m_Replay)
-			cerr << "Engine_GPU: CUDA graphs disabled: backend lacks replay support" << endl;
-		else if (!std::all_of(m_GPU_exts.begin(), m_GPU_exts.end(), [](const GPU_Extension* e) {return e->CanReplayBlock();}))
-		{
-			cerr << "Engine_GPU: CUDA graphs disabled: unsupported extension" << endl;
-			m_Replay = nullptr;
-		}
-	}
 }
 
 void Engine_GPU::PrepareBlocking()
 {
+	// A recording belongs to just one schedule, with fixed bindings for every launch.
+	if (m_Replay)
+		m_Replay->DiscardBlock();
+	m_Replay = nullptr;
+	const char* replay = getenv("OPENEMS_GPU_REPLAY");
+	if (replay && std::string(replay)!="0" && !m_ParentBackend && !m_SubGrid)
+	{
+		if (std::string(replay)!="1")
+			throw std::invalid_argument("OPENEMS_GPU_REPLAY must be 0 or 1");
+		m_Replay = dynamic_cast<GPU_BlockReplay*>(m_Backend);
+		if (!m_Replay)
+			cerr << "Engine_GPU: backend does not support block replay" << endl;
+		else if (!std::all_of(m_GPU_exts.begin(), m_GPU_exts.end(), [](const GPU_Extension* e) {return e->CanReplayBlock();}))
+		{
+			cerr << "Engine_GPU: block replay disabled for this model's extensions" << endl;
+			m_Replay = nullptr;
+		}
+	}
 	m_BlockCandidates.clear();
 	m_Block = -1;
 	m_Trial = -1;
@@ -321,6 +325,8 @@ void Engine_GPU::PrepareBlocking()
 
 void Engine_GPU::StartTrials()
 {
+	if (m_Replay)
+		m_Replay->DiscardBlock();
 	MarkTrialsStart();
 	m_Trial = 0;
 	m_TrialSteps = 0;
@@ -429,7 +435,7 @@ void Engine_GPU::RunBlock(const Engine_BlockedPlan& plan)
 			m_ReplaySteps += plan.k;
 		else
 		{
-			cerr << "Engine_GPU: CUDA graphs disabled: direct launches for remaining blocks" << endl;
+			cerr << "Engine_GPU: block replay unavailable: direct launches for remaining blocks" << endl;
 			m_Replay = nullptr;
 			submit();
 		}
@@ -554,8 +560,8 @@ void Engine_GPU::ClearGPUExtensions()
 
 void Engine_GPU::Reset()
 {
-	if (m_Replay)
-		cout << "Engine_GPU: CUDA graph steps " << m_ReplaySteps << " of " << numTS
+	if (m_Replay && g_settings.GetVerboseLevel()>0)
+		cout << "Engine_GPU: replayed steps " << m_ReplaySteps << " of " << numTS
 		     << (m_ReplaySteps ? "" : " (no eligible full block after trials)") << endl;
 	m_Replay = nullptr;
 	m_ReplaySteps = 0;

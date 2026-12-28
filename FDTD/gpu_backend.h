@@ -87,6 +87,8 @@ enum GPU_PointOp
 //! Optional backend capability for the selected, full-length blocked plan only.
 struct GPU_BlockReplay
 {
+	//! Invalidate the recording before a plan or a field buffer changes.
+	virtual void DiscardBlock() = 0;
 	//! Record submit() once, then enqueue the same block at ts on the work stream.
 	//! False means nothing was submitted and the caller should revert to direct launches.
 	virtual bool ReplayBlock(unsigned int ts, const std::function<void()>& submit) = 0;

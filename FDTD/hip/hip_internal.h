@@ -99,7 +99,6 @@ struct GPU_Backend_HIP::Impl
 	unsigned int capturedTS = 0;
 	unsigned int* timeShift = nullptr;   //!< device scalar, written before each replay
 	bool recording = false;
-	bool periodic = false;
 #endif
 
 	HIP_GridDim dim;
