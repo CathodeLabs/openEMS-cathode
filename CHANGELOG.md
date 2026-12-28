@@ -16,6 +16,9 @@ to what a user notices, in a few lines; the details belong in the commit.
 
 ### Added
 
+- On NVIDIA, set `OPENEMS_CUDA_GRAPHS=1` to try faster repeated blocks
+  with the CUDA build. Full blocks after tuning can replay on the GPU
+  with excitation and steady-state detection. Other steps run as usual.
 - **A GPU engine**, `--engine=gpu` (`engine='gpu'` from Python), for AMD and
   NVIDIA GPUs (HIP/CUDA), Intel GPUs (SYCL) and on macOS (Metal), with
   Cartesian and cylindrical meshes and the usual extensions.

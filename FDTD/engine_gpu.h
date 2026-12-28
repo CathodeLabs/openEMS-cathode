@@ -216,6 +216,8 @@ protected:
 	bool m_FusedForced = false;                                        //!< OPENEMS_GPU_FUSED=1: no trial against the two updates
 	bool m_FlatTrial = false;                                          //!< the trials try the fused step and the two updates as the flat sweep
 	bool m_FlatSplit = false;                                          //!< the trial of the two updates runs
+	GPU_BlockReplay* m_Replay = nullptr;   //!< optional interface of m_Backend
+	unsigned int m_ReplaySteps = 0;
 	bool m_BlockingPrepared = false;                                   //!< PrepareBlocking() ran (at the first IterateTS())
 	std::function<void()> m_ModelBuilt;                                //!< see New(), called once
 	double m_NodeBytes = 0;                                            //!< GPU_CellModel::NodeBytes(), for the tiles

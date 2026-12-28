@@ -129,6 +129,8 @@ void GPU_PointList::Run(GPU_PointOp kind, const void* op, const Engine_Box& box,
 class GPU_Ext_Excitation : public GPU_Extension
 {
 public:
+	virtual bool CanReplayBlock() const override {return true;}
+
 	GPU_Ext_Excitation(Operator_Ext_Excitation* op_ext, GPU_Backend* b, const unsigned int lines[3]) : m_Op(op_ext), m_B(b)
 	{
 		for (int a=0; a<3; ++a)
@@ -505,6 +507,8 @@ protected:
 class GPU_Ext_SteadyState : public GPU_Extension
 {
 public:
+	virtual bool CanReplayBlock() const override {return true;}
+
 	GPU_Ext_SteadyState(Operator_Ext_SteadyState* op, Engine_Ext_SteadyState* eng_ext, GPU_Backend* b, const unsigned int numLines[3])
 		: m_EngExt(eng_ext), m_B(b), m_Period(op->m_TS_period)
 	{

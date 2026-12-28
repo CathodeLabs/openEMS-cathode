@@ -20,6 +20,7 @@
 
 #include <complex>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -50,6 +51,9 @@ class GPU_Extension
 public:
 	virtual ~GPU_Extension() {}
 
+	//! Fixed device operation list per box outside NeedsFlatStep(). Replay must adjust time-dependent arguments.
+	virtual bool CanReplayBlock() const {return false;}
+
 	//! Hook \a h of the voltage (\a currents false) or current half step of timestep \a ts, as Engine_Extension::DoPreVoltageUpdates() to Apply2Current()
 	/*!
 	  On the nodes in \a box: a tile of the temporal blocking or the whole
@@ -78,6 +82,16 @@ enum GPU_PointOp
 	GPU_OP_CYLINDER,
 	GPU_OP_MULTIGRID,
 	GPU_OP_DISPERSIVE,
+};
+
+//! Optional backend capability for the selected, full-length blocked plan only.
+struct GPU_BlockReplay
+{
+	//! Record submit() once, then enqueue the same block at ts on the work stream.
+	//! False means nothing was submitted and the caller should revert to direct launches.
+	virtual bool ReplayBlock(unsigned int ts, const std::function<void()>& submit) = 0;
+protected:
+	~GPU_BlockReplay() = default;
 };
 
 //! Abstract interface to the device used by Engine_GPU

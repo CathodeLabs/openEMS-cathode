@@ -31,6 +31,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "gpu_backend_hip.h"
@@ -92,6 +93,14 @@ struct HIP_Context
 struct GPU_Backend_HIP::Impl
 {
 	std::shared_ptr<HIP_Context> ctx;
+
+#ifdef OPENEMS_HIP_AS_CUDA
+	cudaGraphExec_t block = nullptr;
+	unsigned int capturedTS = 0;
+	unsigned int* timeShift = nullptr;   //!< device scalar, written before each replay
+	bool recording = false;
+	bool periodic = false;
+#endif
 
 	HIP_GridDim dim;
 	size_t numCells;    //!< nx*ny*nz, the field buffers hold 3*numCells values

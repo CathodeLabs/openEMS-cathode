@@ -194,6 +194,12 @@ GPU_Backend_HIP::Impl::~Impl()
 		(void)hipStreamSynchronize(ctx->stream);
 		(void)hipStreamSynchronize(ctx->copy_stream);
 	}
+#ifdef OPENEMS_HIP_AS_CUDA
+	if (block)
+		(void)cudaGraphExecDestroy(block);
+	if (timeShift)
+		(void)cudaFree(timeShift);
+#endif
 	FreeSnapshots();
 	(void)hipEventDestroy(snap_evaluated);
 	(void)hipEventDestroy(snap_done);
@@ -474,6 +480,9 @@ bool GPU_Backend_HIP::InitFields(const Operator* op)
 	unsigned int numLines[3];
 	for (int n=0; n<3; ++n)
 		numLines[n] = op->GetNumberOfLines(n, true);
+#ifdef OPENEMS_HIP_AS_CUDA
+	d->periodic = op->GetExcitationSignal() && op->GetExcitationSignal()->GetSignalPeriod()>0;
+#endif
 	d->dim.nx = numLines[0];
 	d->dim.ny = numLines[1];
 	d->dim.nz = numLines[2];
@@ -506,6 +515,74 @@ void GPU_Backend_HIP::Download(bool currents, ArrayLib::ArrayNIJK<FDTD_FLOAT>& f
 	HIP_Check(hipMemcpyAsync(field.data(), currents ? d->curr : d->volt, field.size()*sizeof(float), hipMemcpyDeviceToHost, d->Stream()), "download");
 	d->Flush();
 }
+
+#ifdef OPENEMS_HIP_AS_CUDA
+// Pass by value on the same stream. A host scalar behind an async copy could be
+// overwritten while earlier blocks are still queued. Direct steps may separate replays.
+__global__ void set_time_shift(unsigned int* shift, unsigned int value)
+{
+	*shift = value;
+}
+
+bool GPU_Backend_HIP::ReplayBlock(unsigned int ts, const std::function<void()>& submit)
+{
+	if (!d->block)
+	{
+		if (HIP_KernelTimes::Enabled())
+		{
+			std::cerr << "CUDA graph capture incompatible with per-kernel timing" << std::endl;
+			return false;
+		}
+		// Decline optional resources only before enqueue. A launch or device
+		// error must fail the run, never repeat a possibly submitted step.
+		auto available = [](cudaError_t err, const char* what) {
+			if (err==cudaErrorMemoryAllocation || err==cudaErrorNotSupported || err==cudaErrorStreamCaptureUnsupported)
+			{
+				std::cerr << what << ": " << cudaGetErrorString(err) << std::endl;
+				(void)cudaGetLastError();
+				return false;
+			}
+			HIP_Check(err, what);
+			return true;
+		};
+		if (!available(cudaMalloc(&d->timeShift, sizeof(unsigned int)), "CUDA graph time allocation"))
+			return false;
+		d->capturedTS = ts;
+		cudaGraph_t graph = nullptr;
+		if (!available(cudaStreamBeginCapture(d->Stream(), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture"))
+			return false;
+		d->recording = true;
+		try
+		{
+			submit();
+		}
+		catch (...)
+		{
+			d->recording = false;
+			(void)cudaStreamEndCapture(d->Stream(), &graph);
+			if (graph)
+				(void)cudaGraphDestroy(graph);
+			throw;
+		}
+		d->recording = false;
+		HIP_Check(cudaStreamEndCapture(d->Stream(), &graph), "cudaStreamEndCapture");
+		cudaGraphExec_t executable = nullptr;
+#if CUDART_VERSION >= 12000
+		const cudaError_t err = cudaGraphInstantiate(&executable, graph, 0);
+#else
+		const cudaError_t err = cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0);
+#endif
+		(void)cudaGraphDestroy(graph);
+		if (!available(err, "cudaGraphInstantiate"))
+			return false;
+		d->block = executable;
+	}
+	set_time_shift<<<1, 1, 0, d->Stream()>>>(d->timeShift, ts - d->capturedTS);
+	d->CheckLaunch("set_time_shift");
+	HIP_Check(cudaGraphLaunch(d->block, d->Stream()), "cudaGraphLaunch");
+	return true;
+}
+#endif
 
 void GPU_Backend_HIP::Synchronize()
 {

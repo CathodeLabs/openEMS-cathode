@@ -138,6 +138,20 @@ void Engine_GPU::Init()
 	if (!missing.empty())
 		throw std::runtime_error("Engine_GPU: no device implementation (gpu_ext.h) of the " + missing);
 	m_BlockingPrepared = false;
+	const char* graphs = getenv("OPENEMS_CUDA_GRAPHS");
+	if (graphs && std::string(graphs)!="0")
+	{
+		if (std::string(graphs)!="1")
+			throw std::invalid_argument("OPENEMS_CUDA_GRAPHS must be 0 or 1");
+		m_Replay = dynamic_cast<GPU_BlockReplay*>(m_Backend);
+		if (!m_Replay)
+			cerr << "Engine_GPU: CUDA graphs disabled: backend lacks replay support" << endl;
+		else if (!std::all_of(m_GPU_exts.begin(), m_GPU_exts.end(), [](const GPU_Extension* e) {return e->CanReplayBlock();}))
+		{
+			cerr << "Engine_GPU: CUDA graphs disabled: unsupported extension" << endl;
+			m_Replay = nullptr;
+		}
+	}
 }
 
 void Engine_GPU::PrepareBlocking()
@@ -402,9 +416,26 @@ unsigned int Engine_GPU::BlockLength(unsigned int left, unsigned int kmax) const
 
 void Engine_GPU::RunBlock(const Engine_BlockedPlan& plan)
 {
-	for (const std::vector< std::vector<Engine_Step> >& phase : plan.phases)
-		for (const Engine_Step& step : phase.at(0))
-			BlockedStep(step, numTS + step.t);
+	auto submit = [&]() {
+		for (const std::vector< std::vector<Engine_Step> >& phase : plan.phases)
+			for (const Engine_Step& step : phase.at(0))
+				BlockedStep(step, numTS + step.t);
+	};
+	// After trials the winning plan is fixed and the fused buffers are released.
+	// BlockLength already excludes the host-side periodic checks. Short tails stay direct.
+	if (m_Replay && m_Block>=0 && m_Trial<0 && !m_Fused && &plan==&m_BlockCandidates[m_Block].front())
+	{
+		if (m_Replay->ReplayBlock(numTS, submit))
+			m_ReplaySteps += plan.k;
+		else
+		{
+			cerr << "Engine_GPU: CUDA graphs disabled: direct launches for remaining blocks" << endl;
+			m_Replay = nullptr;
+			submit();
+		}
+	}
+	else
+		submit();
 	for (unsigned int t=0; t<plan.k; ++t)
 		NextTimestep();
 }
@@ -523,6 +554,11 @@ void Engine_GPU::ClearGPUExtensions()
 
 void Engine_GPU::Reset()
 {
+	if (m_Replay)
+		cout << "Engine_GPU: CUDA graph steps " << m_ReplaySteps << " of " << numTS
+		     << (m_ReplaySteps ? "" : " (no eligible full block after trials)") << endl;
+	m_Replay = nullptr;
+	m_ReplaySteps = 0;
 	// the sub-grid backend shares the work stream of ours, the coupling refers to both
 	ClearSubGrid();
 	// the device extensions refer to the backend and to the engine extensions

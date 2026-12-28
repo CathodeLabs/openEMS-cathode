@@ -37,6 +37,9 @@
   This header is plain C++, the HIP state is kept in Impl (see hip_internal.h).
   */
 class GPU_Backend_HIP : public GPU_Backend
+#ifdef OPENEMS_HIP_AS_CUDA
+                      , public GPU_BlockReplay
+#endif
 {
 public:
 	//! Create the backend on HIP device \a device, or return NULL if it cannot run there
@@ -58,6 +61,9 @@ public:
 	virtual float* DeviceField(bool currents);
 	virtual void RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& filter);
 
+#ifdef OPENEMS_HIP_AS_CUDA
+	virtual bool ReplayBlock(unsigned int ts, const std::function<void()>& submit) override;
+#endif
 	virtual void UpdateVoltages(const Engine_Box& box);
 	virtual void UpdateCurrents(const Engine_Box& box);
 	virtual bool PrepareFused(const std::vector<uint64_t>& late);

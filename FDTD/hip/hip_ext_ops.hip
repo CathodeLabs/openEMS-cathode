@@ -66,10 +66,51 @@ float* GPU_Backend_HIP::DeviceField(bool currents)
 	return currents ? d->curr : d->volt;
 }
 
+#ifdef OPENEMS_HIP_AS_CUDA
+// Reuse the ordinary point operations and their serial/filtered launch paths.
+// Only the time fields change relative to the block that was captured.
+template <typename Op>
+struct TimedPoint
+{
+	Op captured;
+	const unsigned int* shift;
+	bool periodic;
+
+	__device__ void operator()(uint64_t n) const
+	{
+		Op op = captured;
+		if constexpr (std::is_same_v<Op, Op_Excitation>)
+		{
+			op.numTS += *shift;
+			if (!periodic)
+				op.period = op.numTS+1;
+		}
+		else
+			op.pos = ((uint64_t)op.pos + *shift)%op.length;
+		op(n);
+	}
+};
+#endif
+
 void GPU_Backend_HIP::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& filter)
 {
 	if (end<=begin)
 		return;
+#ifdef OPENEMS_HIP_AS_CUDA
+	if (d->recording)
+	{
+		auto timed = [&](const auto& captured) {
+			using Point = TimedPoint<std::decay_t<decltype(captured)>>;
+			Point point{captured, d->timeShift, d->periodic};
+			Run<Point>(d, "timed point", &point, begin, end, serial, filter);
+		};
+		if (kind==GPU_OP_EXCITATION)
+			return timed(*static_cast<const Op_Excitation*>(op));
+		if (kind==GPU_OP_STEADY_STATE)
+			return timed(*static_cast<const Op_SteadyState*>(op));
+		throw std::logic_error("CUDA graph: unexpected point operation");
+	}
+#endif
 	switch (kind)
 	{
 #define RUN(K, T, name) case K: Run<T>(d, #name, op, begin, end, serial, filter); break;
