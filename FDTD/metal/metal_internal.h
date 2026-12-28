@@ -86,10 +86,15 @@ struct GPU_Backend_Metal::Impl
 	//! The main updates on the cell model (see Init()): per field the node index (16 or 32 bit) and the kernel arguments
 	id<MTLComputePipelineState> update[2];
 	id<MTLComputePipelineState> update_fast[2];
+	id<MTLComputePipelineState> update_uni[2];
 	bool has_fast_x4 = false;
 	bool field_stateless[2] = {false, false};
+	bool has_uni_ref[2] = {false, false};
+	float uni_m[2][3] = {{0,0,0}, {0,0,0}};
+	uint32_t z_pml_lo[2] = {0, 0}, z_pml_hi[2] = {0, 0};
 	uint32_t sp_nx = 0, sp_ny = 0, sp_nz = 0;
-	std::vector<uint32_t> state_prefix[2]; // 3D prefix sum over 4x4x4 blocks for O(1) box-stateless test
+	std::vector<uint32_t> state_prefix[2];   // 3D prefix sum over 4x4x4 blocks for O(1) box-stateless test
+	std::vector<uint32_t> nonuni_prefix[2];  // 3D prefix sum over 4x4x4 blocks for O(1) box-uniform test
 	id<MTLBuffer> cm_index[2];
 	id<MTLBuffer> cm_fast[2];
 	id<MTLBuffer> cm_g_axes;

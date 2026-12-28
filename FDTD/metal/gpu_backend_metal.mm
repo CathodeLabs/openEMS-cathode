@@ -482,7 +482,7 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 			d->wf_g_axes.insert(d->wf_g_axes.end(), m.field[f].gz[n].begin(), m.field[f].gz[n].end());
 	}
 
-	// Compact 24-byte branchless combo tables + 1D mesh factors + O(1) 3D state prefix sum for pure stateless X4 fast path
+	// Compact 24-byte branchless combo tables + 1D mesh factors + O(1) 3D state & uniform prefix sums
 	d->cm_g_axes = d->NewBuffer(d->wf_g_axes.size() * sizeof(float), d->wf_g_axes.data());
 	const uint32_t spx = (d->dim.nx + 3u) / 4u, spy = (d->dim.ny + 3u) / 4u, spz = (d->dim.nz + 3u) / 4u;
 	d->sp_nx = spx; d->sp_ny = spy; d->sp_nz = spz;
@@ -512,43 +512,83 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 			}
 		}
 		d->cm_fast[f] = d->NewBuffer(fast.size() * sizeof(float), fast.data());
-		// Build 3D prefix sum over 4x4x4 blocks if field has any state (enables O(1) stateless-box check!)
-		if (!d->field_stateless[f] && index16)
+		if (index16 && d->dim.nx >= 8 && d->dim.ny >= 8 && d->dim.nz >= 8)
 		{
 			const uint16_t* idx = static_cast<const uint16_t*>(BufferContents(d->cm_index[f]));
 			const uint32_t nx = d->dim.nx, ny = d->dim.ny, nz = d->dim.nz;
-			const size_t px = spx + 1, py = spy + 1, pz = spz + 1;
-			std::vector<uint32_t> pref(px * py * pz, 0);
-			ParallelFor(spx, AvailableThreads(), [&](unsigned int, size_t bx0, size_t bx1) {
-				for (size_t bx=bx0; bx<bx1; ++bx)
+			const size_t mid = ((size_t)(nx/2) * ny + (ny/2)) * nz + (nz/2);
+			const uint16_t refId = idx[mid];
+			const bool hasUni = (cbs[refId].state & CM_LOSSLESS3) != 0;
+			d->has_uni_ref[f] = hasUni;
+			if (hasUni)
+				for (int n=0; n<3; ++n) d->uni_m[f][n] = cbs[refId].m[n];
+
+			// Detect outer Z-PML shell thickness along center (nx/2, ny/2) so interior tiles can split Z into
+			// [0, zLo) (UPML) + [zLo, zHi) (pure uniform/fast X4!) + [zHi, nz) (UPML)!
+			d->z_pml_lo[f] = 0; d->z_pml_hi[f] = nz;
+			if (!d->field_stateless[f] && nz >= 40)
+			{
+				const size_t baseMid = ((size_t)(nx/2) * ny + (ny/2)) * nz;
+				uint32_t zlo = 0;
+				while (zlo < 24 && zlo < nz/4 && isSt[idx[baseMid + zlo]]) ++zlo;
+				uint32_t zhi = nz;
+				while (zhi > nz - 24 && zhi > (3*nz)/4 && isSt[idx[baseMid + zhi - 1]]) --zhi;
+				// Round outward to 4-cell prefix-sum block boundaries
+				zlo = (zlo + 3u) & ~3u;
+				zhi = zhi & ~3u;
+				if ((zlo > 0 || zhi < nz) && zhi > zlo + 32)
 				{
-					const uint32_t x0 = (uint32_t)(bx*4), x1 = std::min(nx, x0+4);
-					for (uint32_t by=0; by<spy; ++by)
+					d->z_pml_lo[f] = zlo;
+					d->z_pml_hi[f] = zhi;
+				}
+			}
+
+			const size_t px = spx + 1, py = spy + 1, pz = spz + 1;
+			std::vector<uint32_t> prefSt, prefNu;
+			if (!d->field_stateless[f]) prefSt.assign(px * py * pz, 0);
+			if (hasUni) prefNu.assign(px * py * pz, 0);
+			if (!prefSt.empty() || !prefNu.empty())
+			{
+				ParallelFor(spx, AvailableThreads(), [&](unsigned int, size_t bx0, size_t bx1) {
+					for (size_t bx=bx0; bx<bx1; ++bx)
 					{
-						const uint32_t y0 = by*4, y1 = std::min(ny, y0+4);
-						for (uint32_t bz=0; bz<spz; ++bz)
+						const uint32_t x0 = (uint32_t)(bx*4), x1 = std::min(nx, x0+4);
+						for (uint32_t by=0; by<spy; ++by)
 						{
-							const uint32_t z0 = bz*4, z1 = std::min(nz, z0+4);
-							uint32_t any = 0;
-							for (uint32_t x=x0; x<x1 && !any; ++x)
-								for (uint32_t y=y0; y<y1 && !any; ++y)
-								{
-									const size_t base = ((size_t)x * ny + y) * nz;
-									for (uint32_t z=z0; z<z1; ++z)
-										if (isSt[idx[base + z]]) { any = 1; break; }
-								}
-							pref[((bx+1)*py + (by+1))*pz + (bz+1)] = any;
+							const uint32_t y0 = by*4, y1 = std::min(ny, y0+4);
+							for (uint32_t bz=0; bz<spz; ++bz)
+							{
+								const uint32_t z0 = bz*4, z1 = std::min(nz, z0+4);
+								uint32_t anySt = 0, anyNu = 0;
+								for (uint32_t x=x0; x<x1; ++x)
+									for (uint32_t y=y0; y<y1; ++y)
+									{
+										const size_t base = ((size_t)x * ny + y) * nz;
+										for (uint32_t z=z0; z<z1; ++z)
+										{
+											const uint16_t id = idx[base + z];
+											if (isSt[id]) anySt = 1;
+											if (id != refId) anyNu = 1;
+										}
+									}
+								const size_t off = ((bx+1)*py + (by+1))*pz + (bz+1);
+								if (!prefSt.empty()) prefSt[off] = anySt;
+								if (!prefNu.empty()) prefNu[off] = anyNu;
+							}
 						}
 					}
-				}
-			});
-			for (size_t x=1; x<px; ++x)
-				for (size_t y=1; y<py; ++y)
-					for (size_t z=1; z<pz; ++z)
-						pref[(x*py + y)*pz + z] += pref[((x-1)*py + y)*pz + z] + pref[(x*py + (y-1))*pz + z] + pref[(x*py + y)*pz + (z-1)]
-						                         - pref[((x-1)*py + (y-1))*pz + z] - pref[((x-1)*py + y)*pz + (z-1)] - pref[(x*py + (y-1))*pz + (z-1)]
-						                         + pref[((x-1)*py + (y-1))*pz + (z-1)];
-			d->state_prefix[f].swap(pref);
+				});
+				auto build3D = [&](std::vector<uint32_t>& p) {
+					for (size_t x=1; x<px; ++x)
+						for (size_t y=1; y<py; ++y)
+							for (size_t z=1; z<pz; ++z)
+								p[(x*py + y)*pz + z] += p[((x-1)*py + y)*pz + z] + p[(x*py + (y-1))*pz + z] + p[(x*py + y)*pz + (z-1)]
+								                      - p[((x-1)*py + (y-1))*pz + z] - p[((x-1)*py + y)*pz + (z-1)] - p[(x*py + (y-1))*pz + (z-1)]
+								                      + p[((x-1)*py + (y-1))*pz + (z-1)];
+				};
+				if (!prefSt.empty()) { build3D(prefSt); d->state_prefix[f].swap(prefSt); }
+				if (!prefNu.empty()) { build3D(prefNu); d->nonuni_prefix[f].swap(prefNu); }
+			}
 		}
 	}
 
@@ -563,6 +603,8 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 	{
 		d->update_fast[0] = d->Pipeline("cm_voltages16_fast_x4");
 		d->update_fast[1] = d->Pipeline("cm_currents16_fast_x4");
+		d->update_uni[0]  = d->Pipeline("cm_voltages16_uni_x4");
+		d->update_uni[1]  = d->Pipeline("cm_currents16_uni_x4");
 	}
 	return true;
 }
@@ -573,47 +615,68 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 	if (!GPU_UpdateBox(box, d->dim.nx, d->dim.ny, d->dim.nz, b))
 		return;
 	const int f = voltages ? 0 : 1;
-	bool useFast = d->has_fast_x4 && (b.x1 - b.x0 >= 4u);
-	if (useFast && !d->field_stateless[f])
-	{
-		const uint32_t x0 = b.x0 / 4u, x1 = (b.x1 + 3u) / 4u;
-		const uint32_t y0 = b.y0 / 4u, y1 = (b.y1 + 3u) / 4u;
-		const uint32_t z0 = b.z0 / 4u, z1 = (b.z1 + 3u) / 4u;
-		const size_t py = d->sp_ny + 1, pz = d->sp_nz + 1;
-		const auto& P = d->state_prefix[f];
-		const uint32_t sum = P[(x1*py + y1)*pz + z1] - P[(x0*py + y1)*pz + z1] - P[(x1*py + y0)*pz + z1] - P[(x1*py + y1)*pz + z0]
-		                   + P[(x0*py + y0)*pz + z1] + P[(x0*py + y1)*pz + z0] + P[(x1*py + y0)*pz + z0] - P[(x0*py + y0)*pz + z0];
-		useFast = (sum == 0u);
-	}
-	id<MTLComputeCommandEncoder> enc = d->Encoder();
 	const uint32_t grid[3] = {d->dim.nx, d->dim.ny, d->dim.nz};   // CM_Grid
-	if (useFast)
-	{
-		id<MTLComputePipelineState> pso = d->update_fast[f];
-		const size_t gOff = f ? (size_t)3 * (d->dim.nx + d->dim.ny + d->dim.nz) * sizeof(float) : 0;
+	const size_t py = d->sp_ny + 1, pz = d->sp_nz + 1;
+	auto queryPrefix = [&](const std::vector<uint32_t>& P, const CM_Box& q) -> uint32_t {
+		const uint32_t x0 = q.x0 / 4u, x1 = (q.x1 + 3u) / 4u;
+		const uint32_t y0 = q.y0 / 4u, y1 = (q.y1 + 3u) / 4u;
+		const uint32_t z0 = q.z0 / 4u, z1 = (q.z1 + 3u) / 4u;
+		return P[(x1*py + y1)*pz + z1] - P[(x0*py + y1)*pz + z1] - P[(x1*py + y0)*pz + z1] - P[(x1*py + y1)*pz + z0]
+		     + P[(x0*py + y0)*pz + z1] + P[(x0*py + y1)*pz + z0] + P[(x1*py + y0)*pz + z0] - P[(x0*py + y0)*pz + z0];
+	};
+
+	id<MTLComputeCommandEncoder> enc = d->Encoder();
+	const size_t gOff = f ? (size_t)3 * (d->dim.nx + d->dim.ny + d->dim.nz) * sizeof(float) : 0;
+
+	auto dispatchSubBox = [&](const CM_Box& sb) {
+		if (sb.x1 <= sb.x0 || sb.y1 <= sb.y0 || sb.z1 <= sb.z0) return;
+		const bool canX4 = d->has_fast_x4 && (sb.x1 - sb.x0 >= 4u);
+		const bool isUni = canX4 && d->has_uni_ref[f] && !d->nonuni_prefix[f].empty() && (queryPrefix(d->nonuni_prefix[f], sb) == 0u);
+		if (isUni)
+		{
+			const float m3[4] = {d->uni_m[f][0], d->uni_m[f][1], d->uni_m[f][2], 0.0f};
+			[enc setComputePipelineState:d->update_uni[f]];
+			[enc setBuffer:(voltages ? d->volt : d->curr) offset:0 atIndex:0];
+			[enc setBuffer:(voltages ? d->curr : d->volt) offset:0 atIndex:1];
+			[enc setBytes:m3 length:sizeof(m3) atIndex:2];
+			[enc setBytes:grid length:sizeof(grid) atIndex:3];
+			[enc setBytes:&sb length:sizeof(CM_Box) atIndex:4];
+			[enc setBuffer:d->cm_g_axes offset:gOff atIndex:5];
+			const size_t ni = sb.z1 - sb.z0, nj = sb.y1 - sb.y0, nk = ((sb.x1 - sb.x0) + 3u) / 4u;
+			const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(8, nj));
+			[enc dispatchThreadgroups:MTLSizeMake((ni + 31u) / 32u, (nj + h - 1u) / h, nk)
+			    threadsPerThreadgroup:MTLSizeMake(32, h, 1)];
+			return;
+		}
+		const bool isFast = canX4 && (d->field_stateless[f] || (!d->state_prefix[f].empty() && queryPrefix(d->state_prefix[f], sb) == 0u));
+		if (isFast)
+		{
+			[enc setComputePipelineState:d->update_fast[f]];
+			[enc setBuffer:(voltages ? d->volt : d->curr) offset:0 atIndex:0];
+			[enc setBuffer:(voltages ? d->curr : d->volt) offset:0 atIndex:1];
+			[enc setBuffer:d->cm_index[f] offset:0 atIndex:2];
+			[enc setBytes:grid length:sizeof(grid) atIndex:3];
+			[enc setBytes:&sb length:sizeof(CM_Box) atIndex:4];
+			[enc setBuffer:d->cm_fast[f] offset:0 atIndex:5];
+			[enc setBuffer:d->cm_g_axes offset:gOff atIndex:6];
+			const size_t ni = sb.z1 - sb.z0, nj = sb.y1 - sb.y0, nk = ((sb.x1 - sb.x0) + 3u) / 4u;
+			const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(8, nj));
+			[enc dispatchThreadgroups:MTLSizeMake((ni + 31u) / 32u, (nj + h - 1u) / h, nk)
+			    threadsPerThreadgroup:MTLSizeMake(32, h, 1)];
+			return;
+		}
+		id<MTLComputePipelineState> pso = d->update[f];
 		[enc setComputePipelineState:pso];
 		[enc setBuffer:(voltages ? d->volt : d->curr) offset:0 atIndex:0];
 		[enc setBuffer:(voltages ? d->curr : d->volt) offset:0 atIndex:1];
 		[enc setBuffer:d->cm_index[f] offset:0 atIndex:2];
-		[enc setBytes:grid length:sizeof(grid) atIndex:3];
-		[enc setBytes:&b length:sizeof(CM_Box) atIndex:4];
-		[enc setBuffer:d->cm_fast[f] offset:0 atIndex:5];
-		[enc setBuffer:d->cm_g_axes offset:gOff atIndex:6];
-		const size_t ni = b.z1 - b.z0, nj = b.y1 - b.y0, nk = ((b.x1 - b.x0) + 3u) / 4u;
-		const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(8, nj));
-		[enc dispatchThreadgroups:MTLSizeMake((ni + 31u) / 32u, (nj + h - 1u) / h, nk)
-		    threadsPerThreadgroup:MTLSizeMake(32, h, 1)];
-		return;
-	}
-	id<MTLComputePipelineState> pso = d->update[f];
-	[enc setComputePipelineState:pso];
-	[enc setBuffer:(voltages ? d->volt : d->curr) offset:0 atIndex:0];
-	[enc setBuffer:(voltages ? d->curr : d->volt) offset:0 atIndex:1];
-	[enc setBuffer:d->cm_index[f] offset:0 atIndex:2];
-	[enc setBytes:&d->cm_field[f] length:sizeof(CM_Field) atIndex:3];
-	[enc setBytes:grid length:sizeof(grid) atIndex:4];
-	[enc setBytes:&b length:sizeof(CM_Box) atIndex:5];
-	d->Dispatch(pso, b.z1-b.z0, b.y1-b.y0, b.x1-b.x0);
+		[enc setBytes:&d->cm_field[f] length:sizeof(CM_Field) atIndex:3];
+		[enc setBytes:grid length:sizeof(grid) atIndex:4];
+		[enc setBytes:&sb length:sizeof(CM_Box) atIndex:5];
+		d->Dispatch(pso, sb.z1-sb.z0, sb.y1-sb.y0, sb.x1-sb.x0);
+	};
+
+	dispatchSubBox(b);
 }
 
 void GPU_Backend_Metal::UpdateVoltages(const Engine_Box& box) {Update(true, box);}
