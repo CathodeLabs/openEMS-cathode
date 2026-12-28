@@ -274,6 +274,10 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 					add(squares, fit(numLines[S]), fit(numLines[M]));
 				}
 			}
+		// Smaller grids may offer just one plane tile. Also try four nearly
+		// equal quadrants, aligning their interior borders to four lines.
+		if (compact && cutM && planes.size()==1 && squares.empty() && m_TrialSeconds>0)
+			add(squares, numLines[S]/8*4, numLines[M]/8*4);
 		// Start the short search with a plane tile, the wide search with the middle square if any.
 		if (compact)
 			tiles.swap(planes);
