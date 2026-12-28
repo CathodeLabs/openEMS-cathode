@@ -495,15 +495,8 @@ bool GPU_Backend_SYCL::SnapshotFields(const FDTD_FLOAT* &volt, const FDTD_FLOAT*
 
 void GPU_Backend_SYCL::WaitSnapshot()
 {
-	// called on the dump thread: report errors instead of throwing
-	try
-	{
-		d->snap_done.wait_and_throw();
-	}
-	catch (const std::exception& e)
-	{
-		std::cerr << "GPU_Backend_SYCL: field snapshot failed: " << e.what() << std::endl;
-	}
+	SYCL_Check("field snapshot", [&] {d->snap_done.wait_and_throw();});
+	d->ctx->ThrowAsyncError();
 }
 
 //! Weights per launch of the frequency domain sums, passed by value with the kernel

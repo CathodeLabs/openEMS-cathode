@@ -20,10 +20,12 @@
 
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include "engine_interface_base.h"
 
@@ -72,7 +74,7 @@ public:
 	}
 
 	//! Run \a fn in the background for \a owner, reading the snapshot if \a snapshot
-	void Push(const void* owner, bool snapshot, const std::function<void()> &fn)
+	void Push(const void* owner, bool snapshot, std::function<void()> fn)
 	{
 		std::unique_lock<std::mutex> lock(m_Mutex);
 		if (!m_Started)
@@ -82,27 +84,44 @@ public:
 		}
 		// one task per dump: tasks without a snapshot hold their field data, so a dump whose
 		// previous write is not done yet makes the engine wait instead of queueing more copies
-		m_Changed.wait(lock, [&] {return m_Pending[owner]==0;});
+		Pending& pending = m_Pending[owner];
+		m_Changed.wait(lock, [&] {return !pending.busy;});
+		if (pending.error)
+			std::rethrow_exception(std::exchange(pending.error, nullptr));
+		// Only count a task after it was queued: a failed allocation must not leave a waiter stuck.
+		m_Tasks.push_back(Task{owner, snapshot, std::move(fn)});
 		if (snapshot)
 			++m_Snap.refs;
-		++m_Pending[owner];
-		m_Tasks.push_back(Task{owner, snapshot, fn});
+		pending.busy = true;
 		m_Changed.notify_all();
 	}
 
-	//! Wait for all tasks of \a owner
-	void Wait(const void* owner)
+	//! Wait for all tasks of \a owner. Destructors only drain the queue.
+	void Wait(const void* owner, bool propagate=true)
 	{
 		std::unique_lock<std::mutex> lock(m_Mutex);
-		m_Changed.wait(lock, [&] {return m_Pending[owner]==0;});
-		m_Pending.erase(owner);
+		std::exception_ptr error;
+		auto it = m_Pending.find(owner);
+		if (it!=m_Pending.end())
+		{
+			m_Changed.wait(lock, [&] {return !it->second.busy;});
+			error = it->second.error;
+			m_Pending.erase(it);
+		}
 		// no tasks left (e.g. at the end of a run): forget the snapshot, the engine may be
 		// deleted and a new one get the same address
 		if (m_Tasks.empty() && (m_Snap.refs==0))
 			m_Snap = Snap();
+		if (propagate && error)
+			std::rethrow_exception(error);
 	}
 
 protected:
+	struct Pending
+	{
+		bool busy = false;
+		std::exception_ptr error;
+	};
 	struct Task
 	{
 		const void* owner;
@@ -124,15 +143,27 @@ protected:
 		while (true)
 		{
 			m_Changed.wait(lock, [&] {return !m_Tasks.empty();});
-			Task task = m_Tasks.front();
+			Task task = std::move(m_Tasks.front());
 			m_Tasks.pop_front();
 			m_Changed.notify_all();
 			lock.unlock();
-			task.fn();
+			// A failed snapshot must stop its dump before it reads stale fields.
+			// Return the error to the simulation thread at the next Push() or Wait().
+			std::exception_ptr error;
+			try
+			{
+				task.fn();
+			}
+			catch (...)
+			{
+				error = std::current_exception();
+			}
 			lock.lock();
 			if (task.snapshot)
 				--m_Snap.refs;
-			--m_Pending[task.owner];
+			Pending& pending = m_Pending.at(task.owner);
+			pending.error = error;
+			pending.busy = false;
 			m_Changed.notify_all();
 		}
 	}
@@ -140,7 +171,7 @@ protected:
 	std::mutex m_Mutex;
 	std::condition_variable m_Changed;
 	std::deque<Task> m_Tasks;
-	std::map<const void*, int> m_Pending;
+	std::map<const void*, Pending> m_Pending;
 	Snap m_Snap;
 	bool m_Started = false;
 };

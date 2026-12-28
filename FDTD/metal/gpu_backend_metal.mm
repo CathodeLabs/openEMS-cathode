@@ -33,6 +33,12 @@
 
 /***************************** Impl *****************************/
 
+static std::string MetalError(NSError* error)
+{
+	const char* message = [[error localizedDescription] UTF8String];
+	return message ? message : "unknown Metal error";
+}
+
 id<MTLComputePipelineState> Metal_Context::Pipeline(const char* function)
 {
 	std::map<std::string, id<MTLComputePipelineState>>::iterator it = pipelines.find(function);
@@ -61,14 +67,14 @@ id<MTLComputePipelineState> Metal_Context::Pipeline(const char* function)
 		{
 			library = [device newLibraryWithSource:[NSString stringWithUTF8String:METAL_CM_SOURCE] options:options error:&error];
 			if (!library)
-				throw std::runtime_error(std::string("GPU_Backend_Metal: kernel compilation failed: ") + [[error localizedDescription] UTF8String]);
+				throw std::runtime_error(std::string("GPU_Backend_Metal: kernel compilation failed: ") + MetalError(error));
 		}
 		id<MTLFunction> fn = [library newFunctionWithName:[NSString stringWithUTF8String:function]];
 		if (!fn)
 			throw std::runtime_error(std::string("GPU_Backend_Metal: kernel not found: ") + function);
 		id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&error];
 		if (!pso)
-			throw std::runtime_error(std::string("GPU_Backend_Metal: pipeline creation failed: ") + [[error localizedDescription] UTF8String]);
+			throw std::runtime_error(std::string("GPU_Backend_Metal: pipeline creation failed: ") + MetalError(error));
 		pipelines[function] = pso;
 		return pso;
 	}
@@ -82,8 +88,15 @@ id<MTLComputeCommandEncoder> Metal_Context::Encoder()
 	@autoreleasepool
 	{
 		cmd = [queue commandBuffer];
+		if (!cmd)
+			throw std::runtime_error("GPU_Backend_Metal: command buffer allocation failed");
 		// concurrent dispatch with explicit barriers, see GPU_Backend_Metal::Impl::Dispatch()
 		enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+		if (!enc)
+		{
+			cmd = nil;
+			throw std::runtime_error("GPU_Backend_Metal: compute encoder allocation failed");
+		}
 		// the buffers the kernels reach through pointers in their arguments, in one call
 		if (!resources.empty())
 		{
@@ -109,23 +122,21 @@ id<MTLCommandBuffer> Metal_Context::Commit()
 	return committed;
 }
 
-void Metal_Context::Flush()
+static void WaitForCommand(id<MTLCommandBuffer> cmd, const char* what)
 {
 	if (!cmd)
 		return;
 	@autoreleasepool
 	{
-		[enc endEncoding];
-		[cmd commit];
 		[cmd waitUntilCompleted];
-		// done with this batch either way: a failed one must not be ended or committed again
-		const bool failed = (cmd.status==MTLCommandBufferStatusError);
-		const std::string what = failed ? [[cmd.error localizedDescription] UTF8String] : "";
-		enc = nil;
-		cmd = nil;
-		if (failed)
-			throw std::runtime_error("GPU_Backend_Metal: command buffer failed: " + what);
+		if (cmd.status==MTLCommandBufferStatusError)
+			throw std::runtime_error(std::string("GPU_Backend_Metal: ") + what + " failed: " + MetalError(cmd.error));
 	}
+}
+
+void Metal_Context::Flush()
+{
+	WaitForCommand(Commit(), "command buffer");
 }
 
 id<MTLBuffer> GPU_Backend_Metal::Impl::NewBuffer(size_t bytes, const void* data)
@@ -211,22 +222,28 @@ GPU_Backend_Metal* GPU_Backend_Metal::New()
 	id<MTLDevice> device = MTLCreateSystemDefaultDevice();
 	if (!device)
 		return NULL;
-	Impl* impl = new Impl();
+	id<MTLCommandQueue> queue = [device newCommandQueue];
+	if (!queue)
+	{
+		std::cerr << "GPU_Backend_Metal: command queue allocation failed" << std::endl;
+		return NULL;
+	}
+	auto impl = std::make_unique<Impl>();
 	impl->ctx = std::make_shared<Metal_Context>();
 	impl->ctx->device = device;
-	impl->ctx->queue = [device newCommandQueue];
+	impl->ctx->queue = queue;
 	impl->device = device;
 	impl->numCells = 0;
-	return new GPU_Backend_Metal(impl);
+	return new GPU_Backend_Metal(impl.release());
 }
 
 GPU_Backend* GPU_Backend_Metal::NewSubGridBackend()
 {
-	Impl* impl = new Impl();
+	auto impl = std::make_unique<Impl>();
 	impl->ctx = d->ctx;
 	impl->device = d->device;
 	impl->numCells = 0;
-	return new GPU_Backend_Metal(impl);
+	return new GPU_Backend_Metal(impl.release());
 }
 
 GPU_Backend_Metal::GPU_Backend_Metal(Impl* impl)
@@ -473,9 +490,7 @@ bool GPU_Backend_Metal::SnapshotFields(const FDTD_FLOAT* &volt, const FDTD_FLOAT
 // called from the dump thread, while the main thread encodes the next timesteps
 void GPU_Backend_Metal::WaitSnapshot()
 {
-	id<MTLCommandBuffer> cmd = d->snap_cmd;
-	if (cmd)
-		[cmd waitUntilCompleted];
+	WaitForCommand(d->snap_cmd, "field snapshot");
 }
 
 bool GPU_Backend_Metal::CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy)

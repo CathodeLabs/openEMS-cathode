@@ -21,6 +21,7 @@
 #include "tools/hdf5_file_writer.h"
 #include "async_dumps.h"
 #include <iomanip>
+#include <memory>
 #include <sstream>
 #include <string>
 
@@ -36,7 +37,8 @@ ProcessFieldsTD::ProcessFieldsTD(Engine_Interface_Base* eng_if) : ProcessFields(
 
 ProcessFieldsTD::~ProcessFieldsTD()
 {
-	FinishAsync();
+	if (m_AsyncUsed)
+		AsyncDumps::Get().Wait(this, false);
 }
 
 void ProcessFieldsTD::FinishAsync()
@@ -122,13 +124,12 @@ int ProcessFieldsTD::Process()
 		const float* src = NULL;
 		if (m_Snapshots && AsyncDumps::Get().Snapshot(m_Eng_Interface, ts, volt, curr))
 			src = (m_DumpType==H_FIELD_DUMP) ? curr : volt;
-		ArrayLib::ArrayNIJK<float>* field = NULL;
+		std::shared_ptr<ArrayLib::ArrayNIJK<float>> field;
 		if (!src)
 		{
-			field = new ArrayLib::ArrayNIJK<float>("TD_field", numLines);
+			field = std::make_shared<ArrayLib::ArrayNIJK<float>>("TD_field", numLines);
 			if (!CalcField(*field))
 			{
-				delete field;
 				SetEnable(false);
 				cerr << "ProcessFieldsTD::Process: can't dump to file... disabled! " << endl;
 				return GetNextInterval();
@@ -139,9 +140,8 @@ int ProcessFieldsTD::Process()
 		{
 			if (src)
 				m_Eng_Interface->WaitFieldSnapshot();   // the copy may still run on the device
-			if (!WriteHDF5(ts, time, field, src))
+			if (!WriteHDF5(ts, time, field.get(), src))
 				m_AsyncFailed = true;
-			delete field;
 		});
 		return GetNextInterval();
 	}

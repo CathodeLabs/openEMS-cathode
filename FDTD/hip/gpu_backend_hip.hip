@@ -657,10 +657,7 @@ bool GPU_Backend_HIP::ReadFieldDFT(int id, unsigned int k, std::vector<std::comp
 
 void GPU_Backend_HIP::WaitSnapshot()
 {
-	// called on the dump thread: report errors instead of throwing
-	const hipError_t err = hipEventSynchronize(d->snap_done);
-	if (err!=hipSuccess)
-		std::cerr << "GPU_Backend_HIP: field snapshot failed: " << hipGetErrorString(err) << std::endl;
+	HIP_Check(hipEventSynchronize(d->snap_done), "field snapshot");
 }
 
 bool GPU_Backend_HIP::CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy)

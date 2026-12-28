@@ -36,7 +36,8 @@ ProcessFieldsFD::ProcessFieldsFD(Engine_Interface_Base* eng_if) : ProcessFields(
 
 ProcessFieldsFD::~ProcessFieldsFD()
 {
-	FinishAsync();
+	if (m_AsyncUsed)
+		AsyncDumps::Get().Wait(this, false);
 	for (size_t n = 0; n<m_FD_Fields.size(); ++n)
 	{
 		delete m_FD_Fields.at(n);
