@@ -141,24 +141,23 @@ bool GPU_Backend_Reference::CalcFastEnergy(const unsigned int numNodes[3], doubl
 
 namespace
 {
-//! the points [begin, end) of \a op that \a f passes, on the host threads, or in order
+//! the points [begin, end) of \a op that \a f passes, on the host threads
 template <typename Op>
-void Run(const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& f)
+void Run(const void* op, uint64_t begin, uint64_t end, const CM_PointFilter& f)
 {
 	const Op& o = *(const Op*)op;
-	ParallelFor(end-begin, serial ? 1 : ReferenceThreads(end-begin), [&](unsigned int, size_t b, size_t e) {
+	ParallelFor(end-begin, ReferenceThreads(end-begin), [&](unsigned int, size_t b, size_t e) {
 		for (size_t n=b; n<e; ++n)
-			if (f(begin+n))
-				o(begin+n);
+			f.Apply(o, begin+n);
 	});
 }
 }
 
-void GPU_Backend_Reference::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& filter)
+void GPU_Backend_Reference::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, const CM_PointFilter& filter)
 {
 	switch (kind)
 	{
-#define RUN(K, T, name) case K: Run<T>(op, begin, end, serial, filter); break;
+#define RUN(K, T, name) case K: Run<T>(op, begin, end, filter); break;
 	CM_POINT_OPS(RUN)
 #undef RUN
 	}

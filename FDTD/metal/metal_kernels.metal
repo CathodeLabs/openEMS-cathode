@@ -48,28 +48,17 @@ CM_UPDATES(32, uint, uint)
 CM_UPDATES(16_wide, ushort, ulong)
 CM_UPDATES(32_wide, uint, ulong)
 
-//! The points [r.x, r.y) of a point operation that the filter passes, in parallel; and in order (points sharing a field value)
+//! The points [r.x, r.y) of a point operation that the filter passes (and any grouped entries in order)
 #define CM_POINT_KERNELS(name, Op) \
 kernel void name(constant Op& op [[buffer(0)]], constant ulong2& r [[buffer(1)]], constant CM_PointFilter& filter [[buffer(2)]], \
                  uint gid [[thread_position_in_grid]]) \
 { \
 	const ulong n = r.x + gid; \
-	const CM_PointFilter f = filter; \
-	if ((n>=r.y) || !f(n)) \
+	if (n>=r.y) \
 		return; \
-	const Op o = op; \
-	o(n); \
-} \
-kernel void name##_serial(constant Op& op [[buffer(0)]], constant ulong2& r [[buffer(1)]], constant CM_PointFilter& filter [[buffer(2)]], \
-                          uint gid [[thread_position_in_grid]]) \
-{ \
-	if (gid!=0) \
-		return; \
-	const Op o = op; \
 	const CM_PointFilter f = filter; \
-	for (ulong n=r.x; n<r.y; ++n) \
-		if (f(n)) \
-			o(n); \
+	const Op o = op; \
+	f.Apply(o, n); \
 }
 
 #define CM_OP_KERNELS(kind, Op, name) CM_POINT_KERNELS(name, Op)

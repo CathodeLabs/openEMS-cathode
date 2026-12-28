@@ -175,8 +175,8 @@ public:
 	virtual void FusedUpdate() {throw std::logic_error("GPU_Backend: no fused step");}
 	//! The late currents, after the hooks between the main updates: the currents are new from here on
 	virtual void SeamUpdate() {throw std::logic_error("GPU_Backend: no fused step");}
-	//! Run the point operation \a op (of type \a kind, see kernels/ext_ops.h) for its points [begin, end) that \a filter passes (all with CM_PointFilter()), in parallel or, if \a serial, in order
-	virtual void RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& filter) = 0;
+	//! Run the point operation \a op (of type \a kind, see kernels/ext_ops.h) for its points [begin, end) that \a filter passes (all with CM_PointFilter()), in parallel per point or per group (CM_PointFilter::group)
+	virtual void RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, const CM_PointFilter& filter) = 0;
 
 	//! Copy the device voltages (\a currents false) or currents to the host mirror \a field
 	virtual void Download(bool currents, ArrayLib::ArrayNIJK<FDTD_FLOAT>& field) = 0;

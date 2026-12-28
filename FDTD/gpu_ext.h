@@ -74,19 +74,23 @@ protected:
 	Weights m_Volt, m_Curr;
 };
 
-//! Points of a device extension sorted along x (stable: points at one x keep their order), and the points a box covers
+//! Points of a device extension sorted along x (stable: points at one x keep their order, or grouped by flat address in original order), and the points a box covers
 class GPU_PointList
 {
 public:
 	//! The points at the flat ArrayNIJK indices (or the nodes) \a flat on a mesh of \a numLines, sorted by x; Order() gives the original index of each sorted point
 	/*!
+	  With \a group true, ties at one x are also sorted by flat address (stable) so items
+	  targeting the same flat address are contiguous in original order. When duplicates exist,
+	  HasGroups() is true and Run() launches one thread per unique flat address over its range.
 	  Their y and z go to the device of \a b, for the boxes cut along y or z.
 	  */
-	void Init(GPU_Backend* b, const unsigned int numLines[3], const std::vector<uint64_t>& flat);
+	void Init(GPU_Backend* b, const unsigned int numLines[3], const std::vector<uint64_t>& flat, bool group=false);
 	size_t Size() const {return m_Order.size();}
+	bool HasGroups() const {return m_Group!=NULL;}
 	const std::vector<size_t>& Order() const {return m_Order;}
-	//! Run the point operation \a op of type \a kind (GPU_Backend::RunPoints()) for the sorted points in \a box: their range along x, filtered along y and z if the box cuts those
-	void Run(GPU_PointOp kind, const void* op, const Engine_Box& box, bool serial) const;
+	//! Run the point operation \a op of type \a kind (GPU_Backend::RunPoints()) for the sorted points (or groups) in \a box: their range along x, filtered along y and z if the box cuts those
+	void Run(GPU_PointOp kind, const void* op, const Engine_Box& box) const;
 
 	//! The values \a v of the points in the sorted order
 	template <typename T>
@@ -101,9 +105,10 @@ public:
 protected:
 	GPU_Backend* m_B = NULL;
 	std::vector<size_t> m_Order;
-	std::vector<unsigned int> m_X;   //!< x of the sorted points
+	std::vector<unsigned int> m_X;   //!< x of each sorted point, or of each unique group when grouped
 	Engine_Box m_Bounds = {};   //!< points outside a tile need no device dispatch
-	const uint32_t* m_YZ = NULL;   //!< on the device: y and z of the sorted points
+	const uint32_t* m_YZ = NULL;   //!< on the device: y and z of each sorted point, or of each unique group
+	const uint64_t* m_Group = NULL;   //!< on the device: sorted item ranges [m_Group[g], m_Group[g+1]), null when 1:1
 };
 
 #endif // GPU_EXT_H

@@ -29,10 +29,11 @@
 #include "cell_update.h"
 #endif
 
-//! The points of a box limited along y or z (GPU_PointList::Run()): point n if its line (yz[2n], yz[2n+1]) is in [y0, y1) x [z0, z1); all points without yz (CM_PointFilter())
+//! The points of a box limited along y or z (GPU_PointList::Run()): point n if its line (yz[2n], yz[2n+1]) is in [y0, y1) x [z0, z1); all points without yz (CM_PointFilter()). With group set, n is a group index whose entries [group[n], group[n+1]) run in order on one thread.
 struct CM_PointFilter
 {
 	CM_GLOBAL const uint32_t* yz;
+	CM_GLOBAL const uint64_t* group;
 	uint32_t y0, y1, z0, z1;
 
 	CM_FN bool operator()(uint64_t n) const
@@ -42,14 +43,28 @@ struct CM_PointFilter
 		const uint32_t y = yz[2*n], z = yz[2*n+1];
 		return (y>=y0) && (y<y1) && (z>=z0) && (z<z1);
 	}
+
+	template <typename Op>
+	CM_FN void Apply(CM_PRIVATE const Op& op, uint64_t n) const
+	{
+		if (!(*this)(n))
+			return;
+		if (!group)
+		{
+			op(n);
+			return;
+		}
+		const uint64_t end = group[n+1];
+		for (uint64_t i=group[n]; i<end; ++i)
+			op(i);
+	}
 };
 
 //! Soft excitation of the voltages or currents (Engine_Ext_Excitation): field += amp*signal
 struct Op_Excitation
 {
 	CM_GLOBAL float* field;
-	CM_GLOBAL const uint64_t* index;     //!< the flat ArrayNIJK index of each edge
-	CM_GLOBAL const uint64_t* first;     //!< sources [first[n], first[n+1]), null for one source per edge
+	CM_GLOBAL const uint64_t* index;     //!< the flat ArrayNIJK index of each point
 	CM_GLOBAL const float* amp;
 	CM_GLOBAL const uint32_t* delay;
 	CM_GLOBAL const float* signal;
@@ -58,18 +73,13 @@ struct Op_Excitation
 
 	CM_FN void operator()(uint64_t n) const
 	{
-		const uint64_t begin = first ? first[n] : n;
-		const uint64_t end = first ? first[n+1] : n+1;
-		for (uint64_t i=begin; i<end; ++i)
-		{
-			if (numTS<delay[i])
-				continue;
-			uint32_t exc_pos = numTS - delay[i];
-			if (period)
-				exc_pos %= period;
-			exc_pos *= (exc_pos<length);
-			field[index[n]] += amp[i]*signal[exc_pos];
-		}
+		if (numTS<delay[n])
+			return;
+		uint32_t exc_pos = numTS - delay[n];
+		if (period)
+			exc_pos %= period;
+		exc_pos *= (exc_pos<length);
+		field[index[n]] += amp[n]*signal[exc_pos];
 	}
 };
 

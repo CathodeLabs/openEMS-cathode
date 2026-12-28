@@ -25,29 +25,15 @@ template <typename Op>
 __global__ void run_points(Op op, uint64_t begin, uint64_t end, CM_PointFilter f)
 {
 	const uint64_t n = begin + (uint64_t)blockIdx.x*blockDim.x + threadIdx.x;
-	if ((n<end) && f(n))
-		op(n);
-}
-
-// points that share an edge, in their order
-template <typename Op>
-__global__ void run_points_serial(Op op, uint64_t begin, uint64_t end, CM_PointFilter f)
-{
-	if (blockIdx.x*blockDim.x + threadIdx.x != 0)
-		return;
-	for (uint64_t n=begin; n<end; ++n)
-		if (f(n))
-			op(n);
+	if (n<end)
+		f.Apply(op, n);
 }
 
 template <typename Op>
-static void Run(GPU_Backend_HIP::Impl* d, const char* name, const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& f)
+static void Run(GPU_Backend_HIP::Impl* d, const char* name, const void* op, uint64_t begin, uint64_t end, const CM_PointFilter& f)
 {
 	const Op& o = *(const Op*)op;
-	if (serial)
-		HIP_Launch(d, name, run_points_serial<Op>, 1, 1, 1, o, begin, end, f);
-	else
-		HIP_Launch(d, name, run_points<Op>, end-begin, 1, 1, o, begin, end, f);
+	HIP_Launch(d, name, run_points<Op>, end-begin, 1, 1, o, begin, end, f);
 }
 
 void* GPU_Backend_HIP::DeviceAlloc(size_t bytes, const void* host)
@@ -67,7 +53,7 @@ float* GPU_Backend_HIP::DeviceField(bool currents)
 }
 
 #ifdef OPENEMS_HIP_AS_CUDA
-// Reuse the ordinary point operations and their serial/filtered launch paths.
+// Reuse the ordinary point operations and their grouped/filtered launch paths.
 // Only the time fields change relative to the block that was captured.
 template <typename Op>
 struct TimedPoint
@@ -75,7 +61,7 @@ struct TimedPoint
 	Op captured;
 	const unsigned int* shift;
 
-	__device__ void operator()(uint64_t n) const
+	CM_FN void operator()(uint64_t n) const
 	{
 		Op op = captured;
 		if constexpr (std::is_same_v<Op, Op_Excitation>)
@@ -87,7 +73,7 @@ struct TimedPoint
 };
 #endif
 
-void GPU_Backend_HIP::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& filter)
+void GPU_Backend_HIP::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, const CM_PointFilter& filter)
 {
 	if (end<=begin)
 		return;
@@ -97,7 +83,7 @@ void GPU_Backend_HIP::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin
 		auto timed = [&](const auto& captured) {
 			using Point = TimedPoint<std::decay_t<decltype(captured)>>;
 			Point point{captured, d->timeShift};
-			Run<Point>(d, "timed point", &point, begin, end, serial, filter);
+			Run<Point>(d, "timed point", &point, begin, end, filter);
 		};
 		if (kind==GPU_OP_EXCITATION)
 			return timed(*static_cast<const Op_Excitation*>(op));
@@ -108,7 +94,7 @@ void GPU_Backend_HIP::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin
 #endif
 	switch (kind)
 	{
-#define RUN(K, T, name) case K: Run<T>(d, #name, op, begin, end, serial, filter); break;
+#define RUN(K, T, name) case K: Run<T>(d, #name, op, begin, end, filter); break;
 	CM_POINT_OPS(RUN)
 #undef RUN
 	}

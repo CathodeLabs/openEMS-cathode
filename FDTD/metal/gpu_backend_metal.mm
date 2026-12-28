@@ -418,7 +418,7 @@ float* GPU_Backend_Metal::DeviceField(bool currents)
 	return (float*)address;
 }
 
-void GPU_Backend_Metal::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& filter)
+void GPU_Backend_Metal::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, const CM_PointFilter& filter)
 {
 	if (end<=begin)
 		return;
@@ -426,7 +426,7 @@ void GPU_Backend_Metal::RunPoints(GPU_PointOp kind, const void* op, uint64_t beg
 	size_t size = 0;
 	switch (kind)
 	{
-#define OP(K, T, n) case K: name = serial ? #n "_serial" : #n; size = sizeof(T); break;
+#define OP(K, T, n) case K: name = #n; size = sizeof(T); break;
 	CM_POINT_OPS(OP)
 #undef OP
 	}
@@ -439,7 +439,7 @@ void GPU_Backend_Metal::RunPoints(GPU_PointOp kind, const void* op, uint64_t beg
 	const uint64_t range[2] = {begin, end};   // ulong2
 	[enc setBytes:range length:sizeof(range) atIndex:1];
 	[enc setBytes:&filter length:sizeof(CM_PointFilter) atIndex:2];
-	d->Dispatch(pso, serial ? 1 : end-begin);
+	d->Dispatch(pso, end-begin);
 }
 
 static void CopyField(const void* src, void* dst, size_t src_bytes, size_t dst_bytes)

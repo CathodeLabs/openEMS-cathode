@@ -23,27 +23,13 @@
 #include "FDTD/kernels/ext_ops.h"
 
 template <typename Op>
-static void Run(GPU_Backend_SYCL::Impl* d, const char* name, const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& filter)
+static void Run(GPU_Backend_SYCL::Impl* d, const char* name, const void* op, uint64_t begin, uint64_t end, const CM_PointFilter& filter)
 {
 	const Op o = *(const Op*)op;
 	const CM_PointFilter f = filter;
-	if (serial)
-	{
-		// points that share an edge, in their order
-		SYCL_Check(name, [&] {
-			d->Queue().single_task([=]() {
-				for (uint64_t n=begin; n<end; ++n)
-					if (f(n))
-						o(n);
-			});
-		});
-	}
-	else
-		SYCL_Launch(d, name, end-begin, 1, 1, [=](size_t i, size_t, size_t) {
-			const uint64_t n = begin + i;
-			if (f(n))
-				o(n);
-		});
+	SYCL_Launch(d, name, end-begin, 1, 1, [=](size_t i, size_t, size_t) {
+		f.Apply(o, begin + i);
+	});
 }
 
 void* GPU_Backend_SYCL::DeviceAlloc(size_t bytes, const void* host)
@@ -62,13 +48,13 @@ float* GPU_Backend_SYCL::DeviceField(bool currents)
 	return currents ? d->curr : d->volt;
 }
 
-void GPU_Backend_SYCL::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, bool serial, const CM_PointFilter& filter)
+void GPU_Backend_SYCL::RunPoints(GPU_PointOp kind, const void* op, uint64_t begin, uint64_t end, const CM_PointFilter& filter)
 {
 	if (end<=begin)
 		return;
 	switch (kind)
 	{
-#define RUN(K, T, name) case K: Run<T>(d, #name, op, begin, end, serial, filter); break;
+#define RUN(K, T, name) case K: Run<T>(d, #name, op, begin, end, filter); break;
 	CM_POINT_OPS(RUN)
 #undef RUN
 	}

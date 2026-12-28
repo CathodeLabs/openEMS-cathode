@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <cstring>
 #include <numeric>
-#include <set>
 
 #include "engine_gpu.h"
 #include "operator_cylindermultigrid.h"
@@ -72,9 +71,10 @@ T* Upload(GPU_Backend* b, const std::vector<T>& v)
 }
 }
 
-void GPU_PointList::Init(GPU_Backend* b, const unsigned int numLines[3], const std::vector<uint64_t>& flat)
+void GPU_PointList::Init(GPU_Backend* b, const unsigned int numLines[3], const std::vector<uint64_t>& flat, bool group)
 {
 	m_B = b;
+	m_Group = NULL;
 	for (int a=0; a<3; ++a)
 	{
 		m_Bounds.start[a] = numLines[a];
@@ -88,16 +88,32 @@ void GPU_PointList::Init(GPU_Backend* b, const unsigned int numLines[3], const s
 		x[n] = (unsigned int)(nodes[n]/nyz);
 	m_Order.resize(nodes.size());
 	std::iota(m_Order.begin(), m_Order.end(), 0);
-	std::stable_sort(m_Order.begin(), m_Order.end(), [&](size_t p, size_t q) {return x[p]<x[q];});
-	m_X.resize(nodes.size());
-	std::vector<uint32_t> yz(2*nodes.size());
+	std::stable_sort(m_Order.begin(), m_Order.end(), [&](size_t p, size_t q) {
+		if (x[p]!=x[q])
+			return x[p]<x[q];
+		return group && (flat[p]<flat[q]);
+	});
+	m_X.clear();
+	m_X.reserve(nodes.size());
+	std::vector<uint32_t> yz;
+	yz.reserve(2*nodes.size());
+	std::vector<uint64_t> starts;
+	if (group)
+		starts.reserve(nodes.size()+1);
 	for (size_t n=0; n<m_Order.size(); ++n)
 	{
+		if (group && n && (flat[m_Order[n]]==flat[m_Order[n-1]]))
+			continue;
 		const uint64_t node = nodes[m_Order[n]];
-		m_X[n] = x[m_Order[n]];
-		yz[2*n] = (uint32_t)((node/numLines[2])%numLines[1]);
-		yz[2*n+1] = (uint32_t)(node%numLines[2]);
-		const unsigned int pos[3] = {m_X[n], yz[2*n], yz[2*n+1]};
+		const unsigned int px = x[m_Order[n]];
+		const uint32_t py = (uint32_t)((node/numLines[2])%numLines[1]);
+		const uint32_t pz = (uint32_t)(node%numLines[2]);
+		m_X.push_back(px);
+		yz.push_back(py);
+		yz.push_back(pz);
+		if (group)
+			starts.push_back(n);
+		const unsigned int pos[3] = {px, py, pz};
 		for (int a=0; a<3; ++a)
 		{
 			m_Bounds.start[a] = std::min(m_Bounds.start[a], pos[a]);
@@ -105,9 +121,14 @@ void GPU_PointList::Init(GPU_Backend* b, const unsigned int numLines[3], const s
 		}
 	}
 	m_YZ = Upload(b, yz);
+	if (group && (starts.size()<m_Order.size()))
+	{
+		starts.push_back(m_Order.size());
+		m_Group = Upload(b, starts);
+	}
 }
 
-void GPU_PointList::Run(GPU_PointOp kind, const void* op, const Engine_Box& box, bool serial) const
+void GPU_PointList::Run(GPU_PointOp kind, const void* op, const Engine_Box& box) const
 {
 	for (int a=0; a<3; ++a)
 		if ((box.stop[a]<=m_Bounds.start[a]) || (box.start[a]>=m_Bounds.stop[a]))
@@ -119,8 +140,10 @@ void GPU_PointList::Run(GPU_PointOp kind, const void* op, const Engine_Box& box,
 	CM_PointFilter filter = CM_PointFilter();
 	if ((box.start[1]>m_Bounds.start[1]) || (box.stop[1]<m_Bounds.stop[1]) ||
 	    (box.start[2]>m_Bounds.start[2]) || (box.stop[2]<m_Bounds.stop[2]))
-		filter = CM_PointFilter{m_YZ, box.start[1], box.stop[1], box.start[2], box.stop[2]};
-	m_B->RunPoints(kind, op, begin, end, serial, filter);
+		filter = CM_PointFilter{m_YZ, m_Group, box.start[1], box.stop[1], box.start[2], box.stop[2]};
+	else
+		filter.group = m_Group;
+	m_B->RunPoints(kind, op, begin, end, filter);
 }
 
 /***************************************************************************************************/
@@ -146,7 +169,7 @@ protected:
 	struct Sources
 	{
 		GPU_PointList list;
-		std::vector<uint64_t> flat;   //!< the distinct edges
+		std::vector<uint64_t> flat;   //!< the flat index of each source
 		Op_Excitation op;
 	};
 
@@ -155,42 +178,14 @@ protected:
 	{
 		// One thread per edge. Keep coincident sources in their original order:
 		// summing their amplitudes would change both rounding and delayed signals.
-		std::vector<std::pair<uint64_t, size_t>> points;
-		points.reserve(count);
+		std::vector<uint64_t> flat(count);
 		for (size_t n=0; n<count; ++n)
-			points.emplace_back(FlatIndex(numLines, dir[n], index[0][n], index[1][n], index[2][n]), n);
-		std::sort(points.begin(), points.end());
-		std::vector<size_t> start;
-		for (size_t n=0; n<count; ++n)
-			if (!n || points[n].first!=points[n-1].first)
-			{
-				s.flat.push_back(points[n].first);
-				start.push_back(n);
-			}
-		start.push_back(count);
-		s.list.Init(m_B, numLines, s.flat);
-
-		// Pack the groups in the point list's x order. Only shared edges need offsets.
-		std::vector<uint64_t> first;
-		std::vector<float> amplitudes(count);
-		std::vector<uint32_t> delays(count);
-		size_t pos = 0;
-		for (size_t edge : s.list.Order())
-		{
-			if (s.flat.size()!=count)
-				first.push_back(pos);
-			for (size_t i=start[edge]; i<start[edge+1]; ++i)
-			{
-				amplitudes[pos] = amp[points[i].second];
-				delays[pos++] = delay[points[i].second];
-			}
-		}
-		if (!first.empty())
-			first.push_back(count);
-		s.op.first = first.empty() ? NULL : Upload(m_B, first);
-		s.op.index = Upload(m_B, s.list.Sorted(s.flat));
-		s.op.amp = Upload(m_B, amplitudes);
-		s.op.delay = Upload(m_B, delays);
+			flat[n] = FlatIndex(numLines, dir[n], index[0][n], index[1][n], index[2][n]);
+		s.list.Init(m_B, numLines, flat, true);
+		s.op.index = Upload(m_B, s.list.Sorted(flat));
+		s.flat.swap(flat);
+		s.op.amp = Upload(m_B, s.list.Sorted(std::vector<float>(amp, amp+count)));
+		s.op.delay = Upload(m_B, s.list.Sorted(std::vector<uint32_t>(delay, delay+count)));
 		const unsigned int length = m_Op->m_Exc->GetLength();
 		s.op.signal = Upload(m_B, std::vector<float>(signal, signal+length));
 		s.op.length = length;
@@ -204,7 +199,7 @@ protected:
 		s.op.period = 0;
 		if (m_Op->m_Exc->GetSignalPeriod()>0)
 			s.op.period = m_Op->m_Exc->GetSignalPeriodTS();
-		s.list.Run(GPU_OP_EXCITATION, &s.op, box, false);
+		s.list.Run(GPU_OP_EXCITATION, &s.op, box);
 	}
 
 	Operator_Ext_Excitation* m_Op;
@@ -306,7 +301,7 @@ protected:
 		S.op.field = m_B->DeviceField(f==1);
 		// Op_Sheet numbers its hooks as GPU_Hook, plus the apply hook with super-absorption
 		S.op.hook = ((hook==GPU_APPLY) && S.superAbsorption) ? 3 : (int)hook;
-		S.list.Run(GPU_OP_SHEET, &S.op, box, false);
+		S.list.Run(GPU_OP_SHEET, &S.op, box);
 	}
 
 	GPU_Backend* m_B;
@@ -360,13 +355,9 @@ public:
 	{
 		const size_t count = op->RLC_count;
 		std::vector<uint64_t> flat(count);
-		std::set<uint64_t> edges;
 		for (size_t n=0; n<count; ++n)
-		{
 			flat[n] = FlatIndex(numLines, op->v_RLC_dir[n], op->v_RLC_pos[0][n], op->v_RLC_pos[1][n], op->v_RLC_pos[2][n]);
-			m_Serial |= !edges.insert(flat[n]).second;
-		}
-		m_List.Init(m_B, numLines, flat);
+		m_List.Init(m_B, numLines, flat, true);
 		AddNodes(m_Nodes, flat, numLines);
 		auto up = [&](const FDTD_FLOAT* v) {return Upload(m_B, m_List.Sorted(std::vector<float>(v, v+count)));};
 		m_Op.index = Upload(m_B, m_List.Sorted(flat));
@@ -410,19 +401,19 @@ protected:
 		m_Op.J1 = m_J[(ts+2)%3];
 		m_Op.J2 = m_J[(ts+1)%3];
 		// Every element on a shared edge must read the same voltage before the last writer wins.
-		m_Op.mode = m_Serial ? Op_LumpedRLC::COMPUTE : Op_LumpedRLC::APPLY;
-		m_List.Run(GPU_OP_LUMPED_RLC, &m_Op, box, false);
-		if (m_Serial)
+		const bool shared = m_List.HasGroups();
+		m_Op.mode = shared ? Op_LumpedRLC::COMPUTE : Op_LumpedRLC::APPLY;
+		m_List.Run(GPU_OP_LUMPED_RLC, &m_Op, box);
+		if (shared)
 		{
 			m_Op.mode = Op_LumpedRLC::WRITE_BACK;
-			m_List.Run(GPU_OP_LUMPED_RLC, &m_Op, box, true);
+			m_List.Run(GPU_OP_LUMPED_RLC, &m_Op, box);
 		}
 	}
 
 	GPU_Backend* m_B;
 	GPU_PointList m_List;
 	std::vector<uint64_t> m_Nodes;
-	bool m_Serial = false;
 	Op_LumpedRLC m_Op;
 	float* m_Vd[3];
 	float* m_J[3];
@@ -519,7 +510,7 @@ protected:
 		{
 			P.op.field = m_B->DeviceField(f==1);
 			P.op.ts = ts;
-			P.list.Run(GPU_OP_TFSF, &P.op, box, false);
+			P.list.Run(GPU_OP_TFSF, &P.op, box);
 		}
 	}
 
@@ -587,7 +578,7 @@ protected:
 	{
 		m_Op.volt = m_B->DeviceField(false);
 		m_Op.pos = ts%(2*m_Period);
-		m_List.Run(GPU_OP_STEADY_STATE, &m_Op, box, false);
+		m_List.Run(GPU_OP_STEADY_STATE, &m_Op, box);
 	}
 
 	Engine_Ext_SteadyState* m_EngExt;
@@ -655,15 +646,15 @@ protected:
 		{
 			// the r=0 axis: per z its voltage, then per (alpha, z) its copies
 			m_Op.mode = 0;
-			m_B->RunPoints(GPU_OP_CYLINDER, &m_Op, z0, z1, false, CM_PointFilter());
+			m_B->RunPoints(GPU_OP_CYLINDER, &m_Op, z0, z1, CM_PointFilter());
 			m_Op.mode = 1;
-			m_B->RunPoints(GPU_OP_CYLINDER, &m_Op, 0, (uint64_t)numLines[1]*numLines[2], false, CM_PointFilter());
+			m_B->RunPoints(GPU_OP_CYLINDER, &m_Op, 0, (uint64_t)numLines[1]*numLines[2], CM_PointFilter());
 		}
 		m_Op.mode = volt ? 2 : 3;
 		m_Op.r0 = r0;
 		m_Op.z0 = z0;
 		m_Op.nzr = z1-z0;
-		m_B->RunPoints(GPU_OP_CYLINDER, &m_Op, 0, (uint64_t)(r1-r0)*(z1-z0), false, CM_PointFilter());
+		m_B->RunPoints(GPU_OP_CYLINDER, &m_Op, 0, (uint64_t)(r1-r0)*(z1-z0), CM_PointFilter());
 	}
 
 	GPU_Backend* m_B;
@@ -737,7 +728,6 @@ protected:
 	struct Order
 	{
 		GPU_PointList list;
-		bool serial = false;           //!< a cell twice: the apply passes in order
 		std::vector<uint64_t> nodes;   //!< the node of each cell, in the order of the operator extension
 		Op_Dispersive op;
 	};
@@ -759,10 +749,7 @@ protected:
 		{
 			o.nodes[i] = ((uint64_t)pos[0][i]*numLines[1] + pos[1][i])*numLines[2] + pos[2][i];
 		}
-		std::vector<uint64_t> sorted(o.nodes);
-		std::sort(sorted.begin(), sorted.end());
-		o.serial = std::adjacent_find(sorted.begin(), sorted.end())!=sorted.end();
-		o.list.Init(m_B, numLines, o.nodes);
+		o.list.Init(m_B, numLines, o.nodes, true);
 		o.op.node = Upload(m_B, o.list.Sorted(o.nodes));
 		o.op.sN = (uint64_t)numLines[0]*numLines[1]*numLines[2];
 		o.op.count = count;
@@ -788,7 +775,7 @@ protected:
 		{
 			o.op.field = m_B->DeviceField(f==1);
 			o.op.mode = mode;
-			o.list.Run(GPU_OP_DISPERSIVE, &o.op, box, o.serial && (mode==3));
+			o.list.Run(GPU_OP_DISPERSIVE, &o.op, box);
 		}
 	}
 
@@ -871,7 +858,7 @@ void SubGrid_Coupling_GPU::SyncVoltages()
 	op.sub = m_Sub->DeviceField(false);
 	op.r0 = m_SplitPos-1;
 	op.mode = 0;
-	m_Base->RunPoints(GPU_OP_MULTIGRID, &op, 0, (uint64_t)(m_BaseLines[1]/2)*m_BaseLines[2], false, CM_PointFilter());
+	m_Base->RunPoints(GPU_OP_MULTIGRID, &op, 0, (uint64_t)(m_BaseLines[1]/2)*m_BaseLines[2], CM_PointFilter());
 }
 
 void SubGrid_Coupling_GPU::SyncCurrents()
@@ -918,5 +905,5 @@ void SubGrid_Coupling_GPU::Interpolate(bool currents, unsigned int r0, unsigned 
 	op.w_2pp = w.w2pp;
 	op.r0 = r0;
 	op.mode = 1;
-	m_Base->RunPoints(GPU_OP_MULTIGRID, &op, 0, (uint64_t)count*m_BaseLines[1]*m_BaseLines[2], false, CM_PointFilter());
+	m_Base->RunPoints(GPU_OP_MULTIGRID, &op, 0, (uint64_t)count*m_BaseLines[1]*m_BaseLines[2], CM_PointFilter());
 }
