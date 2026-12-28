@@ -102,7 +102,9 @@ in `result.json` too (`engine_info` of each point).
 ## Measuring GPU block replay
 
 The CUDA Toolkit build can replay complete blocks with fixed device
-buffers. Small grids that fit in cache can use a single full-domain block.
+buffers. The default uses replay for eligible cache-resident grids when
+the first batch has at least two timesteps and no spatial tile is needed.
+Setting `OPENEMS_GPU_REPLAY=1` also requests replay on larger grids.
 Try both modes on the same device and compare the reported speed, total
 run time and probe deviations.
 

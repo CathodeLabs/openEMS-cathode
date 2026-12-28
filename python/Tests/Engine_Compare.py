@@ -94,6 +94,7 @@
 """
 
 import os, re, sys, glob, tempfile, ctypes, ctypes.util
+from unittest.mock import patch
 import numpy as np
 import h5py
 
@@ -911,6 +912,16 @@ for name, case in cases:
                 print(f'  {backend} backend replayed {replay[1]} of {replay[2]} steps')
             elif name == 'mur':
                 assert not replay or int(replay[1]) == 0, 'FAIL [mur]: unexpected replay across a delayed boundary'
+            # The tiny TEM channel has no spatial candidates. Its periodic host checks split the blocks.
+            if name == 'steady_state' and not os.environ.get('OPENEMS_GPU_CACHE'):
+                auto = paths['gpu'] + '-auto'
+                with patch.dict(os.environ):
+                    del os.environ['OPENEMS_GPU_REPLAY']
+                    log = run_captured(case, auto, 'gpu')
+                assert '(1x1 tiles)' in log and re.search(r'Engine_GPU: replayed steps [1-9]', log), log
+                diff, _, _, _ = compare_outputs(paths['gpu'], auto)
+                assert not diff, f'FAIL [{name}]: automatic replay differs from the flat sweep: {diff}'
+                print(f'  {backend} automatic replay: bit-identical to the flat sweep')
         if 'Engine_GPU: fused step' in logs['gpu']:
             gpu_fused_cases.append(name)
             tried = re.search(r'Engine_GPU: tried the fused step \d+ MC/s, the two updates \d+ MC/s', logs['gpu'])

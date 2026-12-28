@@ -140,15 +140,22 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 	if (m_Replay)
 		m_Backend->DiscardBlock();
 	m_Replay = false;
+	auto replayUnavailable = [this]() -> const char* {
+		if (m_ParentBackend || m_SubGrid || !m_Backend->CanReplayBlock())
+			return "block replay unavailable with this backend or configuration";
+		for (const GPU_Extension* ext : m_GPU_exts)
+			if (!ext->CanReplayBlock())
+				return "block replay disabled for this model's extensions";
+		return nullptr;
+	};
 	const char* replay = getenv("OPENEMS_GPU_REPLAY");
-	if (replay && *replay && std::string(replay)!="0")
+	const bool autoReplay = !replay || !*replay;
+	if (!autoReplay && std::string(replay)!="0")
 	{
 		if (std::string(replay)!="1")
 			throw std::invalid_argument("OPENEMS_GPU_REPLAY must be 0 or 1");
-		if (m_ParentBackend || m_SubGrid || !m_Backend->CanReplayBlock())
-			cerr << "Engine_GPU: block replay unavailable with this backend or configuration" << endl;
-		else if (!std::all_of(m_GPU_exts.begin(), m_GPU_exts.end(), [](const GPU_Extension* e) {return e->CanReplayBlock();}))
-			cerr << "Engine_GPU: block replay disabled for this model's extensions" << endl;
+		if (const char* reason = replayUnavailable())
+			cerr << "Engine_GPU: " << reason << endl;
 		else
 			m_Replay = true;
 	}
@@ -282,11 +289,14 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 		// interval (at most 16 steps) without competing with the user's overrides.
 		auto specified = [](const char* name) {const char* value = getenv(name); return value && *value;};
 		const bool fits = cache>0 && line*numLines[S]*numLines[M]<=cache;
-		if (tiles.empty() && m_Replay && fits &&
-		    !specified("OPENEMS_GPU_TRIAL") && !specified("OPENEMS_GPU_FUSED") && !specified("OPENEMS_GPU_CACHE"))
+		// Default to replay only without spatial candidates. Explicit replay can
+		// also replace a tile search that might choose a non-replayable flat sweep.
+		if (fits && !specified("OPENEMS_GPU_TRIAL") && !specified("OPENEMS_GPU_FUSED") && !specified("OPENEMS_GPU_CACHE") &&
+		    (m_Replay || (autoReplay && tiles.empty() && batch>=2 && !replayUnavailable())))
 		{
+			m_Replay = true;
 			// A single startup step (e.g. a Dirac pulse) does not predict later batches.
-			tiles.push_back(Tile{batch>1 ? std::min(batch, 16u) : 8u, numLines[S], numLines[M]});
+			tiles.assign(1, Tile{batch>1 ? std::min(batch, 16u) : 8u, numLines[S], numLines[M]});
 			m_TrialSeconds = 0;
 			skipFused = "full-domain block replay";
 		}
