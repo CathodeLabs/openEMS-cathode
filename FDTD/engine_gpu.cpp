@@ -251,7 +251,19 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 			{
 				const unsigned int w = (unsigned int)std::min<double>(numLines[M], std::sqrt(bytes/line));
 				if ((w<numLines[M]) && (!compact || planes.empty() || (w<=numLines[S]/3)))
-					add(squares, w, w);
+				{
+					// TileBorders gives the last tile the remainder on both axes. On shared
+					// memory split more evenly so the oversized corner stays in cache.
+					auto fit = [w, compact](unsigned int n) {
+						if (!compact || !w || w>n/2)
+							return w;
+						const unsigned int tiles = (unsigned int)(((uint64_t)n + w/2)/w);
+						const unsigned int width = n/tiles;
+						// Align to groups of four lines without cutting the eight-step depth.
+						return width>=20 ? width/4*4 : w;
+					};
+					add(squares, fit(numLines[S]), fit(numLines[M]));
+				}
 			}
 		// Start the short search with a plane tile, the wide search with the middle square if any.
 		if (compact)
