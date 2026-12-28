@@ -75,6 +75,9 @@ __device__ __forceinline__ size_t region_field_index(const HIP_GatherRegion& R, 
 //! Throw a std::runtime_error if \a err is an error
 void HIP_Check(hipError_t err, const char* what);
 
+//! Only an out-of-memory error permits a fallback to the slower path.
+bool HIP_CheckOptionalAlloc(hipError_t err, const char* what);
+
 //! Device and work stream, shared by the backends of all grids of a simulation (see NewSubGridBackend())
 struct HIP_Context
 {
@@ -134,8 +137,17 @@ struct GPU_Backend_HIP::Impl
 	size_t snap_nv, snap_n;           //!< number of raw voltages, of all raw values
 	float* snap_dev;                  //!< the raw values
 	float* snap_host;                 //!< the downloaded raw values
-	hipEvent_t snap_evaluated;       //!< snap_dev is written
-	hipEvent_t snap_done;            //!< the download is done
+	struct SnapshotEvent
+	{
+		hipEvent_t event;
+		SnapshotEvent() {HIP_Check(hipEventCreateWithFlags(&event, hipEventDisableTiming), "hipEventCreate");}
+		~SnapshotEvent() {(void)hipEventDestroy(event);}
+		SnapshotEvent(const SnapshotEvent&) = delete;
+		SnapshotEvent& operator=(const SnapshotEvent&) = delete;
+		operator hipEvent_t() const {return event;}
+	};
+	SnapshotEvent snap_evaluated;     //!< snap_dev is written
+	SnapshotEvent snap_done;          //!< the download is done
 	bool snap_taken;                  //!< a download from snap_dev was started
 	void FreeSnapshots();
 
@@ -162,7 +174,7 @@ struct GPU_Backend_HIP::Impl
 	{
 		T* ptr = NULL;
 		HIP_Check(hipMalloc(&ptr, std::max(count, (size_t)1)*sizeof(T)), "hipMalloc");
-		m_Allocations.push_back(ptr);
+		Track(ptr);
 		// on the work stream: it does not synchronize with the legacy default stream
 		if (host && count)
 			HIP_Check(hipMemcpyAsync(ptr, host, count*sizeof(T), hipMemcpyHostToDevice, Stream()), "hipMemcpy");
@@ -178,12 +190,9 @@ struct GPU_Backend_HIP::Impl
 	T* TryAlloc(size_t count)
 	{
 		T* ptr = NULL;
-		if (hipMalloc(&ptr, std::max(count, (size_t)1)*sizeof(T))!=hipSuccess)
-		{
-			(void)hipGetLastError();   // not sticky, but reported by the next CheckLaunch()
+		if (!HIP_CheckOptionalAlloc(hipMalloc(&ptr, std::max(count, (size_t)1)*sizeof(T)), "hipMalloc"))
 			return NULL;
-		}
-		m_Allocations.push_back(ptr);
+		Track(ptr);
 		return ptr;
 	}
 
@@ -211,6 +220,14 @@ struct GPU_Backend_HIP::Impl
 	static dim3 Grid(dim3 block, size_t ni, size_t nj, size_t nk);
 
 protected:
+	void Track(void* ptr)
+	{
+		// Keep ownership if growing the allocation list throws.
+		std::unique_ptr<void, decltype(&hipFree)> guard(ptr, hipFree);
+		m_Allocations.push_back(ptr);
+		guard.release();
+	}
+
 	std::vector<void*> m_Allocations;
 	std::set<void*> m_Pinned;
 };

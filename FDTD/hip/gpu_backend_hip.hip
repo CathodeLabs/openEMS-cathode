@@ -148,7 +148,22 @@ void HIP_KernelTimes::End(hipStream_t stream, const char* name)
 void HIP_Check(hipError_t err, const char* what)
 {
 	if (err!=hipSuccess)
+	{
+		// Do not leave the reported error for CheckLaunch() in a later run on this thread.
+		(void)hipGetLastError();
 		throw std::runtime_error(std::string("GPU_Backend_HIP: ") + what + " failed: " + hipGetErrorString(err));
+	}
+}
+
+bool HIP_CheckOptionalAlloc(hipError_t err, const char* what)
+{
+	if (err==hipErrorOutOfMemory)
+	{
+		(void)hipGetLastError();   // do not report the handled error at the next launch
+		return false;
+	}
+	HIP_Check(err, what);
+	return true;
 }
 
 HIP_Context::HIP_Context()
@@ -183,24 +198,19 @@ GPU_Backend_HIP::Impl::Impl()
 	snap_dev = NULL;
 	snap_host = NULL;
 	snap_taken = false;
-	HIP_Check(hipEventCreateWithFlags(&snap_evaluated, hipEventDisableTiming), "hipEventCreate");
-	HIP_Check(hipEventCreateWithFlags(&snap_done, hipEventDisableTiming), "hipEventCreate");
 }
 
 GPU_Backend_HIP::Impl::~Impl()
 {
-	if (ctx)
-	{
+	if (ctx && ctx->stream)
 		(void)hipStreamSynchronize(ctx->stream);
+	if (ctx && ctx->copy_stream)
 		(void)hipStreamSynchronize(ctx->copy_stream);
-	}
 #ifdef OPENEMS_HIP_AS_CUDA
 	if (block)
 		(void)cudaGraphExecDestroy(block);
 #endif
 	FreeSnapshots();
-	(void)hipEventDestroy(snap_evaluated);
-	(void)hipEventDestroy(snap_done);
 	for (size_t n=0; n<m_Allocations.size(); ++n)
 		(void)hipFree(m_Allocations.at(n));
 	for (std::set<void*>::iterator it=m_Pinned.begin(); it!=m_Pinned.end(); ++it)
@@ -214,8 +224,9 @@ void GPU_Backend_HIP::Impl::FreeSnapshots()
 	snap_lines.clear();
 	snap_regions[0].clear();
 	snap_regions[1].clear();
-	(void)hipFree(snap_dev);
-	(void)hipHostFree(snap_host);
+	Free(snap_dev);
+	if (snap_host)
+		(void)hipHostFree(snap_host);
 	snap_dev = snap_host = NULL;
 	snap_nv = snap_n = 0;
 	snap_taken = false;
@@ -398,7 +409,7 @@ GPU_Backend_HIP* GPU_Backend_HIP::New(int device)
 		(void)hipGetLastError();
 		return NULL;
 	}
-	Impl* impl = new Impl();
+	auto impl = std::make_unique<Impl>();
 	impl->ctx = std::make_shared<HIP_Context>();
 	impl->ctx->device = device;
 	hipDeviceProp_t prop;
@@ -422,12 +433,16 @@ GPU_Backend_HIP* GPU_Backend_HIP::New(int device)
 	{
 		std::cerr << "GPU_Backend_HIP: no kernels for " << impl->ctx->name << " (" << prop.gcnArchName
 		          << ") in this build, which is for " << OPENEMS_HIP_ARCHITECTURES << std::endl;
-		delete impl;
 		return NULL;
 	}
 #endif
-	HIP_Check(hipStreamCreateWithFlags(&impl->ctx->stream, hipStreamNonBlocking), "hipStreamCreate");
-	HIP_Check(hipStreamCreateWithFlags(&impl->ctx->copy_stream, hipStreamNonBlocking), "hipStreamCreate");
+	auto createStream = [] {
+		hipStream_t stream;
+		HIP_Check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "hipStreamCreate");
+		return stream;
+	};
+	impl->ctx->stream = createStream();
+	impl->ctx->copy_stream = createStream();
 
 	// A GPU whose architecture this build has no code for is found and described like any
 	// other, and launching on it takes the process down with it rather than returning an
@@ -446,17 +461,20 @@ GPU_Backend_HIP* GPU_Backend_HIP::New(int device)
 		std::cerr << "GPU_Backend_HIP: no kernels for " << impl->ctx->name << arch
 		          << " in this build: " << hipGetErrorString(err) << std::endl;
 		(void)hipGetLastError();
-		delete impl;
 		return NULL;
 	}
-	return new GPU_Backend_HIP(impl);
+	auto* backend = new GPU_Backend_HIP(impl.get());
+	impl.release();
+	return backend;
 }
 
 GPU_Backend* GPU_Backend_HIP::NewSubGridBackend()
 {
-	Impl* impl = new Impl();
+	auto impl = std::make_unique<Impl>();
 	impl->ctx = d->ctx;
-	return new GPU_Backend_HIP(impl);
+	auto* backend = new GPU_Backend_HIP(impl.get());
+	impl.release();
+	return backend;
 }
 
 GPU_Backend_HIP::GPU_Backend_HIP(Impl* impl)
@@ -660,9 +678,12 @@ bool GPU_Backend_HIP::SetSnapshotGather(const std::vector<Engine_GatherRegion>& 
 		n += curr_regions[r].Size();
 	if (n==0)
 		return false;
-	// not fatal: without snapshots the dumps read the fields from the host mirror
-	bool ok = (hipMalloc(&d->snap_dev, n*sizeof(float))==hipSuccess)
-	          && (hipHostMalloc(&d->snap_host, n*sizeof(float))==hipSuccess);
+	// Without memory for snapshots the dumps read the fields from the host mirror.
+	d->snap_dev = d->TryAlloc<float>(n);
+	float* host = NULL;
+	bool ok = d->snap_dev && HIP_CheckOptionalAlloc(hipHostMalloc(&host, n*sizeof(float)), "hipHostMalloc");
+	if (ok)
+		d->snap_host = host;
 	const std::vector<Engine_GatherRegion>* regions[2] = {&volt_regions, &curr_regions};
 	for (int f=0; f<2 && ok; ++f)
 		for (size_t r=0; r<regions[f]->size() && ok; ++r)
@@ -678,7 +699,6 @@ bool GPU_Backend_HIP::SetSnapshotGather(const std::vector<Engine_GatherRegion>& 
 		}
 	if (!ok)
 	{
-		(void)hipGetLastError();
 		d->FreeSnapshots();
 		std::cerr << "GPU_Backend_HIP: not enough memory for field snapshots, the field dumps wait for the device" << std::endl;
 		return false;
