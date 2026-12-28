@@ -21,6 +21,7 @@
 #include <set>
 #include <string>
 #include <cstdio>
+#include <complex>
 
 #include "Common/processfields.h"
 #include "tools/hdf5_file_reader.h"
@@ -59,12 +60,31 @@ int main()
 	{
 		InterruptedDump dump(filename);
 		if (!dump.Write(data, size) || H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE)!=before+1)
+		{
+			std::cerr << "FAIL: dump did not keep its file open" << std::endl;
 			return 1;
+		}
 	}
 	if (H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE)!=before)
 	{
 		std::cerr << "FAIL: file still open after dump destruction" << std::endl;
 		return 1;
+	}
+	// Complex types must still work across repeated writes and HDF5 shutdown.
+	for (int pass=0; pass<2; ++pass)
+	{
+		if (pass)
+			H5close();
+		HDF5_File_Writer writer(filename);
+		writer.SetKeepOpen(true);
+		const std::complex<float> cf[4] = {{1, -2}, {3, 4}};
+		const std::complex<double> cd[4] = {{5, -6}, {7, 8}};
+		if (!writer.WriteData("cf", cf, 1, size) || !writer.WriteData("cf", cf, 1, size)
+		    || !writer.WriteData("cd", cd, 1, size))
+		{
+			std::cerr << "FAIL: complex field write" << std::endl;
+			return 1;
+		}
 	}
 	remove(filename);
 

@@ -29,6 +29,29 @@ using namespace std;
 #include <iomanip>
 #include "hdf5_file_reader.h"
 
+namespace
+{
+// GetH5Type creates a compound type for complex data. Close it after each
+// write, including an early return. The native types belong to HDF5.
+template <typename T>
+class H5TypeOf
+{
+public:
+	H5TypeOf() : m_id(HDF5_File_Reader::GetH5Type<T>()) {}
+	~H5TypeOf()
+	{
+		const bool created = (typeid(T) == typeid(complex<float>)) || (typeid(T) == typeid(complex<double>));
+		if (created && (m_id>=0))
+			H5Tclose(m_id);
+	}
+	H5TypeOf(const H5TypeOf&) = delete;
+	H5TypeOf& operator=(const H5TypeOf&) = delete;
+	operator hid_t() const {return m_id;}
+private:
+	const hid_t m_id;
+};
+}
+
 HDF5_File_Writer::HDF5_File_Writer(string filename)
 {
 	m_filename = filename;
@@ -234,7 +257,7 @@ bool HDF5_File_Writer::WriteRectMesh(unsigned int const* numLines, double const*
 template <typename T>
 bool HDF5_File_Writer::WriteScalarField(std::string dataSetName, ArrayLib::ArrayIJK<T> &data, bool legacy_fmt)
 {
-	hid_t type = HDF5_File_Reader::GetH5Type<T>();
+	const H5TypeOf<T> type;
 	size_t size = data.size();
 
 	// legacy scalar field export, backwards ordering for Octave/Matlab
@@ -288,7 +311,7 @@ template <typename T>
 bool HDF5_File_Writer::WriteVectorField(std::string dataSetName, ArrayLib::ArrayNIJK<T> &data, bool legacy_fmt)
 {
 	size_t size = data.size();
-	hid_t type = HDF5_File_Reader::GetH5Type<T>();
+	const H5TypeOf<T> type;
 
 	// legacy vector field export, backwards ordering for Octave/Matlab
 	if (legacy_fmt)
@@ -351,13 +374,13 @@ bool HDF5_File_Writer::WriteData(std::string dataSetName, double const* field_bu
 
 bool HDF5_File_Writer::WriteData(std::string dataSetName, std::complex<float> const* field_buf, size_t dim, size_t* datasize, std::string d_order)
 {
-	hid_t complex_id = HDF5_File_Reader::GetH5Type<std::complex<float>>();
+	const H5TypeOf<std::complex<float>> complex_id;
 	return WriteData(dataSetName, complex_id, field_buf,dim, datasize, d_order);
 }
 
 bool HDF5_File_Writer::WriteData(std::string dataSetName, std::complex<double> const* field_buf, size_t dim, size_t* datasize, std::string d_order)
 {
-	hid_t complex_id = HDF5_File_Reader::GetH5Type<std::complex<double>>();
+	const H5TypeOf<std::complex<double>> complex_id;
 	return WriteData(dataSetName, complex_id, field_buf,dim, datasize, d_order);
 }
 
