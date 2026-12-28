@@ -65,7 +65,8 @@ to what a user notices, in a few lines; the details belong in the commit.
 
 - The GPU engine runs independent lumped RLC elements in one pass and
   skips work outside the active tile. Metal spends less time choosing
-  a tile size at the start of a simulation.
+  a tile size at the start of a simulation. Metal field snapshots store
+  only the values requested by the dumps.
 - `ConductingSheet` bodies, and tilted or curved sheets, were metal without
   loss. They have the loss of their surface now and are meshed like seamless
   metal: the results of such models change.

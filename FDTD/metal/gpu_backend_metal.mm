@@ -457,42 +457,76 @@ void GPU_Backend_Metal::Synchronize()
 	d->Flush();
 }
 
-// The dump thread reads the fields (and sums the frequency domain dumps) while the engine keeps
-// stepping, so the device copies them into buffers of their own instead of sharing the field buffers.
+bool GPU_Backend_Metal::SetSnapshotGather(const std::vector<Engine_GatherRegion>& volt_regions, const std::vector<Engine_GatherRegion>& curr_regions)
+{
+	// Overlapping regions can cost more than copying both fields. If they do,
+	// read the shared fields directly. Each gather dispatch has a 32-bit grid.
+	const size_t budget = 6*d->numCells;
+	std::vector<uint32_t> lines;
+	size_t values = 0;
+	d->snap_lines = d->snap = nil;
+	d->snap_parts.clear();
+	for (int f=0; f<2; ++f)
+	{
+		if (f==1)
+			d->snap_curr = values;
+		for (const Engine_GatherRegion& region : (f ? curr_regions : volt_regions))
+			for (int n=0; n<3; ++n)
+			{
+				const size_t count = region.Size(n);
+				if (!count)
+					continue;
+				if (count>UINT32_MAX || count>budget-values)
+					return false;
+				Impl::GatherPart part = {f==1, n*d->numCells*sizeof(float), lines.size()*sizeof(uint32_t), values*sizeof(float), {}};
+				for (int k=0; k<3; ++k)
+				{
+					part.size[k] = region.lines[n][k].size();
+					lines.insert(lines.end(), region.lines[n][k].begin(), region.lines[n][k].end());
+				}
+				values += count;
+				if (lines.size()>budget-values)
+					return false;
+				d->snap_parts.push_back(part);
+			}
+	}
+	if (values==0)
+		return false;
+	// optional: without them the dumps read the shared field buffers
+	d->snap_lines = [d->device newBufferWithBytes:lines.data() length:lines.size()*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+	if (d->snap_lines)
+		d->snap = [d->device newBufferWithLength:values*sizeof(float) options:MTLResourceStorageModeShared];
+	if (d->snap)
+		return true;
+	d->snap_lines = nil;
+	std::cout << "GPU_Backend_Metal: not enough memory for field snapshots, the dumps read the fields" << std::endl;
+	return false;
+}
+
+// The dump thread reads the raw values (and sums the frequency domain dumps) while the engine keeps
+// stepping, so the device copies them into a buffer of their own instead of sharing the field buffers.
 bool GPU_Backend_Metal::SnapshotFields(const FDTD_FLOAT* &volt, const FDTD_FLOAT* &curr)
 {
-	if (d->snap_failed)
+	if (!d->snap)
 		return false;
-	const size_t bytes = 3*d->numCells*sizeof(float);
-	if (!d->snap_volt)
-	{
-		// optional, allocated during the run: without them the dumps read the shared field buffers
-		d->snap_volt = [d->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-		d->snap_curr = [d->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-		if (!d->snap_volt || !d->snap_curr)
-		{
-			d->snap_volt = nil;
-			d->snap_curr = nil;
-			d->snap_failed = true;
-			std::cout << "GPU_Backend_Metal: not enough memory for field snapshots, the dumps read the fields" << std::endl;
-			return false;
-		}
-	}
-	id<MTLComputePipelineState> pso = d->Pipeline("copy_fields");
+	id<MTLComputePipelineState> pso = d->Pipeline("gather_region");
 	id<MTLComputeCommandEncoder> enc = d->Encoder();
 	[enc setComputePipelineState:pso];
-	[enc setBuffer:d->volt offset:0 atIndex:0];
-	[enc setBuffer:d->curr offset:0 atIndex:1];
-	[enc setBuffer:d->snap_volt offset:0 atIndex:2];
-	[enc setBuffer:d->snap_curr offset:0 atIndex:3];
 	const uint32_t grid[3] = {d->dim.nx, d->dim.ny, d->dim.nz};   // CM_Grid
-	[enc setBytes:grid length:sizeof(grid) atIndex:4];
-	d->Dispatch(pso, d->dim.nz, d->dim.ny, 3*(size_t)d->dim.nx);
+	[enc setBytes:grid length:sizeof(grid) atIndex:3];
+	for (const Impl::GatherPart& part : d->snap_parts)
+	{
+		[enc setBuffer:(part.currents ? d->curr : d->volt) offset:part.field atIndex:0];
+		[enc setBuffer:d->snap_lines offset:part.lines atIndex:1];
+		[enc setBuffer:d->snap offset:part.values atIndex:2];
+		[enc setBytes:part.size length:sizeof(part.size) atIndex:4];
+		d->Dispatch(pso, (size_t)part.size[0]*part.size[1]*part.size[2]);
+	}
 	// commit without waiting: the next timesteps are encoded into a new command buffer,
 	// which the device executes after this one
 	d->snap_cmd = d->ctx->Commit();
-	volt = static_cast<const FDTD_FLOAT*>(BufferContents(d->snap_volt));
-	curr = static_cast<const FDTD_FLOAT*>(BufferContents(d->snap_curr));
+	volt = static_cast<const FDTD_FLOAT*>(BufferContents(d->snap));
+	curr = volt + d->snap_curr;
 	return true;
 }
 

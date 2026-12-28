@@ -87,10 +87,20 @@ struct GPU_Backend_Metal::Impl
 	CM_Field cm_field[2];
 
 	id<MTLBuffer> energy;           //!< per-line energy sums, see GPU_Backend_Metal::CalcFastEnergy()
-	id<MTLBuffer> snap_volt, snap_curr;         //!< the field snapshot, see GPU_Backend_Metal::SnapshotFields()
-	id<MTLCommandBuffer> snap_cmd;              //!< the command buffer copying it
-	bool snap_failed;                           //!< not enough memory for the snapshots: the dumps read the fields
 
+	//! One component of a dump in the snapshot, the offsets in bytes
+	struct GatherPart
+	{
+		bool currents;       //!< of the currents, else of the voltages
+		size_t field;        //!< the component in the field
+		size_t lines;        //!< its line lists in snap_lines
+		size_t values;       //!< its raw values in snap
+		uint32_t size[3];    //!< its numbers of lines (CM_Grid)
+	};
+	std::vector<GatherPart> snap_parts;   //!< see GPU_Backend_Metal::SetSnapshotGather()
+	id<MTLBuffer> snap_lines, snap;       //!< the line lists and the raw values of the snapshot; nil: no snapshots
+	size_t snap_curr;                     //!< the first raw current in snap
+	id<MTLCommandBuffer> snap_cmd;        //!< the command buffer copying it
 
 	id<MTLComputePipelineState> Pipeline(const char* function) {return ctx->Pipeline(function);}
 	id<MTLComputeCommandEncoder> Encoder() {return ctx->Encoder();}

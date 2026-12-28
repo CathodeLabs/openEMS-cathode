@@ -37,7 +37,7 @@
   hold device pointers: the gpuAddress of the buffers (Metal 3, macOS 13), which
   every encoder declares resident.
 
-  The field dumps are copied on the device at a snapshot (see SnapshotFields())
+  The raw values the field dumps read are copied on the device at a snapshot (see SnapshotFields())
   and evaluated on the dump thread while the device keeps stepping; the frequency
   domain dumps are summed there too, where HIP sums them on the device.
 
@@ -71,6 +71,8 @@ public:
 	virtual bool CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy);
 	virtual bool SnapshotFields(const FDTD_FLOAT* &volt, const FDTD_FLOAT* &curr);
 	virtual void WaitSnapshot();
+	virtual bool CanSnapshotGather() const {return true;}
+	virtual bool SetSnapshotGather(const std::vector<Engine_GatherRegion>& volt_regions, const std::vector<Engine_GatherRegion>& curr_regions);
 
 	virtual GPU_Backend* NewSubGridBackend();
 

@@ -75,16 +75,13 @@ kernel void name##_serial(constant Op& op [[buffer(0)]], constant ulong2& r [[bu
 #define CM_OP_KERNELS(kind, Op, name) CM_POINT_KERNELS(name, Op)
 CM_POINT_OPS(CM_OP_KERNELS)
 
-//! A copy of the fields for a snapshot (GPU_Backend_Metal::SnapshotFields()): a thread per value, the grid (z, y, n*nx + x)
-kernel void copy_fields(const device float* volt [[buffer(0)]], const device float* curr [[buffer(1)]],
-                        device float* snap_volt [[buffer(2)]], device float* snap_curr [[buffer(3)]],
-                        constant CM_Grid& G [[buffer(4)]], uint3 gid [[thread_position_in_grid]])
+//! The raw values of one component of a dump for a snapshot (GPU_Backend_Metal::SnapshotFields()), in the order of Engine_GatherRegion:
+//! f the component of the field, S the dump's numbers of lines in x, y and z, one list after the other in lines
+kernel void gather_region(const device float* f [[buffer(0)]], const device uint* lines [[buffer(1)]], device float* out [[buffer(2)]],
+                          constant CM_Grid& G [[buffer(3)]], constant CM_Grid& S [[buffer(4)]], uint e [[thread_position_in_grid]])
 {
-	if ((gid.x>=G.nz) || (gid.y>=G.ny))
-		return;
-	const ulong i = ((ulong)gid.z*G.ny + gid.y)*G.nz + gid.x;
-	snap_volt[i] = volt[i];
-	snap_curr[i] = curr[i];
+	const uint l = e/S.nz;
+	out[e] = f[((ulong)lines[l/S.ny]*G.ny + lines[S.nx + l%S.ny])*G.nz + lines[S.nx + S.ny + e%S.nz]];
 }
 
 //! The field energy: the squared voltages and currents of the nodes below L (the lines of the fields N), summed along x in
