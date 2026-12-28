@@ -382,7 +382,7 @@ static void SYCL_LaunchFused(GPU_Backend_SYCL::Impl* d)
 void GPU_Backend_SYCL::FusedUpdate()
 {
 	// the index arithmetic in 32 bit where all values of a field have such an index (fewer instructions)
-	const bool a32 = 3*d->numCells <= UINT32_MAX;
+	const bool a32 = GPU_FieldIndex32(d->numCells);
 	if (d->cm_index16)
 		a32 ? SYCL_LaunchFused<uint16_t, uint32_t>(d) : SYCL_LaunchFused<uint16_t, uint64_t>(d);
 	else

@@ -18,7 +18,6 @@
 // The main updates on the cell model (GPU_Backend::Init()): the per-node body of
 // FDTD/kernels/cell_update.h, one thread per node.
 
-#include "hip/hip_runtime.h"
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -30,7 +29,7 @@
 #include "FDTD/engine_plan.h"
 #include <algorithm>
 
-template <typename Index>
+template <typename Index, typename A>
 __global__ void cm_voltages(float* __restrict__ V, const float* __restrict__ I, const Index* __restrict__ index, CM_Field F, HIP_GridDim N, CM_Box b)
 {
 	const unsigned int z = b.z0 + blockIdx.x*blockDim.x + threadIdx.x;
@@ -38,10 +37,10 @@ __global__ void cm_voltages(float* __restrict__ V, const float* __restrict__ I, 
 	const unsigned int x = b.x0 + blockIdx.z;
 	if ((z>=b.z1) || (y>=b.y1))
 		return;
-	cm_update_voltages<Index>(V, I, index, F, N.nx, N.ny, N.nz, x, y, z);
+	cm_update_voltages<Index, A>(V, I, index, F, N.nx, N.ny, N.nz, x, y, z);
 }
 
-template <typename Index>
+template <typename Index, typename A>
 __global__ void cm_currents(float* __restrict__ I, const float* __restrict__ V, const Index* __restrict__ index, CM_Field F, HIP_GridDim N, CM_Box b)
 {
 	const unsigned int z = b.z0 + blockIdx.x*blockDim.x + threadIdx.x;
@@ -49,7 +48,7 @@ __global__ void cm_currents(float* __restrict__ I, const float* __restrict__ V, 
 	const unsigned int x = b.x0 + blockIdx.z;
 	if ((z>=b.z1) || (y>=b.y1))
 		return;
-	cm_update_currents<Index>(I, V, index, F, N.nx, N.ny, N.nz, x, y, z);
+	cm_update_currents<Index, A>(I, V, index, F, N.nx, N.ny, N.nz, x, y, z);
 }
 
 // The fused step (GPU_Backend::PrepareFused()): the voltages and currents of a timestep in one pass, from the fields
@@ -222,7 +221,8 @@ bool GPU_Backend_HIP::Init(const Operator* op, const GPU_CellModel& m)
 }
 
 //! The main voltage or current update of the nodes of \a box
-static void HIP_CM_Update(GPU_Backend_HIP::Impl* d, bool voltages, const Engine_Box& box)
+template <typename Index, typename A>
+static void HIP_LaunchUpdate(GPU_Backend_HIP::Impl* d, bool voltages, const Engine_Box& box)
 {
 	const HIP_GridDim N = d->dim;
 	CM_Box all;
@@ -237,20 +237,19 @@ static void HIP_CM_Update(GPU_Backend_HIP::Impl* d, bool voltages, const Engine_
 		b.x0 = xa;
 		b.x1 = xa+n;
 		if (voltages)
-		{
-			if (d->cm_index16)
-				HIP_Launch(d, "cm_voltages", cm_voltages<uint16_t>, nz, ny, n, d->volt, (const float*)d->curr, (const uint16_t*)d->cm_index[0], d->cm_field[0], N, b);
-			else
-				HIP_Launch(d, "cm_voltages", cm_voltages<uint32_t>, nz, ny, n, d->volt, (const float*)d->curr, (const uint32_t*)d->cm_index[0], d->cm_field[0], N, b);
-		}
+			HIP_Launch(d, "cm_voltages", cm_voltages<Index, A>, nz, ny, n, d->volt, (const float*)d->curr, (const Index*)d->cm_index[0], d->cm_field[0], N, b);
 		else
-		{
-			if (d->cm_index16)
-				HIP_Launch(d, "cm_currents", cm_currents<uint16_t>, nz, ny, n, d->curr, (const float*)d->volt, (const uint16_t*)d->cm_index[1], d->cm_field[1], N, b);
-			else
-				HIP_Launch(d, "cm_currents", cm_currents<uint32_t>, nz, ny, n, d->curr, (const float*)d->volt, (const uint32_t*)d->cm_index[1], d->cm_field[1], N, b);
-		}
+			HIP_Launch(d, "cm_currents", cm_currents<Index, A>, nz, ny, n, d->curr, (const float*)d->volt, (const Index*)d->cm_index[1], d->cm_field[1], N, b);
 	}
+}
+
+static void HIP_CM_Update(GPU_Backend_HIP::Impl* d, bool voltages, const Engine_Box& box)
+{
+	const bool a32 = GPU_FieldIndex32(d->numCells);
+	if (d->cm_index16)
+		a32 ? HIP_LaunchUpdate<uint16_t, uint32_t>(d, voltages, box) : HIP_LaunchUpdate<uint16_t, uint64_t>(d, voltages, box);
+	else
+		a32 ? HIP_LaunchUpdate<uint32_t, uint32_t>(d, voltages, box) : HIP_LaunchUpdate<uint32_t, uint64_t>(d, voltages, box);
 }
 
 void GPU_Backend_HIP::UpdateVoltages(const Engine_Box& box)
@@ -357,7 +356,7 @@ void GPU_Backend_HIP::FusedUpdate()
 	if (timed)
 		HIP_KernelTimes::Begin(d->Stream());
 	// the index arithmetic in 32 bit where all values of a field have such an index (fewer instructions)
-	const bool a32 = 3*d->numCells <= UINT32_MAX;
+	const bool a32 = GPU_FieldIndex32(d->numCells);
 	if (d->cm_index16)
 		a32 ? HIP_LaunchFused<uint16_t, uint32_t>(d) : HIP_LaunchFused<uint16_t, uint64_t>(d);
 	else
