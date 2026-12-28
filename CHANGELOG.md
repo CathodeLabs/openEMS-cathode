@@ -60,6 +60,9 @@ to what a user notices, in a few lines; the details belong in the commit.
 
 ### Changed
 
+- The GPU engine runs independent lumped RLC elements in one pass and
+  skips work outside the active tile. Metal spends less time choosing
+  a tile size at the start of a simulation.
 - `ConductingSheet` bodies, and tilted or curved sheets, were metal without
   loss. They have the loss of their surface now and are meshed like seamless
   metal: the results of such models change.
@@ -111,6 +114,10 @@ to what a user notices, in a few lines; the details belong in the commit.
 
 ### Fixed
 
+- A failed GPU field snapshot now stops the simulation with an error.
+  Reset closes field dump files even if the run stopped early.
+- Invalid, non-finite cache sizes and trial times are rejected before
+  the engine can use them to schedule updates.
 - Conducting sheets inside the sub-grid of a cylindrical multi-grid could be
   without loss, by chance.
 - A conducting sheet across the first alpha line of a closed cylindrical mesh

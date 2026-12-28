@@ -80,6 +80,29 @@ SET(CSXCAD_ROOT_DIR       "$ENV{HOME}/opt/openEMS")
 The build produces `libopenEMS.so` and the `openEMS` binary, both installed under
 `<prefix>/lib` and `<prefix>/bin`.
 
+### GPU builds
+
+On macOS the Metal backend is built by default. It needs macOS 13 or newer
+to run. The backend compiles the kernels on the first simulation.
+
+For NVIDIA, add `-DENABLE_HIP=ON -DOPENEMS_HIP_AS_CUDA=ON` to the solver
+CMake command above. This compiles the shared HIP sources with the CUDA
+Toolkit, without ROCm or HIP headers. Use CMake 3.24 or newer and a CUDA
+compiler with C++17 support. On Windows this is the default NVIDIA build.
+For AMD, use the HIP compiler with `-DOPENEMS_HIP_AS_CUDA=OFF`.
+
+After installing, run a model with the GPU engine and check the device
+in the `Create FDTD engine` line of the log.
+
+```bash
+openEMS model.xml --engine=gpu -v
+```
+
+In Python use `FDTD.Run(Sim_Path, engine='gpu', verbose=1)`. Use
+`--gpu-device=N` or `gpu_device=N` to select a device from the list.
+See the [benchmark guide](benchmark/README.md) for interleaved comparisons
+with the CPU engine and other builds.
+
 ### Octave post-install
 
 After `make install`, run the Octave setup once to compile the HDF5 helper:
