@@ -141,11 +141,11 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 		m_Backend->DiscardBlock();
 	m_Replay = false;
 	const char* replay = getenv("OPENEMS_GPU_REPLAY");
-	if (replay && *replay && std::string(replay)!="0" && !m_ParentBackend && !m_SubGrid)
+	if (replay && *replay && std::string(replay)!="0")
 	{
 		if (std::string(replay)!="1")
 			throw std::invalid_argument("OPENEMS_GPU_REPLAY must be 0 or 1");
-		if (!m_Backend->CanReplayBlock())
+		if (m_ParentBackend || m_SubGrid || !m_Backend->CanReplayBlock())
 			cerr << "Engine_GPU: block replay unavailable with this backend or configuration" << endl;
 		else if (!std::all_of(m_GPU_exts.begin(), m_GPU_exts.end(), [](const GPU_Extension* e) {return e->CanReplayBlock();}))
 			cerr << "Engine_GPU: block replay disabled for this model's extensions" << endl;
@@ -266,10 +266,12 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 		tiles.insert(tiles.end(), planes.begin(), planes.end());
 		// A cache-resident grid needs no spatial split. Replay a full processing
 		// interval (at most 16 steps) without competing with the user's overrides.
-		if (tiles.empty() && m_Replay && batch>=2 && cache>0 && line*numLines[S]*numLines[M]<=cache &&
-		    !getenv("OPENEMS_GPU_TRIAL") && !getenv("OPENEMS_GPU_FUSED") && !getenv("OPENEMS_GPU_CACHE"))
+		auto specified = [](const char* name) {const char* value = getenv(name); return value && *value;};
+		if (tiles.empty() && m_Replay && cache>0 && line*numLines[S]*numLines[M]<=cache &&
+		    !specified("OPENEMS_GPU_TRIAL") && !specified("OPENEMS_GPU_FUSED") && !specified("OPENEMS_GPU_CACHE"))
 		{
-			tiles.push_back(Tile{std::min(batch, 16u), numLines[S], numLines[M]});
+			// A single startup step (e.g. a Dirac pulse) does not predict later batches.
+			tiles.push_back(Tile{batch>1 ? std::min(batch, 16u) : 8u, numLines[S], numLines[M]});
 			m_TrialSeconds = 0;
 			skipFused = "full-domain block replay";
 		}

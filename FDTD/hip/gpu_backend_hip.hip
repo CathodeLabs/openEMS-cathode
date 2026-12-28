@@ -545,6 +545,8 @@ void GPU_Backend_HIP::DiscardBlock()
 
 bool GPU_Backend_HIP::ReplayBlock(unsigned int ts, const std::function<void()>& submit)
 {
+	if (d->block && ts<d->capturedTS)
+		DiscardBlock();
 	if (!d->block)
 	{
 		// Decline optional resources only before enqueue. A launch or device
@@ -584,6 +586,7 @@ bool GPU_Backend_HIP::ReplayBlock(unsigned int ts, const std::function<void()>& 
 			(void)cudaStreamEndCapture(d->Stream(), &graph);
 			if (graph)
 				(void)cudaGraphDestroy(graph);
+			(void)cudaGetLastError();
 			throw;
 		}
 		d->recording = false;
