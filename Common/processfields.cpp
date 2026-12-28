@@ -63,6 +63,8 @@ ProcessFields::~ProcessFields()
 	m_Gather = NULL;
 	delete m_Vtk_Dump_File;
 	m_Vtk_Dump_File = NULL;
+	delete m_HDF5_Dump_File;
+	m_HDF5_Dump_File = NULL;
 	for (int n=0; n<3; ++n)
 	{
 		delete[] posLines[n];
@@ -163,6 +165,7 @@ void ProcessFields::InitProcess()
 	if (m_fileType==HDF5_FILETYPE)
 	{
 		delete m_HDF5_Dump_File;
+		m_HDF5_Dump_File = NULL;
 		m_HDF5_Dump_File = new HDF5_File_Writer(m_filename+".h5");
 
 		#ifdef OUTPUT_IN_DRAWINGUNITS

@@ -358,6 +358,19 @@ void ProcessingArray::Reset()
 
 void ProcessingArray::DeleteAll()
 {
+	// A failed run may skip PostProcess(). Drain every writer before the first
+	// destructor closes an HDF5 file, even if other dumps of that snapshot failed.
+	for (Processing* proc : ProcessArray)
+	{
+		try
+		{
+			proc->FinishAsync();
+		}
+		catch (...)
+		{
+			// Cleanup during Reset() or destruction must not throw.
+		}
+	}
 	for (size_t i=0; i<ProcessArray.size(); ++i)
 	{
 		delete ProcessArray.at(i);

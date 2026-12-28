@@ -22,8 +22,21 @@
 #include <string>
 #include <cstdio>
 
+#include "Common/processfields.h"
 #include "tools/hdf5_file_reader.h"
 #include "tools/hdf5_file_writer.h"
+
+// A stopped run can destroy the dump without calling PostProcess().
+class InterruptedDump : public ProcessFields
+{
+public:
+	InterruptedDump(const char* filename) : ProcessFields(NULL)
+	{
+		m_HDF5_Dump_File = new HDF5_File_Writer(filename);
+		m_HDF5_Dump_File->SetKeepOpen(true);
+	}
+	bool Write(const float* data, size_t* size) {return m_HDF5_Dump_File->WriteData("data", data, 1, size);}
+};
 
 int main()
 {
@@ -41,6 +54,17 @@ int main()
 			ok &= writer.WriteData("data", data, 1, size);
 			ids.insert(HDF5_File_Reader(filename).ReadDataID());
 		}
+	}
+	const auto before = H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE);
+	{
+		InterruptedDump dump(filename);
+		if (!dump.Write(data, size) || H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE)!=before+1)
+			return 1;
+	}
+	if (H5Fget_obj_count(H5F_OBJ_ALL, H5F_OBJ_FILE)!=before)
+	{
+		std::cerr << "FAIL: file still open after dump destruction" << std::endl;
+		return 1;
 	}
 	remove(filename);
 
