@@ -30,6 +30,7 @@
 #include "FDTD/engine_plan.h"
 #include "FDTD/gpu_cell_model.h"
 #include "FDTD/kernels/ext_ops.h"
+#include "tools/useful.h"
 
 /***************************** Impl *****************************/
 
@@ -152,11 +153,33 @@ id<MTLBuffer> GPU_Backend_Metal::Impl::NewBuffer(size_t bytes, const void* data)
 {
 	// shared storage: the host and the kernels work on the same pages, so the fields never
 	// have to be transferred. Metal rejects a zero length buffer, empty arrays get the minimum.
-	id<MTLBuffer> buf = [device newBufferWithLength:std::max(bytes, (size_t)4) options:MTLResourceStorageModeShared];
+	const size_t allocBytes = std::max(bytes, (size_t)4);
+	id<MTLBuffer> buf = [device newBufferWithLength:allocBytes options:MTLResourceStorageModeShared];
 	if (!buf)
 		throw std::runtime_error("GPU_Backend_Metal: buffer allocation failed");
 	if (data && bytes)
-		std::memcpy(BufferContents(buf), data, bytes);
+	{
+		if (bytes >= (size_t)4<<20)
+		{
+			const unsigned int nt = AvailableThreads();
+			char* dst = static_cast<char*>(BufferContents(buf));
+			const char* src = static_cast<const char*>(data);
+			ParallelFor(bytes, nt, [dst, src](unsigned int, size_t b, size_t e) {
+				std::memcpy(dst + b, src + b, e - b);
+			});
+		}
+		else
+			std::memcpy(BufferContents(buf), data, bytes);
+	}
+	else if (allocBytes >= (size_t)4<<20)
+	{
+		const unsigned int nt = AvailableThreads();
+		char* dst = static_cast<char*>(BufferContents(buf));
+		const size_t len = [buf length];
+		ParallelFor(len, nt, [dst](unsigned int, size_t b, size_t e) {
+			std::memset(dst + b, 0, e - b);
+		});
+	}
 	else
 		std::memset(BufferContents(buf), 0, [buf length]);
 	return buf;
@@ -325,9 +348,21 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 		std::memset(&F, 0, sizeof(F));
 		if (index16)
 		{
-			// converted straight into the shared buffer, no host copy of the whole index
-			d->cm_index[f] = d->NewBuffer(src.index.size()*sizeof(uint16_t));
-			std::copy(src.index.begin(), src.index.end(), static_cast<uint16_t*>(BufferContents(d->cm_index[f])));
+			// converted straight into the shared buffer in parallel, no host copy of the whole index
+			const size_t count = src.index.size();
+			d->cm_index[f] = [d->device newBufferWithLength:std::max(count*sizeof(uint16_t), (size_t)4) options:MTLResourceStorageModeShared];
+			if (!d->cm_index[f])
+				throw std::runtime_error("GPU_Backend_Metal: buffer allocation failed");
+			uint16_t* dst = static_cast<uint16_t*>(BufferContents(d->cm_index[f]));
+			const uint32_t* sptr = src.index.data();
+			if (count >= 65536)
+				ParallelFor(count, AvailableThreads(), [dst, sptr](unsigned int, size_t b, size_t e) {
+					for (size_t i=b; i<e; ++i)
+						dst[i] = (uint16_t)sptr[i];
+				});
+			else
+				for (size_t i=0; i<count; ++i)
+					dst[i] = (uint16_t)sptr[i];
 		}
 		else
 			d->cm_index[f] = d->NewBuffer(src.index.size()*sizeof(uint32_t), src.index.data());
@@ -548,6 +583,93 @@ bool GPU_Backend_Metal::SnapshotFields(const FDTD_FLOAT* &volt, const FDTD_FLOAT
 void GPU_Backend_Metal::WaitSnapshot()
 {
 	WaitForCommand(d->snap_cmd, "field snapshot");
+}
+
+int GPU_Backend_Metal::AddFieldDFT(bool h_field, const Engine_GatherRegion& region, unsigned int count)
+{
+	const size_t total = region.Size();
+	if ((total==0) || (count==0) || (total>UINT32_MAX))
+		return -1;
+	Impl::FieldDFT dft;
+	dft.currents = h_field;
+	dft.total = total;
+	dft.count = count;
+	std::vector<uint32_t> lines;
+	size_t values = 0;
+	for (int n=0; n<3; ++n)
+	{
+		const size_t c = region.Size(n);
+		if (!c)
+			continue;
+		if (c > UINT32_MAX)
+			return -1;
+		Impl::GatherPart part = {h_field, n*d->numCells*sizeof(float), lines.size()*sizeof(uint32_t), values, {}};
+		for (int k=0; k<3; ++k)
+		{
+			part.size[k] = (uint32_t)region.lines[n][k].size();
+			lines.insert(lines.end(), region.lines[n][k].begin(), region.lines[n][k].end());
+		}
+		values += c;
+		dft.parts.push_back(part);
+	}
+	dft.lines = [d->device newBufferWithBytes:lines.data() length:lines.size()*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+	if (!dft.lines)
+		return -1;
+	dft.sums = [d->device newBufferWithLength:total*count*2*sizeof(float) options:MTLResourceStorageModeShared];
+	if (!dft.sums)
+		return -1;
+	std::memset(BufferContents(dft.sums), 0, total*count*2*sizeof(float));
+	d->field_dfts.push_back(dft);
+	return (int)d->field_dfts.size()-1;
+}
+
+void GPU_Backend_Metal::AccumulateFieldDFT(int dftId, const std::vector<std::complex<float>>& weights)
+{
+	if ((dftId<0) || ((size_t)dftId>=d->field_dfts.size()))
+		return;
+	const Impl::FieldDFT& dft = d->field_dfts[dftId];
+	const unsigned int count = (unsigned int)std::min<size_t>(dft.count, weights.size());
+	id<MTLComputePipelineState> pso = d->Pipeline("field_dft_part");
+	id<MTLComputeCommandEncoder> enc = d->Encoder();
+	[enc setComputePipelineState:pso];
+	const uint32_t grid[3] = {d->dim.nx, d->dim.ny, d->dim.nz};
+	[enc setBytes:grid length:sizeof(grid) atIndex:3];
+	struct Metal_DFTWeights { uint32_t nw, total, offset, pad; float w[32][2]; };
+	for (unsigned int k0=0; k0<count; k0+=32)
+	{
+		Metal_DFTWeights W;
+		W.nw = std::min(count-k0, 32u);
+		W.total = (uint32_t)dft.total;
+		W.pad = 0;
+		for (unsigned int k=0; k<W.nw; ++k)
+		{
+			W.w[k][0] = weights[k0+k].real();
+			W.w[k][1] = weights[k0+k].imag();
+		}
+		const size_t sumOff = (size_t)k0 * dft.total * 2 * sizeof(float);
+		[enc setBuffer:dft.sums offset:sumOff atIndex:2];
+		for (const Impl::GatherPart& part : dft.parts)
+		{
+			W.offset = (uint32_t)part.values;
+			[enc setBuffer:(part.currents ? d->curr : d->volt) offset:part.field atIndex:0];
+			[enc setBuffer:dft.lines offset:part.lines atIndex:1];
+			[enc setBytes:part.size length:sizeof(part.size) atIndex:4];
+			[enc setBytes:&W length:sizeof(W) atIndex:5];
+			d->Dispatch(pso, (size_t)part.size[0]*part.size[1]*part.size[2]);
+		}
+	}
+}
+
+bool GPU_Backend_Metal::ReadFieldDFT(int dftId, unsigned int k, std::vector<std::complex<float>>& sums)
+{
+	if ((dftId<0) || ((size_t)dftId>=d->field_dfts.size()) || (k>=d->field_dfts[dftId].count))
+		return false;
+	const Impl::FieldDFT& dft = d->field_dfts[dftId];
+	d->Flush();
+	sums.resize(dft.total);
+	const float* src = static_cast<const float*>(BufferContents(dft.sums)) + (size_t)k*dft.total*2;
+	std::memcpy(sums.data(), src, dft.total*2*sizeof(float));
+	return true;
 }
 
 bool GPU_Backend_Metal::CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy)

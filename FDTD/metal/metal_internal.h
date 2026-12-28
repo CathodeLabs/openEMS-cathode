@@ -102,6 +102,18 @@ struct GPU_Backend_Metal::Impl
 	size_t snap_curr;                     //!< the first raw current in snap
 	id<MTLCommandBuffer> snap_cmd;        //!< the command buffer copying it
 
+	//! Frequency domain dump accumulated on the device
+	struct FieldDFT
+	{
+		bool currents;
+		size_t total;
+		unsigned int count;
+		id<MTLBuffer> lines;
+		id<MTLBuffer> sums;
+		std::vector<GatherPart> parts;
+	};
+	std::vector<FieldDFT> field_dfts;
+
 	id<MTLComputePipelineState> Pipeline(const char* function) {return ctx->Pipeline(function);}
 	id<MTLComputeCommandEncoder> Encoder() {return ctx->Encoder();}
 	void Flush() {ctx->Flush();}

@@ -73,6 +73,33 @@ kernel void gather_region(const device float* f [[buffer(0)]], const device uint
 	out[e] = f[((ulong)lines[l/S.ny]*G.ny + lines[S.nx + l%S.ny])*G.nz + lines[S.nx + S.ny + e%S.nz]];
 }
 
+//! Frequency domain dumps on device (GPU_Backend_Metal::AccumulateFieldDFT()): sums[k*total + e] += raw(e) * w[k]
+struct Metal_DFTWeights
+{
+	uint nw;
+	uint total;
+	uint offset;
+	uint pad;
+	float2 w[32];
+};
+
+kernel void field_dft_part(const device float* f [[buffer(0)]], const device uint* lines [[buffer(1)]], device float2* sums [[buffer(2)]],
+                           constant CM_Grid& G [[buffer(3)]], constant CM_Grid& S [[buffer(4)]], constant Metal_DFTWeights& W [[buffer(5)]],
+                           uint e [[thread_position_in_grid]])
+{
+	const uint l = e/S.nz;
+	const float v = f[((ulong)lines[l/S.ny]*G.ny + lines[S.nx + l%S.ny])*G.nz + lines[S.nx + S.ny + e%S.nz]];
+	const ulong pos = W.offset + e;
+	for (uint k=0; k<W.nw; ++k)
+	{
+		const ulong idx = (ulong)k*W.total + pos;
+		float2 s = sums[idx];
+		s.x += v*W.w[k].x;
+		s.y += v*W.w[k].y;
+		sums[idx] = s;
+	}
+}
+
 //! The field energy: the squared voltages and currents of the nodes below L (the lines of the fields N), summed along x in
 //! float, a thread per (z, y) line; the host sums the lines in double (GPU_Backend_Metal::CalcFastEnergy())
 kernel void energy_lines(const device float* volt [[buffer(0)]], const device float* curr [[buffer(1)]], device float2* partial [[buffer(2)]],
