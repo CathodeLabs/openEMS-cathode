@@ -436,10 +436,16 @@ void GPU_Backend_Metal::RunPoints(GPU_PointOp kind, const void* op, uint64_t beg
 	id<MTLComputeCommandEncoder> enc = d->Encoder();
 	[enc setComputePipelineState:pso];
 	[enc setBytes:op length:size atIndex:0];
-	const uint64_t range[2] = {begin, end};   // ulong2
-	[enc setBytes:range length:sizeof(range) atIndex:1];
 	[enc setBytes:&filter length:sizeof(CM_PointFilter) atIndex:2];
-	d->Dispatch(pso, end-begin);
+	// The shader adds a 32-bit thread_position_in_grid to the 64-bit base.
+	while (begin<end)
+	{
+		const uint64_t count = std::min<uint64_t>(end-begin, UINT32_MAX);
+		const uint64_t range[2] = {begin, begin+count};   // ulong2
+		[enc setBytes:range length:sizeof(range) atIndex:1];
+		d->Dispatch(pso, count);
+		begin += count;
+	}
 }
 
 static void CopyField(const void* src, void* dst, size_t src_bytes, size_t dst_bytes)
