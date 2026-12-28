@@ -520,6 +520,10 @@ public:
 		}
 		m_List.Init(m_B, numLines, flat);
 		m_Op.index = Upload(m_B, m_List.Sorted(flat));
+		// The engine extension reads the sorted probes in their original order.
+		m_Sorted.resize(count);
+		for (size_t n=0; n<count; ++n)
+			m_Sorted[m_List.Order()[n]] = n;
 		m_Op.length = 2*m_Period;
 		m_Host.assign(std::max<size_t>(count, 1)*2*(size_t)m_Period, 0.0f);
 		m_Op.records = Upload(m_B, m_Host);
@@ -533,14 +537,18 @@ public:
 		// the check reads the records of all probes: a timestep of the whole domain (NeedsFlatStep())
 		if (NeedsFlatStep(ts))
 		{
-			// the records of the sorted probes, in the order of the engine extension
-			m_B->DeviceDownload(m_Host.data(), m_Op.records, m_Host.size()*sizeof(float));
-			std::vector<size_t> sorted(m_List.Size());
-			for (size_t n=0; n<sorted.size(); ++n)
-				sorted[m_List.Order()[n]] = n;
-			const float* rec = m_Host.data();
-			const unsigned int len = 2*m_Period;
-			m_EngExt->CheckPeriod(ts%len, [&](size_t n, unsigned int t) {return (double)rec[sorted[n]*len + t];});
+			// CheckPeriod computes the energy first. Leave the probes queued until
+			// then so the energy reduction can complete in the same device batch.
+			const float* records = nullptr;
+			const unsigned int len = m_Op.length;
+			m_EngExt->CheckPeriod(ts%len, [&](size_t n, unsigned int t) {
+				if (!records)
+				{
+					m_B->DeviceDownload(m_Host.data(), m_Op.records, m_Host.size()*sizeof(float));
+					records = m_Host.data();
+				}
+				return (double)records[m_Sorted[n]*len + t];
+			});
 		}
 	}
 	virtual bool NeedsFlatStep(unsigned int ts) const {return m_EngExt->NeedsFlatStep(ts);}
@@ -559,6 +567,7 @@ protected:
 	unsigned int m_Period;
 	GPU_PointList m_List;
 	Op_SteadyState m_Op;
+	std::vector<size_t> m_Sorted;
 	std::vector<float> m_Host;
 };
 
