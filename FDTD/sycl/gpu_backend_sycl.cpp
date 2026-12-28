@@ -126,9 +126,21 @@ GPU_Backend_SYCL::Impl::~Impl()
 	catch (...)
 	{
 	}
-	FreeSnapshots();
+	// Device snapshot buffers are already in m_Allocations. Only the host
+	// snapshot has separate ownership. A lost device can throw even on free.
+	auto release = [this](void* ptr) noexcept {
+		try
+		{
+			sycl::free(ptr, ctx->context);
+		}
+		catch (...)
+		{
+		}
+	};
+	if (snap_host)
+		release(snap_host);
 	for (void* ptr : m_Allocations)
-		sycl::free(ptr, ctx->context);
+		release(ptr);
 #ifdef SYCL_EXT_ONEAPI_COPY_OPTIMIZE
 	for (void* ptr : m_Pinned)
 	{
