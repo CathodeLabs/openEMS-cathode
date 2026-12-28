@@ -169,9 +169,12 @@ id<MTLComputeCommandEncoder> Metal_Context::Encoder()
 	// command buffer and encoder are autoreleased: without a pool they would pile up for a run
 	@autoreleasepool
 	{
-		cmd = [queue commandBuffer];
 		if (!cmd)
-			throw std::runtime_error("GPU_Backend_Metal: command buffer allocation failed");
+		{
+			cmd = [queue commandBuffer];
+			if (!cmd)
+				throw std::runtime_error("GPU_Backend_Metal: command buffer allocation failed");
+		}
 		// Each half step reads the previous one's results, in dispatch order.
 		enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
 		if (!enc)
