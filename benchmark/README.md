@@ -143,6 +143,13 @@ Its variables, all experimental (they may change or go):
 | `antenna` | graded 0.25–1 mm | patch with a lumped port, a lossy Debye block, PML_8; an NF2FF box (frequency domain) and a time-domain E-field plane | the field dumps of a typical model |
 | `cylindrical` | cylindrical incl. r=0 | a dielectric tube through both Mur ends, PEC and Mur | the cylinder operator and extension |
 
+To measure the cost of overlapping sources separately, pass
+`--cases aperture_dup,aperture_nodup`. Both models use a plane of sources
+in a uniform cube with PML on every face. In `aperture_dup` a delayed wire
+also drives four of the plane's edges. Check `Voltage excitations` in the
+logs. At size S the count is 6,324 with the wire and 6,320 without it.
+Compare builds on each case separately, since the two signals differ.
+
 Changing a case changes the results: bump `cases.CASES_VERSION` with it.
 
 ## How a run is timed

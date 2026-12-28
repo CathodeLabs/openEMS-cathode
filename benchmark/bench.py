@@ -366,7 +366,7 @@ def _variants(specs):
 
 
 def cmd_run(args):
-    names = _list(args.cases, list(cases.CASES), 'case') if args.cases else list(cases.CASES)
+    names = _list(args.cases, list(cases.ALL_CASES), 'case') if args.cases else list(cases.CASES)
     sizes = [x.strip() for x in args.size.split(',') if x.strip()] if args.size else list(cases.DEFAULT_SIZES)
     for size in sizes:
         why = cases.check_size(size)
@@ -674,7 +674,8 @@ def main(argv=None):
     p.add_argument('--variant', action='append', metavar='NAME:VAR=VALUE[,VAR=VALUE]',
                    help='run every point once more with these environment variables, e.g. '
                         'flat:OPENEMS_CPU_TBLOCK=0; several, interleaved like binaries; "NAME:" runs as is')
-    p.add_argument('--cases', help='comma separated, default: all of ' + ', '.join(cases.CASES))
+    p.add_argument('--cases', help='comma separated, default: all of ' + ', '.join(cases.CASES) +
+                   '; optional: ' + ', '.join(k for k in cases.ALL_CASES if k not in cases.CASES))
     p.add_argument('--size', help='comma separated of {} or million cells, e.g. 200, default: {}'.format(
         ', '.join(cases.SIZES), ','.join(cases.DEFAULT_SIZES)))
     p.add_argument('--engine', help='comma separated of {}, default: multithreaded, and gpu with a device'.format(

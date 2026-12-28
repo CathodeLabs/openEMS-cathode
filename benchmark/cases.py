@@ -250,6 +250,21 @@ def cylindrical(size):
     return FDTD
 
 
+def aperture(size, overlap):
+    """ A plane of x-directed sources, optionally sharing four edges with a delayed feed. """
+    FDTD, CSX = _setup(['PML_8'] * 6)
+    _uniform(CSX, size)
+    n = _lines(size)
+    lo, hi = 10 - n // 2, n - 11 - n // 2
+    CSX.AddExcitation('aperture', exc_type=0, exc_val=[1, 0, 0]).AddBox([lo, lo, 0], [hi, hi, 0])
+    if overlap:
+        CSX.AddExcitation('feed', exc_type=0, exc_val=[0.5, 0, 0], delay=0.05e-9).AddCurve(
+            [[-2, 2], [0, 0], [0, 0]])
+    CSX.AddProbe('E_probe', p_type=2).AddPoint([2, 1, 6])
+    CSX.AddProbe('H_probe', p_type=3).AddPoint([-1, 2, -6])
+    return FDTD
+
+
 CASES = {
     'ideal':         ideal,
     'pml':           pml,
@@ -260,6 +275,11 @@ CASES = {
 }
 
 
+# Extra paired experiments, outside the standard timing matrix.
+ALL_CASES = dict(CASES, aperture_dup=lambda size: aperture(size, True),
+                 aperture_nodup=lambda size: aperture(size, False))
+
+
 def write_case(name, size, xml_file):
     """ Write case `name` at `size` to `xml_file` """
-    CASES[name](size).Write2XML(xml_file)
+    ALL_CASES[name](size).Write2XML(xml_file)
