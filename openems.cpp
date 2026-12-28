@@ -17,6 +17,7 @@
 
 #include "openems.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <iomanip>
@@ -1275,8 +1276,7 @@ int openEMS::SetupFDTD()
 	// of a previous setup that was not run
 	FreeSimulation();
 
-	timeval startTime;
-	gettimeofday(&startTime,NULL);
+	const auto startTime = std::chrono::steady_clock::now();
 
 	Signal::SetupHandlerForSIGINT(SIGNAL_EXIT_FORCE);
 	RestoreSIGINT restoreSIGINT;
@@ -1409,14 +1409,13 @@ int openEMS::SetupFDTD()
 	m_Exc->DumpVoltageExcite("et");
 	m_Exc->DumpCurrentExcite("ht");
 
-	timeval OpDoneTime;
-	gettimeofday(&OpDoneTime,NULL);
+	const auto OpDoneTime = std::chrono::steady_clock::now();
 
 	if (g_settings.GetVerboseLevel()>0)
 	{
 		FDTD_Op->ShowStat();
 		FDTD_Op->ShowExtStat();
-		cout << "Creation time for operator: " << CalcDiffTime(OpDoneTime,startTime) << " s" << endl;
+		cout << "Creation time for operator: " << std::chrono::duration<double>(OpDoneTime-startTime).count() << " s" << endl;
 	}
 	cout << "FDTD simulation size: " << FDTD_Op->GetNumberOfLines(0) << "x" << FDTD_Op->GetNumberOfLines(1) << "x" << FDTD_Op->GetNumberOfLines(2) << " --> "  << FDTD_Op->GetNumberCells() << " FDTD cells " << endl;
 	cout << "FDTD timestep is: " <<FDTD_Op->GetTimestep()  << " s; Nyquist rate: " <<  m_Exc->GetNyquistNum() << " timesteps @" << CalcNyquistFrequency(m_Exc->GetNyquistNum(),FDTD_Op->GetTimestep()) << " Hz" << endl;
@@ -1479,9 +1478,8 @@ int openEMS::SetupFDTD()
 		PA->DumpBoxes2File("box_dump_");
 	}
 
-	timeval setupDoneTime;
-	gettimeofday(&setupDoneTime,NULL);
-	cout << "Setup time: " << CalcDiffTime(setupDoneTime,startTime) << " s" << endl;
+	const auto setupDoneTime = std::chrono::steady_clock::now();
+	cout << "Setup time: " << std::chrono::duration<double>(setupDoneTime-startTime).count() << " s" << endl;
 
 	return 0;
 }
@@ -1599,13 +1597,9 @@ void openEMS::RunFDTD()
 	int prevTS=0,currTS=0;
 	double numCells = FDTD_Op->GetNumberCells();
 	double speed = 0;
-	double t_diff;
-	double t_run;
-
-	timeval currTime;
-	gettimeofday(&currTime,NULL);
-	timeval startTime = currTime;
-	timeval prevTime= currTime;
+	// Clock corrections must not change progress intervals or the end-criteria schedule.
+	const auto startTime = std::chrono::steady_clock::now();
+	auto prevTime = startTime;
 
 	if (m_DumpStats)
 		InitRunStatistics(OPENEMS_RUN_STAT_FILE);
@@ -1639,11 +1633,11 @@ void openEMS::RunFDTD()
 		currTS = FDTD_Eng->GetNumberOfTimesteps();
 		if ((step<0) || (step>(int)(maxTS - currTS))) step=maxTS - currTS;
 
-		gettimeofday(&currTime,NULL);
+		const auto currTime = std::chrono::steady_clock::now();
+		const double t_diff = std::chrono::duration<double>(currTime-prevTime).count();
+		const double t_run = std::chrono::duration<double>(currTime-startTime).count();
 
-		t_diff = CalcDiffTime(currTime,prevTime);
-
-		if (exactEndCrit && !m_exactEndCriteria && (CalcDiffTime(currTime,startTime)>EXACT_ENDCRIT_TIME))
+		if (exactEndCrit && !m_exactEndCriteria && (t_run>EXACT_ENDCRIT_TIME))
 		{
 			// from here on with the progress report only
 			exactEndCrit = false;
@@ -1654,7 +1648,6 @@ void openEMS::RunFDTD()
 
 		if (t_diff>4)
 		{
-			t_run = CalcDiffTime(currTime,startTime);
 			speed = numCells*(currTS-prevTS)/t_diff;
 			// formatted on its own stream: fixed and setprecision on cout would stay set
 			// for everything printed after, even for the next Run() in the same process
@@ -1714,11 +1707,10 @@ void openEMS::RunFDTD()
 	else if (FDTD_Op->GetExcitationSignal()->GetExciteType()==0)
 		cout << "RunFDTD: end-criteria of -" << fabs(10.0*log10(endCrit)) << "dB reached after " << FDTD_Eng->GetNumberOfTimesteps() << " timesteps (-" << decay.str() << "dB)" << endl;
 
-	gettimeofday(&currTime,NULL);
-	t_diff = CalcDiffTime(currTime,startTime);
+	const double t_diff = std::chrono::duration<double>(std::chrono::steady_clock::now()-startTime).count();
 
 	cout << "Time for " << FDTD_Eng->GetNumberOfTimesteps() << " iterations with " << FDTD_Op->GetNumberCells() << " cells : " << t_diff << " sec" << endl;
-	cout << "Speed: " << numCells*(double)FDTD_Eng->GetNumberOfTimesteps()/t_diff*1e-6 << " MCells/s " << endl;
+	cout << "Speed: " << numCells*(double)FDTD_Eng->GetNumberOfTimesteps()/(std::max)(t_diff, 1e-9)*1e-6 << " MCells/s " << endl;
 	unsigned int trialsTS;
 	double trialsSeconds;
 	if ((g_settings.GetVerboseLevel()>0) && FDTD_Eng->GetTrialsEnd(trialsTS, trialsSeconds) && (FDTD_Eng->GetNumberOfTimesteps()>trialsTS))

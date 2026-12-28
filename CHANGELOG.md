@@ -115,6 +115,8 @@ to what a user notices, in a few lines; the details belong in the commit.
 
 ### Fixed
 
+- Adjusting the system clock no longer distorts the reported simulation
+  speed or the schedule for checking energy decay.
 - Repeated Metal simulations release their field buffers after each run,
   including when called from Python.
 - Long, tiled GPU reference runs could exhaust system threads and abort.
