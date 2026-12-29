@@ -15,6 +15,7 @@ the run on the table.
    a. dense from the start: the limit 1 ends the table during the build
    b. dense after the extensions: one build thread, the limit the size of
       the table before the extensions
+   c. same substrate split into adjacent boxes to exercise the column index
 2. Cylindrical multi-grid with a D-field dump: the material of the sub-grid's
    region goes into the table, its circuit values stay 0; dense from the start
 
@@ -31,7 +32,7 @@ from openEMS import openEMS
 from openEMS.compare import compare_sim_results
 
 
-def case_cartesian():
+def case_cartesian(tiles=1):
     FDTD = openEMS(NrTS=1500, EndCriteria=0)
     FDTD.SetGaussExcite(10e9, 10e9)
     FDTD.SetBoundaryCond(['PML_8']*6)
@@ -40,7 +41,12 @@ def case_cartesian():
     # graded along x, the materials average differently at every line
     x = np.unique(np.concatenate([-20 + 40*np.linspace(0, 1, 31)**1.3, [-9, -8, 0, 3, 8, 9]]))
     CSX.DefineGrid({'x': x, 'y': np.arange(-15, 15.1, 1.0), 'z': np.arange(-12, 18.1, 1.0)}, 1e-3)
-    CSX.AddMaterial('sub', epsilon=4.3, kappa=0.05).AddBox([-20, -15, -12], [20, 15, -2])
+    sub = CSX.AddMaterial('sub', epsilon=4.3, kappa=0.05)
+    xs = np.linspace(-20, 20, tiles + 1)
+    ys = np.linspace(-15, 15, tiles + 1)
+    for i in range(tiles):
+        for j in range(tiles):
+            sub.AddBox([xs[i], ys[j], -12], [xs[i+1], ys[j+1], -2])
     CSX.AddMaterial('mag', epsilon=2, mue=3, sigma=200).AddBox([-6, -5, -2], [7, 6, 5])
     CSX.AddExcitation('e', 0, [0, 0, 1]).AddBox([0, 0, -2], [0, 0, 2])
     # inside the PML_8 an element of the lumped RLC extension explodes (a separate issue), these are the operator's
@@ -133,6 +139,10 @@ path, log = run(case_cartesian, 'cart_dense_ext', limit=n_table, threads=1)
 assert re.search(r'Operator: \d+ distinct materials, more than the material table is worth', log), \
     'FAIL [dense after the extensions]: the run did not go dense when the extensions added entries'
 check_same(path_table, path, 'dense after the extensions')
+
+# The same physical substrate spans tile boundaries on both axes.
+path, _ = run(lambda: case_cartesian(tiles=10), 'cart_indexed', threads=4)
+check_same(path_table, path, 'indexed substrate')
 
 # 2. cylindrical multi-grid
 path_table, log = run(case_multigrid, 'mg_table')

@@ -20,6 +20,8 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <limits>
+#include <type_traits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -1318,6 +1320,73 @@ struct PrimInfo
 	unsigned int zPecDualLo, zPecDualHi;
 };
 
+// A column query normally spans one mesh line and its two neighbours.
+// Index overlapping groups of columns so the final geometric test visits
+// only local candidates, in the original stable priority order.
+struct ColumnIndex
+{
+	std::vector<double> low[2], high[2];
+	std::vector<std::vector<uint32_t>> tiles;
+
+	void Build(const Operator* op, const unsigned int* lines, double tol, const std::vector<PrimInfo>& prims)
+	{
+		if (prims.size()<64)
+			return;
+		for (int a=0; a<2; ++a)
+		{
+			const unsigned int n = lines[a];
+			const unsigned int stride = std::max(4u, (n+63)/64);
+			for (unsigned int i=0; i<n; i+=stride)
+			{
+				low[a].push_back(i ? op->GetDiscLine(a,i-1)-tol : -std::numeric_limits<double>::infinity());
+				high[a].push_back(i+stride<n ? op->GetDiscLine(a,i+stride)+tol : std::numeric_limits<double>::infinity());
+			}
+			if (!std::is_sorted(low[a].begin(), low[a].end()) || !std::is_sorted(high[a].begin(), high[a].end()))
+				return;
+		}
+		tiles.resize(low[0].size()*low[1].size());
+		// Bound storage on boards with many overlapping, full-width layers.
+		size_t remaining = 1u<<20;
+		for (uint32_t j=0; j<prims.size(); ++j)
+		{
+			const PrimInfo& p = prims[j];
+			size_t first[2] = {0, 0}, end[2] = {low[0].size(), low[1].size()};
+			if (p.isCartesianAABB)
+				for (int a=0; a<2; ++a)
+				{
+					first[a] = std::lower_bound(high[a].begin(), high[a].end(), p.bb[2*a])-high[a].begin();
+					end[a] = std::upper_bound(low[a].begin(), low[a].end(), p.bb[2*a+1])-low[a].begin();
+				}
+			for (size_t x=first[0]; x<end[0]; ++x)
+				for (size_t y=first[1]; y<end[1]; ++y)
+				{
+					if (remaining==0)
+					{
+						tiles.clear();
+						return;
+					}
+					tiles[x*low[1].size()+y].push_back(j);
+					--remaining;
+				}
+		}
+	}
+
+	const std::vector<uint32_t>* Candidates(const double* box) const
+	{
+		if (tiles.empty())
+			return nullptr;
+		size_t pos[2];
+		for (int a=0; a<2; ++a)
+		{
+			pos[a] = std::lower_bound(high[a].begin(), high[a].end(), box[2*a+1])-high[a].begin();
+			// Wider queries (e.g. a complete axis) can cross multiple tiles.
+			if (pos[a]>=low[a].size() || box[2*a]<low[a][pos[a]])
+				return nullptr;
+		}
+		return &tiles[pos[0]*low[1].size()+pos[1]];
+	}
+};
+
 struct GeoCache
 {
 	ContinuousStructure* csx = NULL;
@@ -1327,9 +1396,8 @@ struct GeoCache
 	std::vector<PrimInfo> matPrims;
 	std::vector<PrimInfo> solidPrims;
 	bool allMatExactConstBox = true;
-	bool allSolidExactBox = true;
+	ColumnIndex matIndex, solidIndex;
 	bool hasAnyMetal = false;
-	bool matHasPotentialTie = false;
 	bool solidHasPotentialTie = false;
 
 	static bool IsConstMaterial(CSProperties* prop)
@@ -1350,21 +1418,17 @@ struct GeoCache
 
 	static bool CheckPotentialTie(const std::vector<PrimInfo>& list)
 	{
-		const int types = CSProperties::METAL | CSProperties::MATERIAL;
-		for (size_t i=0; i<list.size(); ++i)
+		// Within a priority group, only distinct properties can conflict,
+		// and a group containing metals alone never conflicts.
+		const PrimInfo* first = nullptr;
+		for (const PrimInfo& p : list)
 		{
-			const int type = list[i].propType & types;
-			if (!type)
+			if (!(p.propType & (CSProperties::METAL | CSProperties::MATERIAL)))
 				continue;
-			for (size_t j=i+1; j<list.size() && list[j].priority==list[i].priority; ++j)
-			{
-				if (list[j].prop==list[i].prop)
-					continue;
-				const int otherType = list[j].propType & types;
-				if (!otherType || (type & otherType & CSProperties::METAL))
-					continue;
+			if (!first || first->priority!=p.priority)
+				first = &p;
+			else if (p.prop!=first->prop && !(p.propType & first->propType & CSProperties::METAL))
 				return true;
-			}
 		}
 		return false;
 	}
@@ -1480,51 +1544,23 @@ struct GeoCache
 			bool matExact = true, matConst = true, matMetal = false;
 			PopulateList(op, CSProperties::MATERIAL, zEcMin, zEcMax, zMain, zDual, matPrims, matExact, matConst, matMetal);
 			allMatExactConstBox = matExact && matConst;
-			matHasPotentialTie = CheckPotentialTie(matPrims);
 
 			bool solidExact = true, solidConst = true, solidMetal = false;
 			PopulateList(op, (CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL),
 			             zEcMin, zEcMax, zMain, zDual, solidPrims, solidExact, solidConst, solidMetal);
-			allSolidExactBox = solidExact;
 			hasAnyMetal = solidMetal;
 			solidHasPotentialTie = CheckPotentialTie(solidPrims);
-		}
-	}
-
-	void FilterBoxIndices(const double boundBox[6], const std::vector<PrimInfo>& list, std::vector<uint32_t>& outIdx) const
-	{
-		outIdx.clear();
-		if (list.empty())
-			return;
-		double t[3] = {tol, tol, tol};
-		if (meshType==CYLINDRICAL)
-		{
-			double r = (boundBox[0]*boundBox[1]>0) ? std::min(std::fabs(boundBox[0]), std::fabs(boundBox[1])) : 0.0;
-			t[1] = (r>tol) ? (tol/r) : (2.0*PI);
-		}
-		double box[6];
-		for (int n=0; n<3; ++n)
-		{
-			box[2*n]   = std::min(boundBox[2*n], boundBox[2*n+1]) - t[n];
-			box[2*n+1] = std::max(boundBox[2*n], boundBox[2*n+1]) + t[n];
-		}
-		for (uint32_t j=0; j<list.size(); ++j)
-		{
-			const PrimInfo& pi = list[j];
-			if (pi.isCartesianAABB)
+			if (meshType==CARTESIAN)
 			{
-				if ((pi.bb[1]<box[0]) || (pi.bb[0]>box[1]) ||
-				    (pi.bb[3]<box[2]) || (pi.bb[2]>box[3]) ||
-				    (pi.bb[5]<box[4]) || (pi.bb[4]>box[5]))
-					continue;
-				outIdx.push_back(j);
+				matIndex.Build(op, numLines, tol, matPrims);
+				solidIndex.Build(op, numLines, tol, solidPrims);
 			}
-			else if (pi.prim->IsInsideBox(box)>=0)
-				outIdx.push_back(j);
 		}
 	}
 
-	void FilterBoxPrims(const double boundBox[6], const std::vector<PrimInfo>& list, std::vector<CSPrimitives*>& out) const
+	template<typename T>
+	void FilterBox(const double boundBox[6], const std::vector<PrimInfo>& list,
+	               const ColumnIndex& index, std::vector<T>& out) const
 	{
 		out.clear();
 		if (list.empty())
@@ -1541,18 +1577,31 @@ struct GeoCache
 			box[2*n]   = std::min(boundBox[2*n], boundBox[2*n+1]) - t[n];
 			box[2*n+1] = std::max(boundBox[2*n], boundBox[2*n+1]) + t[n];
 		}
-		for (const PrimInfo& pi : list)
-		{
+		auto check = [&](uint32_t j) {
+			const PrimInfo& pi = list[j];
 			if (pi.isCartesianAABB)
 			{
 				if ((pi.bb[1]<box[0]) || (pi.bb[0]>box[1]) ||
 				    (pi.bb[3]<box[2]) || (pi.bb[2]>box[3]) ||
 				    (pi.bb[5]<box[4]) || (pi.bb[4]>box[5]))
-					continue;
-				out.push_back(pi.prim);
+					return;
 			}
-			else if (pi.prim->IsInsideBox(box)>=0)
+			else if (pi.prim->IsInsideBox(box)<0)
+				return;
+			if constexpr (std::is_same<T, uint32_t>::value)
+				out.push_back(j);
+			else
 				out.push_back(pi.prim);
+		};
+		if (const auto* candidates = index.Candidates(box))
+		{
+			for (uint32_t j : *candidates)
+				check(j);
+		}
+		else
+		{
+			for (uint32_t j=0; j<list.size(); ++j)
+				check(j);
 		}
 	}
 };
@@ -2802,7 +2851,7 @@ bool Operator::Calc_EC()
 				}
 
 				std::vector<uint32_t> colIdx;
-				cache->FilterBoxIndices(boundBox, cache->matPrims, colIdx);
+				cache->FilterBox(boundBox, cache->matPrims, cache->matIndex, colIdx);
 				std::vector<std::pair<unsigned int, unsigned int> > activeZ;
 				activeZ.reserve(colIdx.size());
 				for (uint32_t pi : colIdx)
@@ -3043,13 +3092,13 @@ std::vector<CSPrimitives*> Operator::GetPrimitivesBoundBox(int posX, int posY, i
 		if (type==CSProperties::MATERIAL)
 		{
 			std::vector<CSPrimitives*> vPrim;
-			cache->FilterBoxPrims(boundBox, cache->matPrims, vPrim);
+			cache->FilterBox(boundBox, cache->matPrims, cache->matIndex, vPrim);
 			return vPrim;
 		}
 		if (type==(CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL))
 		{
 			std::vector<CSPrimitives*> vPrim;
-			cache->FilterBoxPrims(boundBox, cache->solidPrims, vPrim);
+			cache->FilterBox(boundBox, cache->solidPrims, cache->solidIndex, vPrim);
 			return vPrim;
 		}
 	}
@@ -3102,7 +3151,7 @@ void Operator::Calc_EC_Range(unsigned int xStart, unsigned int xStop, EC_Table* 
 					yHi += GetDiscLine(1, numLines[1]-1) - GetDiscLine(1, numLines[1]-2);
 				const double boundBox[6] = {xLo, xHi, yLo, yHi, zLo, zHi};
 
-				cache->FilterBoxIndices(boundBox, cache->matPrims, colIdx);
+				cache->FilterBox(boundBox, cache->matPrims, cache->matIndex, colIdx);
 				activeZ.clear();
 				for (uint32_t pi : colIdx)
 				{
@@ -3749,7 +3798,7 @@ void Operator::CalcPEC_Range(unsigned int startX, unsigned int stopX, unsigned i
 					yHi += GetDiscLine(1, numLines[1]-1) - GetDiscLine(1, numLines[1]-2);
 				const double boundBox[6] = {xLo, xHi, yLo, yHi, zLo, zHi};
 
-				cache->FilterBoxIndices(boundBox, cache->solidPrims, colIdx);
+				cache->FilterBox(boundBox, cache->solidPrims, cache->solidIndex, colIdx);
 
 				if (!m_Snap)
 				{
