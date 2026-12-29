@@ -1977,7 +1977,11 @@ void GPU_Backend_Metal::Impl::BindUpml(id<MTLComputeCommandEncoder> enc, int f)
 void GPU_Backend_Metal::Impl::DispatchUpml(id<MTLComputeCommandEncoder> enc, const CM_Box& b)
 {
 	const size_t ni = b.z1 - b.z0, nj = b.y1 - b.y0, nk = ((b.x1 - b.x0) + 7u) / 8u;
-	const NSUInteger w = (ni <= 16u) ? 16u : 32u;
+	// Two SIMD groups per row cover the columns of most boards in one threadgroup, if the pipelines take that many threads
+	bool wide = ni > 32u;
+	for (id<MTLComputePipelineState> pso : {update_upml[0], update_upml[1]})
+		wide = wide && (!pso || pso.maxTotalThreadsPerThreadgroup >= 512u);
+	const NSUInteger w = (ni <= 16u) ? 16u : (wide ? 64u : 32u);
 	const NSUInteger h = std::min<NSUInteger>(8u, nj);
 	[enc dispatchThreadgroups:MTLSizeMake((ni + w - 1u) / w, (nj + h - 1u) / h, nk)
 	    threadsPerThreadgroup:MTLSizeMake(w, h, 1)];

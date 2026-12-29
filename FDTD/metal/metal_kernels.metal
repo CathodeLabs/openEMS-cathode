@@ -399,7 +399,8 @@ inline void packed_graded_update(device float* X, device float* F, device const 
 	X[i+2*stride] = result.z;
 }
 
-// X8-unrolled, Z-shuffle, zero-CM_DISP 3D UPML kernels
+// X8-unrolled, Z-shuffle, zero-CM_DISP 3D UPML kernels. A row of a threadgroup may hold several
+// SIMD groups: only the neighbors within a group come from the shuffle.
 #define CM_UPML_BODY_V(GET_SLOT, PACK_MODE) \
 	const uint z = B.z0 + gid.x, y = B.y0 + gid.y; \
 	const uint x_start = B.x0 + gid.z * 8u; \
@@ -410,7 +411,7 @@ inline void packed_graded_update(device float* X, device float* F, device const 
 	const uint base_yz = cy * sy + cz; \
 	const uint dy = (cy > 0u) ? sy : 0u; \
 	const uint dz = (cz > 0u) ? 1u : 0u; \
-	const bool can_z_shuf = (tid.x > 0u && cz > 0u); \
+	const bool can_z_shuf = (lane > 0u && tid.x > 0u && cz > 0u); \
 	const float gz0 = (PACK_MODE == 1) ? 0.0f : gz[cz]; \
 	const float gz1 = (PACK_MODE == 1) ? 0.0f : gz[G.nz + cz]; \
 	const float gz2 = (PACK_MODE == 1) ? 0.0f : gz[2u * G.nz + cz]; \
@@ -517,7 +518,7 @@ inline void packed_graded_update(device float* X, device float* F, device const 
 	const uint sy = G.nz, sx = G.ny * G.nz, sN = G.nx * sx; \
 	const uint cz = min(z, G.nz - 1u), cy = min(y, G.ny - 1u); \
 	const uint base_yz = cy * sy + cz; \
-	const bool can_z_shuf = (tid.x + 1u < tgs.x && (z + 1u) < z_lim); \
+	const bool can_z_shuf = (lane + 1u < lanes && tid.x + 1u < tgs.x && (z + 1u) < z_lim); \
 	const float gz0 = (PACK_MODE == 1) ? 0.0f : gz[cz]; \
 	const float gz1 = (PACK_MODE == 1) ? 0.0f : gz[G.nz + cz]; \
 	const float gz2 = (PACK_MODE == 1) ? 0.0f : gz[2u * G.nz + cz]; \
@@ -623,7 +624,8 @@ kernel void cm_voltages16_upml_x4(device float* V [[buffer(0)]], device const fl
                                   device const float* gz [[buffer(10)]],
                                   constant ulong& numSlots [[buffer(11)]],
                                   uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-                                  uint3 tgs [[threads_per_threadgroup]])
+                                  uint3 tgs [[threads_per_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]])
 {
 	device const uint2* lineSlot = nullptr;
 	const uint slotSplit = 0u;
@@ -642,7 +644,8 @@ kernel void cm_currents16_upml_x4(device float* I [[buffer(13)]], device const f
                                   device const float* gz [[buffer(23)]],
                                   constant ulong& numSlots [[buffer(24)]],
                                   uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-                                  uint3 tgs [[threads_per_threadgroup]])
+                                  uint3 tgs [[threads_per_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]])
 {
 	device const uint2* lineSlot = nullptr;
 	const uint slotSplit = 0u;
@@ -661,7 +664,8 @@ kernel void cm_voltages16_upml_ls_x4(device float* V [[buffer(0)]], device const
                                      constant ulong& numSlots [[buffer(11)]],
                                      constant uint& slotSplit [[buffer(12)]],
                                      uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-                                     uint3 tgs [[threads_per_threadgroup]])
+                                     uint3 tgs [[threads_per_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]])
 {
 	(void)tgs;
 	CM_UPML_BODY_V((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz), 0)
@@ -679,7 +683,8 @@ kernel void cm_currents16_upml_ls_x4(device float* I [[buffer(13)]], device cons
                                      constant ulong& numSlots [[buffer(24)]],
                                      constant uint& slotSplit [[buffer(25)]],
                                      uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-                                     uint3 tgs [[threads_per_threadgroup]])
+                                     uint3 tgs [[threads_per_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]])
 {
 	CM_UPML_BODY_I((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz), 0)
 }
@@ -693,7 +698,8 @@ kernel void packed_voltage(device float* V [[buffer(0)]], device const float* I 
                            constant ulong& numSlots [[buffer(11)]],
                            constant uint& slotSplit [[buffer(12)]],
                            uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-                           uint3 tgs [[threads_per_threadgroup]])
+                           uint3 tgs [[threads_per_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]])
 {
 	device const WF_Prof* prof = nullptr;
 	device const float4* gxyBuf = nullptr;
@@ -711,7 +717,8 @@ kernel void packed_current(device float* I [[buffer(13)]], device const float* V
                            constant ulong& numSlots [[buffer(24)]],
                            constant uint& slotSplit [[buffer(25)]],
                            uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-                           uint3 tgs [[threads_per_threadgroup]])
+                           uint3 tgs [[threads_per_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]])
 {
 	device const WF_Prof* prof = nullptr;
 	device const float4* gxyBuf = nullptr;
@@ -731,7 +738,8 @@ kernel void packed_graded_voltage(device float* V [[buffer(0)]], device const fl
                                   constant ulong& numSlots [[buffer(11)]],
                                   constant uint& slotSplit [[buffer(12)]],
                                   uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-                                  uint3 tgs [[threads_per_threadgroup]])
+                                  uint3 tgs [[threads_per_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]])
 {
 	device const WF_Prof* prof = nullptr;
 	(void)tgs; (void)prof;
@@ -749,7 +757,8 @@ kernel void packed_graded_current(device float* I [[buffer(13)]], device const f
                                   constant ulong& numSlots [[buffer(24)]],
                                   constant uint& slotSplit [[buffer(25)]],
                                   uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]],
-                                  uint3 tgs [[threads_per_threadgroup]])
+                                  uint3 tgs [[threads_per_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]])
 {
 	device const WF_Prof* prof = nullptr;
 	(void)prof;
