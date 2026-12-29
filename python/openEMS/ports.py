@@ -17,6 +17,7 @@
 #
 from __future__ import absolute_import
 
+import io
 import os
 import numpy as np
 from CSXCAD.Utilities import CheckNyDir
@@ -26,13 +27,8 @@ from openEMS import utilities
 
 from openEMS.physical_constants import *
 
-def _load_ui_file(filepath):
-    """Read an openEMS probe output file in a single pass.
-
-    Returns (data, col_names) where data is a float64 array of shape (N, ncols)
-    and col_names is the list of column-name strings from the last header line
-    (e.g. ['t/s', 'voltage', 'mode_purity']), or None if no header was found.
-    """
+def _load_ui_file_slow(filepath):
+    """Exact line-by-line fallback parser for probe files with edge-case formatting."""
     comments = []
     rows = []
     with open(filepath) as f:
@@ -47,6 +43,82 @@ def _load_ui_file(filepath):
     if col_names is not None and col_names[0] != 't/s':
         raise ValueError('{}: unexpected first column "{}", expected "t/s"'.format(filepath, col_names[0]))
     return np.array(rows, dtype=np.double), col_names
+
+
+def _load_ui_file(filepath):
+    """Read an openEMS probe output file in a single pass.
+
+    Returns (data, col_names) where data is a float64 array of shape (N, ncols)
+    and col_names is the list of column-name strings from the last header line
+    (e.g. ['t/s', 'voltage', 'mode_purity']), or None if no header was found.
+    """
+    with open(filepath, 'rb') as f:
+        raw = f.read()
+
+    comments = []
+    pos = 0
+    n = len(raw)
+    while pos < n and raw[pos] == 37:  # '%'
+        nl = raw.find(b'\n', pos)
+        if nl == -1:
+            comments.append(raw[pos + 1:].decode('utf-8', 'surrogateescape').strip())
+            pos = n
+            break
+        comments.append(raw[pos + 1:nl].decode('utf-8', 'surrogateescape').strip())
+        pos = nl + 1
+
+    body = raw[pos:]
+    if b'%' not in body:
+        col_names = comments[-1].split() if comments else None
+        if col_names is not None and col_names[0] != 't/s':
+            raise ValueError('{}: unexpected first column "{}", expected "t/s"'.format(filepath, col_names[0]))
+        if not body.strip():
+            return np.array([], dtype=np.double), col_names
+        # Parse in C while validating every row. A flat token count can hide
+        # a missing value on one line and an extra value on the next.
+        return np.loadtxt(io.BytesIO(body), dtype=np.double, comments=None, ndmin=2), col_names
+
+    return _load_ui_file_slow(filepath)
+
+
+def _compute_ui_spectra(loaded, freq, signal_type):
+    """Compute DFT spectra for a list of (data, col_names) probe tuples.
+
+    Probes that share an identical timestamp vector are transformed together in
+    a single batched DFT call (no caching across calls).
+    """
+    count = len(loaded)
+    if count == 0:
+        return []
+    if count == 1:
+        data = loaded[0][0]
+        return [utilities.DFT_time2freq(data[:, 0], data[:, 1], freq, signal_type=signal_type)]
+
+    # Group probes by identical time vectors while preserving original order
+    f_vals = [None] * count
+    groups = []
+    for idx, (data, _) in enumerate(loaded):
+        t = data[:, 0]
+        placed = False
+        for grp_t, grp_indices in groups:
+            if len(t) == len(grp_t) and np.array_equal(t, grp_t):
+                grp_indices.append(idx)
+                placed = True
+                break
+        if not placed:
+            groups.append((t, [idx]))
+
+    for grp_t, grp_indices in groups:
+        if len(grp_indices) == 1:
+            idx = grp_indices[0]
+            data = loaded[idx][0]
+            f_vals[idx] = utilities.DFT_time2freq(grp_t, data[:, 1], freq, signal_type=signal_type)
+        else:
+            vals_2d = np.vstack([loaded[idx][0][:, 1] for idx in grp_indices])
+            batch = utilities._dft_time2freq_batch(grp_t, vals_2d, freq, signal_type=signal_type)
+            for row, idx in enumerate(grp_indices):
+                f_vals[idx] = batch[row]
+    return f_vals
 
 
 class UI_data:
@@ -66,15 +138,51 @@ class UI_data:
         self.col_names      = []  # column names per file, from the file header
         self.ui_mode_purity = []  # mode-purity time series or None
 
-        for fn in fns:
-            data, col_names = _load_ui_file(os.path.join(path, fn))
+        loaded = [_load_ui_file(os.path.join(path, fn)) for fn in fns]
+        f_vals = _compute_ui_spectra(loaded, freq, signal_type)
+        self._populate(loaded, f_vals)
+
+    def _populate(self, loaded, f_vals):
+        for (data, col_names), f_val in zip(loaded, f_vals):
             self.col_names.append(col_names)
             self.ui_time.append(data[:, 0])
             self.ui_val.append(data[:, 1])
-            self.ui_f_val.append(utilities.DFT_time2freq(data[:, 0], data[:, 1], freq, signal_type=signal_type))
+            self.ui_f_val.append(f_val)
             has_purity = (col_names is not None and len(col_names) > 1
                           and col_names[-1] == 'mode_purity')
             self.ui_mode_purity.append(data[:, -1] if has_purity else None)
+
+    @classmethod
+    def _from_precomputed(cls, fns, path, freq, loaded, f_vals):
+        obj = cls.__new__(cls)
+        obj.path = path
+        if type(fns) == str:
+            fns = [fns]
+        obj.fns = fns
+        if np.isscalar(freq):
+            freq = [freq]
+        obj.freq = freq
+        obj.ui_time = []
+        obj.ui_val = []
+        obj.ui_f_val = []
+        obj.col_names = []
+        obj.ui_mode_purity = []
+        obj._populate(loaded, f_vals)
+        return obj
+
+
+def _load_ui_pair(u_fns, i_fns, path, freq, signal_type='pulse'):
+    """Load voltage and current probe sets together in one batched DFT pass."""
+    u_list = [u_fns] if type(u_fns) == str else list(u_fns)
+    i_list = [i_fns] if type(i_fns) == str else list(i_fns)
+    freq_arg = [freq] if np.isscalar(freq) else freq
+    all_fns = u_list + i_list
+    loaded = [_load_ui_file(os.path.join(path, fn)) for fn in all_fns]
+    f_vals = _compute_ui_spectra(loaded, freq_arg, signal_type)
+    nu = len(u_list)
+    u_data = UI_data._from_precomputed(u_fns, path, freq_arg, loaded[:nu], f_vals[:nu])
+    i_data = UI_data._from_precomputed(i_fns, path, freq_arg, loaded[nu:], f_vals[nu:])
+    return u_data, i_data
 
 # Port Base-Class
 class Port(object):
@@ -162,7 +270,7 @@ class Port(object):
         :param signal_type: str -- 'pulse' (default) or 'periodic', see
             :func:`openEMS.utilities.DFT_time2freq`
         """
-        self.u_data = UI_data(self.U_filenames, sim_path, freq, signal_type )
+        self.u_data, self.i_data = _load_ui_pair(self.U_filenames, self.I_filenames, sim_path, freq, signal_type)
         self.uf_tot = 0
         self.ut_tot = 0
         for n in range(len(self.u_data.fns)):
@@ -170,7 +278,6 @@ class Port(object):
             self.ut_tot += self.u_data.ui_val[n]
         self.u_time = self.u_data.ui_time[0]
 
-        self.i_data = UI_data(self.I_filenames, sim_path, freq, signal_type )
         self.if_tot = 0
         self.it_tot = 0
         for n in range(len(self.i_data.fns)):
@@ -222,8 +329,10 @@ class Port(object):
                 shift -= self.measplane_shift
             shift *= self.CSX.GetGrid().GetDeltaUnit()
             phase = np.real(self.beta)*shift
-            uf_tot = self.uf_tot * np.cos(-phase) + 1j * self.if_tot * self.Z_ref * np.sin(-phase)
-            if_tot = self.if_tot * np.cos(-phase) + 1j * self.uf_tot / self.Z_ref * np.sin(-phase)
+            cos_p = np.cos(-phase)
+            sin_p = np.sin(-phase)
+            uf_tot = self.uf_tot * cos_p + 1j * self.if_tot * self.Z_ref * sin_p
+            if_tot = self.if_tot * cos_p + 1j * self.uf_tot / self.Z_ref * sin_p
             self.uf_tot = uf_tot
             self.if_tot = if_tot
 
@@ -423,12 +532,11 @@ class MSLPort(Port):
         from the probe at the measurement plane rather than summed over all
         probes; the other probes are used to separate the traveling waves.
         """
-        self.u_data = UI_data(self.U_filenames, sim_path, freq, signal_type )
+        self.u_data, self.i_data = _load_ui_pair(self.U_filenames, self.I_filenames, sim_path, freq, signal_type)
         self.uf_tot = self.u_data.ui_f_val[1]
         self.ut_tot = self.u_data.ui_val[1]
         self.u_time = self.u_data.ui_time[0]
 
-        self.i_data = UI_data(self.I_filenames, sim_path, freq, signal_type )
         self.if_tot = 0.5*(self.i_data.ui_f_val[0]+self.i_data.ui_f_val[1])
         self.it_tot = 0.5*(self.i_data.ui_val[0]+self.i_data.ui_val[1])
         self.i_time = self.i_data.ui_time[0]
@@ -1001,11 +1109,10 @@ class CoaxialPort(Port):
         As :meth:`Port.ReadUIData`, taking the total voltage and current from
         the probe at the measurement plane.
         """
-        self.u_data = UI_data(self.U_filenames, sim_path, freq, signal_type)
+        self.u_data, self.i_data = _load_ui_pair(self.U_filenames, self.I_filenames, sim_path, freq, signal_type)
         self.uf_tot = self.u_data.ui_f_val[1]
         self.ut_tot = self.u_data.ui_val[1]
 
-        self.i_data = UI_data(self.I_filenames, sim_path, freq, signal_type)
         self.if_tot = 0.5 * (self.i_data.ui_f_val[0] + self.i_data.ui_f_val[1])
         self.it_tot = 0.5 * (self.i_data.ui_val[0]   + self.i_data.ui_val[1])
 
@@ -1202,7 +1309,7 @@ class StripLinePort(Port):
         As :meth:`Port.ReadUIData`, taking the total voltage and current from
         the probe at the measurement plane.
         """
-        all_u = UI_data(self.U_filenames, sim_path, freq, signal_type)
+        all_u, self.i_data = _load_ui_pair(self.U_filenames, self.I_filenames, sim_path, freq, signal_type)
 
         # Sum paired (upper+lower) probes at each of the three positions
         uf_A = all_u.ui_f_val[0] + all_u.ui_f_val[1]
@@ -1213,7 +1320,6 @@ class StripLinePort(Port):
         self.uf_tot = uf_B
         self.ut_tot = ut_B
 
-        self.i_data = UI_data(self.I_filenames, sim_path, freq, signal_type)
         self.if_tot = 0.5 * (self.i_data.ui_f_val[0] + self.i_data.ui_f_val[1])
         self.it_tot = 0.5 * (self.i_data.ui_val[0]   + self.i_data.ui_val[1])
 
@@ -1408,7 +1514,7 @@ class CPWPort(Port):
         As :meth:`Port.ReadUIData`, taking the total voltage and current from
         the probe at the measurement plane.
         """
-        all_u = UI_data(self.U_filenames, sim_path, freq, signal_type)
+        all_u, self.i_data = _load_ui_pair(self.U_filenames, self.I_filenames, sim_path, freq, signal_type)
 
         # Sum paired (left+right gap) probes at each of the three positions
         uf_A = all_u.ui_f_val[0] + all_u.ui_f_val[1]
@@ -1419,7 +1525,6 @@ class CPWPort(Port):
         self.uf_tot = uf_B
         self.ut_tot = ut_B
 
-        self.i_data = UI_data(self.I_filenames, sim_path, freq, signal_type)
         self.if_tot = 0.5 * (self.i_data.ui_f_val[0] + self.i_data.ui_f_val[1])
         self.it_tot = 0.5 * (self.i_data.ui_val[0]   + self.i_data.ui_val[1])
 

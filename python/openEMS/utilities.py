@@ -24,21 +24,426 @@ import h5py
 from CSXCAD.Utilities import CheckNyDir
 from openEMS.physical_constants import C0
 
-def DFT_time2freq( t, val, freq, signal_type='pulse'):
-    assert len(t)==len(val)
-    assert len(freq)>0
-    f_val = np.zeros(len(freq))*1j
-    for n_f in range(len(freq)):
-        f_val[n_f] = np.sum( val*np.exp( -1j*2*np.pi*freq[n_f] * t ) )
+def _next_smooth_len(n):
+    """Choose a 5-smooth integer >= n (fast radix-2/3/5 length for PocketFFT)."""
+    if n <= 16:
+        return 1 << (n - 1).bit_length()
+    best = 1 << (n - 1).bit_length()
+    p5 = 1
+    while p5 < best:
+        p35 = p5
+        while p35 < best:
+            rem = (n + p35 - 1) // p35
+            p2 = 1 << (rem - 1).bit_length() if rem > 1 else 1
+            cand = p35 * p2
+            if cand < best:
+                best = cand
+            p35 *= 3
+        p5 *= 5
+    return best
+
+
+def _mod2_prod(a, b):
+    """Compute (a * b) mod 2 with extended (~105-bit) intermediate precision.
+
+    Uses a Veltkamp split (C = 2**27 + 1) so phase arguments such as
+    df * dt * m**2 or 2 * f0 * dt * n retain full float64 precision even when
+    |a * b| is large.
+    """
+    a = float(a)
+    if a == 0.0:
+        return np.zeros_like(b, dtype=np.float64)
+    C = 134217729.0  # 2**27 + 1
+    a_c = C * a
+    a_hi = a_c - (a_c - a)
+    a_lo = a - a_hi
+
+    b_c = C * b
+    b_hi = b_c - (b_c - b)
+    b_lo = b - b_hi
+
+    p1 = np.remainder(a_hi * b_hi, 2.0)
+    p2 = np.remainder(a_hi * b_lo, 2.0)
+    p3 = np.remainder(a_lo * b_hi, 2.0)
+    p4 = np.remainder(a_lo * b_lo, 2.0)
+    return np.remainder(p1 + p2 + p3 + p4, 2.0)
+
+
+def _binary_powers_ri(phase_step, count, out_re=None, out_im=None):
+    """Compute cos(r * phase_step), sin(r * phase_step) for r = 0..count-1.
+
+    Uses binary-tree doubling with direct trig anchors at every power of
+    two (only ceil(log2(count)) trig evaluations per frequency, O(log count)
+    rounding depth and zero linear drift).
+    """
+    M = len(phase_step)
+    if out_re is None:
+        out_re = np.empty((count, M), dtype=np.float64)
+    if out_im is None:
+        out_im = np.empty((count, M), dtype=np.float64)
+    out_re[0] = 1.0
+    out_im[0] = 0.0
+    filled = 1
+    while filled < count:
+        step = min(filled, count - filled)
+        ang = filled * phase_step
+        wr = np.cos(ang)
+        wi = np.sin(ang)
+        r0 = out_re[:step]
+        i0 = out_im[:step]
+        out_re[filled:filled + step] = r0 * wr - i0 * wi
+        out_im[filled:filled + step] = r0 * wi + i0 * wr
+        filled += step
+    return out_re, out_im
+
+
+def _czt_uniform(vals_2d, t0, dt, f0, df, M):
+    """Exact Bluestein Chirp Z-Transform for uniform t and uniform freq.
+
+    Evaluates sum_{n=0}^{N-1} vals_2d[k, n] * exp(-2j*pi*(f0+m*df)*(t0+n*dt))
+    in O((N + M) log(N + M)) time and O(N + M) working memory.
+    """
+    K, N = vals_2d.shape
+    L = _next_smooth_len(N + M - 1)
+    alpha = df * dt
+    max_nm = max(N, M)
+
+    # Single shared chirp evaluation: chirp_pos[m] = exp(+i * pi * alpha * m^2)
+    m_idx = np.arange(max_nm, dtype=np.float64)
+    m2 = m_idx * m_idx
+    chirp_phase = _mod2_prod(alpha, m2) * np.pi
+    chirp_pos = np.cos(chirp_phase) + 1j * np.sin(chirp_phase)
+    chirp_neg = chirp_pos.conj()
+
+    # Pre-chirp: exp(-i * 2*pi * f0 * dt * n - i * pi * alpha * n^2)
+    if f0 != 0.0:
+        f0_phase = _mod2_prod(2.0 * f0 * dt, m_idx[:N]) * (-np.pi)
+        pre_chirp = (np.cos(f0_phase) + 1j * np.sin(f0_phase)) * chirp_neg[:N]
+    else:
+        pre_chirp = chirp_neg[:N]
+
+    # Convolution kernel wrapped into length L
+    h = np.zeros(L, dtype=np.complex128)
+    h[:M] = chirp_pos[:M]
+    if N > 1:
+        h[L - (N - 1):] = chirp_pos[N - 1:0:-1]
+    H_fft = np.fft.fft(h)
+
+    # Post-chirp: exp(-i * 2*pi * (f0 + k*df) * t0 - i * pi * alpha * k^2)
+    if t0 != 0.0:
+        t0_lin = np.remainder(2.0 * f0 * t0, 2.0) + _mod2_prod(2.0 * df * t0, m_idx[:M])
+        t0_phase = np.remainder(t0_lin, 2.0) * (-np.pi)
+        post_chirp = (np.cos(t0_phase) + 1j * np.sin(t0_phase)) * chirp_neg[:M]
+    else:
+        post_chirp = chirp_neg[:M]
+
+    # Chunk along K to cap temporary FFT buffer at ~16 MiB
+    k_chunk = max(1, (16 * 1024 * 1024) // max(1, L * 16))
+    out = np.empty((K, M), dtype=np.complex128)
+    for k0 in range(0, K, k_chunk):
+        k1 = min(K, k0 + k_chunk)
+        a_fft = np.fft.fft(vals_2d[k0:k1] * pre_chirp, n=L, axis=-1)
+        a_fft *= H_fft
+        conv = np.fft.ifft(a_fft, axis=-1)[:, :M]
+        conv *= post_chirp
+        out[k0:k1] = conv
+    return out
+
+
+def _bsgs_uniform_t(vals_2d, t0, dt, freq):
+    """Exact 2D Baby-Step/Giant-Step GEMM for uniform t and arbitrary freq.
+
+    Factors n = q*Q + r so exp(-2j*pi*f*(q*Q+r)*dt) = w^(q*Q) * w^r,
+    evaluating the inner sum with real BLAS DGEMM (or ZGEMM for complex vals)
+    and tiling frequencies so temporary working memory stays <= ~12 MiB.
+    """
+    K, N = vals_2d.shape
+    M = len(freq)
+    is_real = not np.iscomplexobj(vals_2d)
+
+    # Choose Q to balance O(Q*M) power generation vs O(K*(N/Q)*M) reduction
+    Q = int(round(np.sqrt(N * max(K, 1) * 1.5) / 16.0)) * 16
+    Q = max(32, min(Q, N, 512))
+    P = (N + Q - 1) // Q
+    N_pad = P * Q
+
+    if N_pad == N:
+        V = np.ascontiguousarray(vals_2d).reshape(K * P, Q)
+    else:
+        V = np.zeros((K, N_pad), dtype=vals_2d.dtype)
+        V[:, :N] = vals_2d
+        V = V.reshape(K * P, Q)
+
+    # Cap working set (B_ri + Y_ri) to ~8 MiB
+    row_bytes = (Q + K * P) * 16
+    M_tile = max(64, min(M, 512, (8 * 1024 * 1024) // max(1, row_bytes)))
+
+    out = np.empty((K, M), dtype=np.complex128)
+    two_pi_dt = -2.0 * np.pi * dt
+
+    for m0 in range(0, M, M_tile):
+        m1 = min(M, m0 + M_tile)
+        f_blk = freq[m0:m1]
+        mb = m1 - m0
+        step_r = f_blk * two_pi_dt
+        A_re, A_im = _binary_powers_ri(step_r * Q, P)
+
+        if is_real:
+            B_ri = np.empty((Q, 2 * mb), dtype=np.float64)
+            _binary_powers_ri(step_r, Q, out_re=B_ri[:, :mb], out_im=B_ri[:, mb:])
+            Y_ri = (V @ B_ri).reshape(K, P, 2 * mb)
+            Y_re = Y_ri[:, :, :mb]
+            Y_im = Y_ri[:, :, mb:]
+            re = np.sum(Y_re * A_re, axis=1) - np.sum(Y_im * A_im, axis=1)
+            im = np.sum(Y_re * A_im, axis=1) + np.sum(Y_im * A_re, axis=1)
+            blk = re + 1j * im
+        else:
+            B_re, B_im = _binary_powers_ri(step_r, Q)
+            Y = (V @ (B_re + 1j * B_im)).reshape(K, P, mb)
+            blk = np.sum(Y * (A_re + 1j * A_im), axis=1)
+
+        if t0 != 0.0:
+            ph0 = (-2.0 * np.pi * t0) * f_blk
+            blk *= (np.cos(ph0) + 1j * np.sin(ph0))
+        out[:, m0:m1] = blk
+    return out
+
+
+def _bsgs_uniform_freq(vals_2d, t, f0, df, M):
+    """Exact 2D Baby-Step/Giant-Step GEMM for arbitrary t and uniform freq."""
+    K, N = vals_2d.shape
+    Q = int(round(np.sqrt(M) / 16.0)) * 16
+    Q = max(32, min(Q, M, 256))
+    P = (M + Q - 1) // Q
+    N_tile = 256
+
+    out_2d = np.zeros((K, P, Q), dtype=np.complex128)
+    two_pi_df = -2.0 * np.pi * df
+
+    for n0 in range(0, N, N_tile):
+        n1 = min(N, n0 + N_tile)
+        t_blk = t[n0:n1]
+        v_blk = vals_2d[:, n0:n1]
+        step = two_pi_df * t_blk
+        H_re, H_im = _binary_powers_ri(step, Q)
+        G_re, G_im = _binary_powers_ri(step * Q, P)
+        H_T = (H_re + 1j * H_im).T  # (nb, Q)
+        G = G_re + 1j * G_im        # (P, nb)
+        if f0 != 0.0:
+            ph0 = (-2.0 * np.pi * f0) * t_blk
+            u_blk = v_blk * (np.cos(ph0) + 1j * np.sin(ph0))
+        else:
+            u_blk = v_blk
+        for b in range(K):
+            out_2d[b] += (G * u_blk[b]) @ H_T
+    return out_2d.reshape(K, P * Q)[:, :M]
+
+
+def _dft_tiled_arbitrary(vals_2d, t, freq):
+    """Memory-bounded exact tiled DFT for arbitrary t and arbitrary freq."""
+    K, N = vals_2d.shape
+    M = len(freq)
+    is_real = (not np.iscomplexobj(vals_2d)) and (not np.iscomplexobj(freq))
+    N_tile = 256
+    M_tile = 256
+    out = np.zeros((K, M), dtype=np.complex128)
+    two_pi = -2.0 * np.pi
+
+    for m0 in range(0, M, M_tile):
+        m1 = min(M, m0 + M_tile)
+        f_blk = freq[m0:m1]
+        acc = np.zeros((K, m1 - m0), dtype=np.complex128)
+        for n0 in range(0, N, N_tile):
+            n1 = min(N, n0 + N_tile)
+            t_blk = t[n0:n1]
+            v_blk = vals_2d[:, n0:n1]
+            if is_real:
+                theta = np.outer(f_blk, t_blk)
+                theta *= two_pi
+                acc.real += v_blk @ np.cos(theta).T
+                acc.imag += v_blk @ np.sin(theta).T
+            else:
+                acc += v_blk @ np.exp((two_pi * 1j) * np.outer(t_blk, f_blk))
+        out[:, m0:m1] = acc
+    return out
+
+
+def _dft_time2freq_batch(t, vals, freq, signal_type='pulse'):
+    """Batched time-to-frequency DFT for signals sharing `t` and `freq`.
+
+    The accelerated paths change floating-point summation order. Nearly
+    regular grids also use small phase corrections for rounded samples.
+
+    Parameters
+    ----------
+    t : 1D array-like of length N
+    vals : 2D array-like of shape (K, N)
+    freq : 1D array-like of length M
+    signal_type : 'pulse' or 'periodic'
+
+    Returns
+    -------
+    ndarray of shape (K, M), dtype complex128
+    """
+    t_arr = np.asarray(t, dtype=np.float64)
+    vals_arr = np.asarray(vals)
+    if np.iscomplexobj(vals_arr):
+        vals_2d = np.asarray(vals_arr, dtype=np.complex128)
+    else:
+        vals_2d = np.asarray(vals_arr, dtype=np.float64)
+    if vals_2d.ndim != 2:
+        raise ValueError('vals must be 2D of shape (K, N)')
+
+    K, N = vals_2d.shape
+    assert len(t_arr) == N
+    freq_raw = np.asarray(freq)
+    M = len(freq_raw)
+    assert M > 0
 
     if signal_type == 'pulse':
-        f_val *= t[1]-t[0]
+        norm = t_arr[1] - t_arr[0]
     elif signal_type == 'periodic':
-        f_val /= len(t)
+        norm = 1.0 / N if N > 0 else np.nan
     else:
         raise Exception('Unknown signal type: "{}"'.format(signal_type))
 
-    return 2*f_val  # single-sided spectrum
+    if N == 0:
+        f_val = np.zeros((K, M), dtype=np.complex128)
+        f_val /= N  # matches original 0/0 -> nan+nanj for periodic
+        return 2.0 * f_val
+
+    freq_complex = np.iscomplexobj(freq_raw)
+    freq_arr = np.asarray(freq_raw, dtype=np.complex128 if freq_complex else np.float64)
+
+    # Fast direct path for tiny frequency counts (M <= 4): evaluates each
+    # frequency identically whether M == 1 or M in {2, 3, 4}, preserving
+    # bit-for-bit consistency between scalar and short-vector frequency calls.
+    if M <= 4 and not freq_complex:
+        res = np.empty((K, M), dtype=np.complex128)
+        is_real = not np.iscomplexobj(vals_2d)
+        for m in range(M):
+            theta = (-2.0 * np.pi * freq_arr[m]) * t_arr
+            if is_real:
+                res[:, m] = (vals_2d @ np.cos(theta)) + 1j * (vals_2d @ np.sin(theta))
+            else:
+                res[:, m] = vals_2d @ (np.cos(theta) + 1j * np.sin(theta))
+        return res * (2.0 * norm)
+
+    # Exact fallback for non-finite inputs or complex frequencies
+    if freq_complex or not (np.all(np.isfinite(t_arr)) and np.all(np.isfinite(freq_arr))
+                            and np.all(np.isfinite(vals_2d))):
+        f_val = np.zeros((K, M), dtype=np.complex128)
+        for n_f in range(M):
+            w = np.exp(-1j * 2.0 * np.pi * freq_arr[n_f] * t_arr)
+            for b in range(K):
+                f_val[b, n_f] = np.sum(vals_2d[b] * w)
+        return (2.0 * norm) * f_val
+
+    if N == 1:
+        w = np.exp((-2j * np.pi * t_arr[0]) * freq_arr)
+        res = vals_2d[:, 0:1] * w[None, :]
+        return res * (2.0 * norm)
+
+    if N * M <= 4096:
+        theta = (-2.0 * np.pi) * np.outer(freq_arr, t_arr)
+        if not np.iscomplexobj(vals_2d):
+            res = (vals_2d @ np.cos(theta).T) + 1j * (vals_2d @ np.sin(theta).T)
+        else:
+            res = vals_2d @ (np.cos(theta) + 1j * np.sin(theta)).T
+        return res * (2.0 * norm)
+
+    # Check if time samples are uniform or near-uniform (e.g. openEMS ASCII probes)
+    t0 = float(t_arr[0])
+    dt_fit = float(t_arr[-1] - t0) / (N - 1)
+    dt_err = t_arr - (t0 + np.arange(N, dtype=np.float64) * dt_fit)
+    max_dt_err = float(np.max(np.abs(dt_err)))
+    f_max = float(np.max(np.abs(freq_arr)))
+    phi_max = 2.0 * np.pi * f_max * max_dt_err
+
+    # For orders 1 to 3, bound the Taylor remainder |phi|^(p+1)/(p+1)! by 1e-16.
+    if phi_max <= 1e-15:
+        t_order = 0
+    elif phi_max <= 1.4e-8:
+        t_order = 1
+    elif phi_max <= 8.4e-6:
+        t_order = 2
+    elif phi_max <= 2.2e-4:
+        t_order = 3
+    else:
+        t_order = -1
+
+    # Check if frequencies are uniform or near-uniform (e.g. np.linspace)
+    f0 = float(freq_arr[0])
+    df_fit = float(freq_arr[-1] - f0) / (M - 1)
+    df_err = freq_arr - (f0 + np.arange(M, dtype=np.float64) * df_fit)
+    t_max = float(np.max(np.abs(t_arr)))
+    psi_max = 2.0 * np.pi * t_max * float(np.max(np.abs(df_err)))
+
+    if t_order >= 0:
+        can_czt = (
+            M >= 16 and N >= 16
+            and abs(df_fit) > 0.0
+            and max(N, M) < 50_000_000
+            and abs(df_fit * dt_fit) < 1e290
+            and abs(f0 * dt_fit) < 1e290
+            and abs(df_fit * t0) < 1e290
+            and (psi_max <= 1e-14 or (psi_max <= 1.4e-8 and t_order <= 1))
+        )
+
+        f_order = 1 if (can_czt and psi_max > 1e-14) else 0
+
+        if t_order == 0 and f_order == 0:
+            work = vals_2d
+        else:
+            blocks = [vals_2d]
+            if t_order >= 1:
+                dt_pow = dt_err
+                fact = 1.0
+                for p in range(1, t_order + 1):
+                    fact *= p
+                    blocks.append(vals_2d * (dt_pow / fact))
+                    if p < t_order:
+                        dt_pow = dt_pow * dt_err
+            if f_order == 1:
+                blocks.append(vals_2d * t_arr)
+            work = np.vstack(blocks)
+
+        if can_czt:
+            res_all = _czt_uniform(work, t0, dt_fit, f0, df_fit, M)
+        else:
+            res_all = _bsgs_uniform_t(work, t0, dt_fit, freq_arr)
+
+        if t_order == 0 and f_order == 0:
+            res = res_all
+        else:
+            res = res_all[:K].copy()
+            if t_order >= 1:
+                w = (-2j * np.pi) * freq_arr
+                w_pow = w
+                for p in range(1, t_order + 1):
+                    res += res_all[p * K:(p + 1) * K] * w_pow
+                    if p < t_order:
+                        w_pow = w_pow * w
+            if f_order == 1:
+                idx_f = (t_order + 1) * K
+                res += res_all[idx_f:idx_f + K] * ((-2j * np.pi) * df_err)
+        return res * (2.0 * norm)
+
+    # Non-uniform t with uniform freq: dual 2D Baby-Step/Giant-Step
+    if M >= 32 and psi_max <= 1e-14 and abs(df_fit) > 0.0:
+        res = _bsgs_uniform_freq(vals_2d, t_arr, f0, df_fit, M)
+        return res * (2.0 * norm)
+
+    # General non-uniform t and non-uniform freq: memory-bounded tiled GEMM
+    res = _dft_tiled_arbitrary(vals_2d, t_arr, freq_arr)
+    return res * (2.0 * norm)
+
+
+def DFT_time2freq( t, val, freq, signal_type='pulse'):
+    assert len(t)==len(val)
+    assert len(freq)>0
+    val_arr = np.asarray(val)
+    return _dft_time2freq_batch(t, val_arr[None, :], freq, signal_type=signal_type)[0]
 
 def Check_Array_Equal(a,b, tol, relative=False):
     a = np.array(a)
