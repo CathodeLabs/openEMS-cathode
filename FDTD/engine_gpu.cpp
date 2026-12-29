@@ -1005,10 +1005,12 @@ void Engine_GPU::FinishBatch()
 	if (m_SharedMemory)
 	{
 		// Both fields have pending device writes, including the interpolation
-		// above.
-		// The wait is deferred until the first host read.
+		// above. A parent grid must publish the interpolated fields together.
+		// Single grids can defer the wait until the first host read.
 		m_StaleVolt.stale = true;
 		m_StaleCurr.stale = true;
+		if (m_SubGrid)
+			UpdateHostMirror();
 	}
 	else
 	{
