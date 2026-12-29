@@ -18,7 +18,7 @@
 """
 The VTK files openEMS writes: field dumps against the HDF5 dump of the same
 box, and the material, operator and PEC debug dumps, on a Cartesian and a
-cylindrical mesh. Two short runs of 60 timesteps. The files are read with the
+cylindrical mesh. Two short runs of 180 and 60 timesteps. The files are read with the
 standard library, and also with VTK where it is installed.
 """
 
@@ -49,15 +49,16 @@ DEBUG = dict(debug_material=True, debug_PEC=True, debug_operator=True, verbose=0
 
 def _run_cartesian(path):
     # a lossy substrate, a metal plate on it, fed by a lumped port
-    fdtd = openEMS(NrTS=60, EndCriteria=0)
+    fdtd = openEMS(NrTS=180, EndCriteria=0)
     fdtd.SetGaussExcite(2e9, 1e9)
     fdtd.SetBoundaryCond(['PEC', 'PEC', 'PEC', 'PEC', 'MUR', 'MUR'])
     csx = ContinuousStructure()
     fdtd.SetCSX(csx)
     mesh = csx.GetGrid()
     mesh.SetDeltaUnit(1e-3)
-    mesh.AddLine('x', np.linspace(-20, 20, 29))
-    mesh.AddLine('y', np.linspace(-15, 15, 11))
+    # Exercise parallel compression with eight full blocks and a partial tail.
+    mesh.AddLine('x', np.linspace(-20, 20, 57))
+    mesh.AddLine('y', np.linspace(-15, 15, 35))
     mesh.AddLine('z', np.concatenate([np.linspace(-20, 0, 7), [1.5, 4, 8, 13, 20]]))
     csx.AddMaterial('sub', epsilon=3.6, kappa=0.05, density=1000).AddBox([-20, -15, -5], [20, 15, 0])
     csx.AddMetal('plate').AddBox([-10, -8, 0], [10, 8, 0], priority=10)
@@ -181,8 +182,9 @@ class Test_VTK_Dumps(unittest.TestCase):
     def test_files(self):
         # the files stay what they have been: VTK XML with zlib compressed arrays
         self.assertEqual({os.path.splitext(f)[1] for f in self.files()}, {'.vtr', '.vts', '.vtp'})
-        # the vector fields of the Cartesian dumps are compressed in more than one block of 32 KiB
-        self.assertGreater(_read(self.path('cart', 'material_dump.vtr'))['PointData']['epsilon'].nbytes, 32768)
+        size = _read(self.path('cart', 'material_dump.vtr'))['PointData']['epsilon'].nbytes
+        self.assertGreater(size, 8 * 32768)
+        self.assertNotEqual(size % 32768, 0)
         for fn in self.files():
             with self.subTest(os.path.relpath(fn, self.dir)):
                 _read(fn)

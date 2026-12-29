@@ -18,12 +18,15 @@
 using namespace std;
 
 #include "vtk_file_writer.h"
+#include "useful.h"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <utility>
 
 #include <zlib.h>
 
@@ -56,24 +59,34 @@ string Escape(const string& s)
 void Base64(ostream& out, const unsigned char* data, size_t n)
 {
 	static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-	string buf;
-	buf.reserve(4*(n/3+1));
+	// Write whole groups of four without allocating a second array-sized string.
+	char buf[16384];
+	size_t used = 0;
 	size_t i = 0;
 	for (; i+2<n; i+=3)
 	{
 		uint32_t v = (uint32_t(data[i])<<16) | (uint32_t(data[i+1])<<8) | data[i+2];
-		buf += table[v>>18]; buf += table[(v>>12)&63]; buf += table[(v>>6)&63]; buf += table[v&63];
+		buf[used++] = table[v>>18];
+		buf[used++] = table[(v>>12)&63];
+		buf[used++] = table[(v>>6)&63];
+		buf[used++] = table[v&63];
+		if (used==sizeof(buf))
+		{
+			out.write(buf, used);
+			used = 0;
+		}
 	}
 	if (i<n)
 	{
 		uint32_t v = uint32_t(data[i])<<16;
 		if (i+1<n)
 			v |= uint32_t(data[i+1])<<8;
-		buf += table[v>>18]; buf += table[(v>>12)&63];
-		buf += (i+1<n) ? table[(v>>6)&63] : '=';
-		buf += '=';
+		buf[used++] = table[v>>18];
+		buf[used++] = table[(v>>12)&63];
+		buf[used++] = (i+1<n) ? table[(v>>6)&63] : '=';
+		buf[used++] = '=';
 	}
-	out << buf;
+	out.write(buf, used);
 }
 
 // the data of an array as VTK's zlib compressor writes it: a header of UInt32 (the number of
@@ -88,16 +101,31 @@ bool WriteCompressed(ostream& out, const void* data, size_t bytes)
 	header[1] = (uint32_t)block;
 	header[2] = nblocks>0 ? (uint32_t)(bytes-(nblocks-1)*block) : 0;
 	vector<unsigned char> compressed;
-	vector<unsigned char> buf(compressBound(block));
+	// VTK uses independent zlib streams. Bound the scratch space per batch and
+	// gather in input order, irrespective of which worker finishes first.
+	const unsigned int threads = nblocks<4 ? 1 : (unsigned int)min<size_t>(AvailableThreads(), max<size_t>(2, nblocks/4));
+	const size_t batch = min(nblocks, threads==1 ? size_t(1) : size_t(256));
+	const size_t bound = compressBound(block);
+	vector<unsigned char> buf(batch*bound);
 	const unsigned char* src = static_cast<const unsigned char*>(data);
-	for (size_t b=0;b<nblocks;++b)
+	for (size_t first=0; first<nblocks; first+=batch)
 	{
-		uLongf len = (uLongf)buf.size();
-		size_t size = min(block, bytes-b*block);
-		if (compress2(buf.data(), &len, src+b*block, (uLong)size, Z_DEFAULT_COMPRESSION)!=Z_OK)
-			return false;
-		header[3+b] = (uint32_t)len;
-		compressed.insert(compressed.end(), buf.begin(), buf.begin()+len);
+		const size_t count = min(batch, nblocks-first);
+		ParallelForEach(count, threads, [&](unsigned int, size_t i) {
+			const size_t b = first+i;
+			uLongf len = bound;
+			const size_t size = min(block, bytes-b*block);
+			if (compress2(buf.data()+i*bound, &len, src+b*block, (uLong)size, Z_DEFAULT_COMPRESSION)==Z_OK)
+				header[3+b] = (uint32_t)len;
+		});
+		for (size_t i=0; i<count; ++i)
+		{
+			const size_t len = header[3+first+i];
+			if (len==0)
+				return false;
+			const unsigned char* start = buf.data()+i*bound;
+			compressed.insert(compressed.end(), start, start+len);
+		}
 	}
 	Base64(out, reinterpret_cast<const unsigned char*>(header.data()), header.size()*sizeof(uint32_t));
 	Base64(out, compressed.data(), compressed.size());
@@ -197,7 +225,7 @@ void VTK_File_Writer::AddScalarField(std::string fieldname, ArrayLib::ArrayIJK<f
 			for (unsigned int i=0;i<m_MeshLines[0].size();++i)
 				f.values[id++] = field(i, j, k);
 	ClearField(fieldname);
-	m_Fields.push_back(f);
+	m_Fields.push_back(std::move(f));
 }
 
 void VTK_File_Writer::AddVectorField(string fieldname, ArrayLib::ArrayNIJK<float>& field)
@@ -231,7 +259,7 @@ void VTK_File_Writer::AddVectorField(string fieldname, ArrayLib::ArrayNIJK<float
 		}
 	}
 	ClearField(fieldname);
-	m_Fields.push_back(f);
+	m_Fields.push_back(std::move(f));
 }
 
 void VTK_File_Writer::ClearField(std::string fieldname)
