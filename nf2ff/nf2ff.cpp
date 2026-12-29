@@ -36,6 +36,236 @@
 
 using namespace std;
 
+namespace
+{
+
+struct H5FileGuard
+{
+	hid_t id = -1;
+	explicit H5FileGuard(const string& fn) { id = H5Fopen(fn.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT); }
+	~H5FileGuard() { if (id >= 0) H5Fclose(id); }
+	H5FileGuard(const H5FileGuard&) = delete;
+	H5FileGuard& operator=(const H5FileGuard&) = delete;
+};
+
+static bool IsNonLegacyH5(hid_t file)
+{
+	if (file < 0)
+		return false;
+	if (H5Aexists_by_name(file, "/", "openEMS_HDF5_version", H5P_DEFAULT) <= 0)
+		return true; // file_ver == 0 -> HDF5_File_Reader sets m_legacy_fmt = false
+	hid_t attr = H5Aopen_by_name(file, "/", "openEMS_HDF5_version", H5P_DEFAULT, H5P_DEFAULT);
+	if (attr < 0)
+		return false;
+	hid_t type = H5Aget_type(attr);
+	double ver = 0.0;
+	bool ok = (type >= 0 && H5Tequal(type, H5T_NATIVE_DOUBLE) > 0 && H5Aread(attr, type, &ver) >= 0);
+	if (type >= 0) H5Tclose(type);
+	H5Aclose(attr);
+	if (!ok)
+		return false;
+	if (ver <= 0.2)
+		return (ver <= 0.0);
+	if (H5Aexists_by_name(file, "/", "legacy_fmt", H5P_DEFAULT) <= 0)
+		return true;
+	hid_t lattr = H5Aopen_by_name(file, "/", "legacy_fmt", H5P_DEFAULT, H5P_DEFAULT);
+	if (lattr < 0)
+		return false;
+	hid_t ltype = H5Aget_type(lattr);
+	bool legacy = true;
+	ok = (ltype >= 0 && H5Tequal(ltype, H5T_NATIVE_HBOOL) > 0 && H5Aread(lattr, ltype, &legacy) >= 0);
+	if (ltype >= 0) H5Tclose(ltype);
+	H5Aclose(lattr);
+	return ok && !legacy;
+}
+
+static bool ReadFDVectorFast(hid_t file, size_t idx, ArrayLib::ArrayNIJK<std::complex<float>>& data)
+{
+	string ds_name = "/FieldData/FD/f" + to_string(idx);
+	hid_t dset = H5Dopen(file, ds_name.c_str(), H5P_DEFAULT);
+	if (dset < 0)
+		return false;
+	hid_t type = H5Dget_type(dset);
+	hid_t space = H5Dget_space(dset);
+	if (type < 0 || space < 0)
+	{
+		if (space >= 0) H5Sclose(space);
+		if (type >= 0) H5Tclose(type);
+		H5Dclose(dset);
+		return false;
+	}
+	bool typeOk = (H5Tget_class(type) == H5T_COMPOUND) && (H5Tget_size(type) == 2 * sizeof(float));
+	int ndims = H5Sget_simple_extent_ndims(space);
+	hsize_t dims[4] = {0, 0, 0, 0};
+	bool ok = false;
+	if (typeOk && ndims == 4 && H5Sget_simple_extent_dims(space, dims, NULL) == 4 && dims[0] == 3)
+	{
+		unsigned int ui_dim[3] = {(unsigned int)dims[1], (unsigned int)dims[2], (unsigned int)dims[3]};
+		data.Init(ds_name, ui_dim);
+		ok = (H5Dread(dset, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, (void*)data.data()) >= 0);
+	}
+	H5Sclose(space);
+	H5Tclose(type);
+	H5Dclose(dset);
+	return ok;
+}
+
+static herr_t CollectTDLinkName(hid_t group, const char* name,
+#if H5_VERSION_GE(1,12,0)
+                                const H5L_info2_t* info,
+#else
+                                const H5L_info_t* info,
+#endif
+                                void* op_data)
+{
+	(void)group;
+	(void)info;
+	static_cast<vector<string>*>(op_data)->push_back(name);
+	return 0;
+}
+
+// Fast non-legacy TD-to-FD DFT: single open file handle, reusable read buffer, zero repeated H5Fis_hdf5
+static bool CalcFDVectorDataFast(const string& filename,
+                                 const vector<float>& frequencies,
+                                 vector<ArrayLib::ArrayNIJK<std::complex<float>>*>& FD_data)
+{
+	H5FileGuard fg(filename);
+	if (fg.id < 0 || !IsNonLegacyH5(fg.id))
+		return false;
+	if (H5Lexists(fg.id, "/FieldData/TD", H5P_DEFAULT) <= 0)
+		return false;
+	hid_t td_grp = H5Gopen(fg.id, "/FieldData/TD", H5P_DEFAULT);
+	if (td_grp < 0)
+		return false;
+
+	vector<string> ts_names;
+	hsize_t lit_idx = 0;
+#if H5_VERSION_GE(1,12,0)
+	bool lit_ok = (H5Literate2(td_grp, H5_INDEX_NAME, H5_ITER_INC, &lit_idx, CollectTDLinkName, &ts_names) >= 0);
+#else
+	bool lit_ok = (H5Literate(td_grp, H5_INDEX_NAME, H5_ITER_INC, &lit_idx, CollectTDLinkName, &ts_names) >= 0);
+#endif
+	if (!lit_ok || ts_names.empty())
+	{
+		H5Gclose(td_grp);
+		return false;
+	}
+
+	auto readStep = [&](const string& name, float& tval, vector<float>& buf, unsigned int ui_dim[3], bool first) -> bool {
+		hid_t dset = H5Dopen(td_grp, name.c_str(), H5P_DEFAULT);
+		if (dset < 0)
+			return false;
+		bool ok = false;
+		if (H5Aexists(dset, "time") > 0)
+		{
+			hid_t attr = H5Aopen(dset, "time", H5P_DEFAULT);
+			if (attr >= 0)
+			{
+				hid_t atype = H5Aget_type(attr);
+				ok = (atype >= 0 && H5Tequal(atype, H5T_NATIVE_FLOAT) > 0 && H5Aread(attr, atype, &tval) >= 0);
+				if (atype >= 0) H5Tclose(atype);
+				H5Aclose(attr);
+			}
+		}
+		if (ok)
+		{
+			hid_t type = H5Dget_type(dset);
+			hid_t space = H5Dget_space(dset);
+			hsize_t dims[4] = {0, 0, 0, 0};
+			ok = (type >= 0 && space >= 0 && H5Tequal(type, H5T_NATIVE_FLOAT) > 0 &&
+			      H5Sget_simple_extent_ndims(space) == 4 &&
+			      H5Sget_simple_extent_dims(space, dims, NULL) == 4 && dims[0] == 3);
+			if (ok)
+			{
+				if (first)
+				{
+					ui_dim[0] = (unsigned int)dims[1];
+					ui_dim[1] = (unsigned int)dims[2];
+					ui_dim[2] = (unsigned int)dims[3];
+					buf.resize((size_t)3 * ui_dim[0] * ui_dim[1] * ui_dim[2]);
+				}
+				else
+				{
+					ok = (dims[1] == ui_dim[0] && dims[2] == ui_dim[1] && dims[3] == ui_dim[2]);
+				}
+				if (ok)
+					ok = (H5Dread(dset, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, buf.data()) >= 0);
+			}
+			if (space >= 0) H5Sclose(space);
+			if (type >= 0) H5Tclose(type);
+		}
+		H5Dclose(dset);
+		return ok;
+	};
+
+	unsigned int datasize[3] = {0, 0, 0};
+	vector<float> td_buf;
+	float time = 0.0f;
+	if (!readStep(ts_names[0], time, td_buf, datasize, true))
+	{
+		H5Gclose(td_grp);
+		return false;
+	}
+
+	const size_t nFreq = frequencies.size();
+	const size_t N = td_buf.size();
+	FD_data.resize(nFreq, NULL);
+	for (size_t fn = 0; fn < nFreq; ++fn)
+		FD_data[fn] = new ArrayLib::ArrayNIJK<std::complex<float>>("FD", datasize);
+
+	const complex<float> PI_2_I(0.0f, (float)(-2.0 * M_PI));
+	float time_diff = 0.0f;
+	float time_old = 0.0f;
+
+	for (size_t ts = 0; ts < ts_names.size(); ++ts)
+	{
+		if (ts > 0 && !readStep(ts_names[ts], time, td_buf, datasize, false))
+		{
+			for (size_t fn = 0; fn < nFreq; ++fn)
+				delete FD_data[fn];
+			FD_data.clear();
+			H5Gclose(td_grp);
+			return false;
+		}
+		if ((ts > 1) && fabs(time_diff - (time - time_old)) > 1e15f)
+		{
+			for (size_t fn = 0; fn < nFreq; ++fn)
+				delete FD_data[fn];
+			FD_data.clear();
+			H5Gclose(td_grp);
+			return false;
+		}
+		time_diff = time - time_old;
+		const float* td_ptr = td_buf.data();
+		for (size_t fn = 0; fn < nFreq; ++fn)
+		{
+			const complex<float> w = exp(PI_2_I * frequencies[fn] * time);
+			const float wr = w.real(), wi = w.imag();
+			float* fd_ptr = reinterpret_cast<float*>(FD_data[fn]->data());
+			for (size_t n = 0; n < N; ++n)
+			{
+				const float v = td_ptr[n];
+				fd_ptr[2 * n + 0] += v * wr;
+				fd_ptr[2 * n + 1] += v * wi;
+			}
+		}
+		time_old = time;
+	}
+
+	H5Gclose(td_grp);
+
+	time_diff *= 2.0f;
+	for (size_t fn = 0; fn < nFreq; ++fn)
+	{
+		complex<float>* fd_ptr = FD_data[fn]->data();
+		for (size_t n = 0; n < N; ++n)
+			fd_ptr[n] *= time_diff;
+	}
+	return true;
+}
+
+} // anonymous namespace
+
 nf2ff::nf2ff(vector<float> freq, vector<float> theta, vector<float> phi, vector<float> center, unsigned int numThreads)
 {
 	setlocale(LC_NUMERIC, "en_US.UTF-8");
@@ -424,7 +654,7 @@ bool nf2ff::AnalyseFile(string E_Field_file, string H_Field_file)
 	vector<size_t> FD_index;
 	if (fallBack_TD==false)
 	{
-		FD_index.resize(FD_freq.size(),-1);
+		FD_index.resize(m_freq.size(),-1);
 
 		for (size_t n=0;n<m_freq.size();++n)
 		{
@@ -455,7 +685,10 @@ bool nf2ff::AnalyseFile(string E_Field_file, string H_Field_file)
 		if (m_Verbose>1)
 			cerr << "nf2ff: calculate dft..." << endl;
 
-		if (E_file.CalcFDVectorData(m_freq,E_fd_data)==false)
+		bool okE = CalcFDVectorDataFast(E_Field_file, m_freq, E_fd_data);
+		if (!okE)
+			okE = E_file.CalcFDVectorData(m_freq, E_fd_data);
+		if (!okE)
 		{
 			for (int n=0;n<3;++n)
 				delete[] E_lines[n];
@@ -467,32 +700,35 @@ bool nf2ff::AnalyseFile(string E_Field_file, string H_Field_file)
 			{
 				cerr << E_fd_data.at(fn)->extent(1) << " != " << E_numLines[0]  << ", " <<  E_fd_data.at(fn)->extent(2) << " != " << E_numLines[1]  << ", " <<  E_fd_data.at(fn)->extent(3) << " != " << E_numLines[2] << endl;
 				cerr << "nf2ff::AnalyseFile: E FD data size mismatch... " << endl;
-				for (size_t fn=0;fn<m_nf2ff.size();++fn)
-					delete E_fd_data.at(fn);
+				for (size_t f=0;f<E_fd_data.size();++f)
+					delete E_fd_data.at(f);
 				for (int n=0;n<3;++n)
 					delete[] E_lines[n];
 				return false;
 			}
 		}
 
-		if (H_file.CalcFDVectorData(m_freq,H_fd_data)==false)
+		bool okH = CalcFDVectorDataFast(H_Field_file, m_freq, H_fd_data);
+		if (!okH)
+			okH = H_file.CalcFDVectorData(m_freq, H_fd_data);
+		if (!okH)
 		{
-			for (size_t fn=0;fn<m_nf2ff.size();++fn)
-				delete E_fd_data.at(fn);
+			for (size_t f=0;f<E_fd_data.size();++f)
+				delete E_fd_data.at(f);
 			for (int n=0;n<3;++n)
 				delete[] E_lines[n];
 			return false;
 		}
-		for (size_t fn=0;fn<E_fd_data.size();++fn)
+		for (size_t fn=0;fn<H_fd_data.size();++fn)
 		{
 			if ((H_fd_data.at(fn)->extent(1)!=E_numLines[0]) || (H_fd_data.at(fn)->extent(2)!=E_numLines[1]) || (H_fd_data.at(fn)->extent(3)!=E_numLines[2]) )
 			{
 				cerr << H_fd_data.at(fn)->extent(1) << " != " << E_numLines[0]  << ", " <<  H_fd_data.at(fn)->extent(2) << " != " << E_numLines[1]  << ", " <<  H_fd_data.at(fn)->extent(3) << " != " << E_numLines[2] << endl;
 				cerr << "nf2ff::AnalyseFile: H FD data size mismatch... " << endl;
-				for (size_t fn=0;fn<m_nf2ff.size();++fn)
-					delete E_fd_data.at(fn);
-				for (size_t fn=0;fn<m_nf2ff.size();++fn)
-					delete H_fd_data.at(fn);
+				for (size_t f=0;f<E_fd_data.size();++f)
+					delete E_fd_data.at(f);
+				for (size_t f=0;f<H_fd_data.size();++f)
+					delete H_fd_data.at(f);
 				for (int n=0;n<3;++n)
 					delete[] E_lines[n];
 				return false;
@@ -501,72 +737,185 @@ bool nf2ff::AnalyseFile(string E_Field_file, string H_Field_file)
 		if (m_Verbose>0)
 			cerr << "nf2ff: Analysing far-field for " <<  m_nf2ff.size() << " frequencies.  " << endl;
 
-		for (size_t fn=0;fn<m_nf2ff.size();++fn)
+		const unsigned int totalThreads = m_nf2ff.empty() ? 1u : max(1u, m_nf2ff.at(0)->GetNumThreads());
+		const size_t nFreq = m_nf2ff.size();
+		bool ok = true;
+		if (nFreq >= 4 && totalThreads > 1)
 		{
-			if (m_Verbose>1)
-				cerr << "nf2ff: f = " << m_freq.at(fn) << "Hz (" << fn+1 << "/" << m_freq.size() << ") ...";
-			if (!m_nf2ff.at(fn)->AddPlane(E_lines, E_numLines, *E_fd_data.at(fn), *H_fd_data.at(fn), E_meshType, closedAlpha))
-			{
-				for (size_t fn=0;fn<m_nf2ff.size();++fn)
+			const unsigned int outerThreads = (unsigned int)min<size_t>(totalThreads, nFreq);
+			vector<int> fnOk(nFreq, 1);
+			nf2ff_parallel_range(nFreq, outerThreads, [&](unsigned int, size_t begin, size_t end) {
+				for (size_t fn = begin; fn < end; ++fn)
 				{
-					delete E_fd_data.at(fn);
-					delete H_fd_data.at(fn);
+					unsigned int saved = m_nf2ff.at(fn)->GetNumThreads();
+					m_nf2ff.at(fn)->SetNumThreads(1u);
+					if (!m_nf2ff.at(fn)->AddPlane(E_lines, E_numLines, *E_fd_data.at(fn), *H_fd_data.at(fn), E_meshType, closedAlpha))
+						fnOk[fn] = 0;
+					m_nf2ff.at(fn)->SetNumThreads(saved);
 				}
-				for (int n=0;n<3;++n)
-					delete[] E_lines[n];
-				return false;
-			}
-			if (m_Verbose>1)
-				cerr << " done." << endl;
+			});
+			for (size_t fn = 0; fn < nFreq; ++fn)
+				if (!fnOk[fn]) ok = false;
 		}
-
+		else
+		{
+			for (size_t fn=0;fn<nFreq;++fn)
+			{
+				if (m_Verbose>1)
+					cerr << "nf2ff: f = " << m_freq.at(fn) << "Hz (" << fn+1 << "/" << m_freq.size() << ") ...";
+				if (!m_nf2ff.at(fn)->AddPlane(E_lines, E_numLines, *E_fd_data.at(fn), *H_fd_data.at(fn), E_meshType, closedAlpha))
+				{
+					ok = false;
+					break;
+				}
+				if (m_Verbose>1)
+					cerr << " done." << endl;
+			}
+		}
+		for (size_t f=0;f<E_fd_data.size();++f)
+			delete E_fd_data.at(f);
+		for (size_t f=0;f<H_fd_data.size();++f)
+			delete H_fd_data.at(f);
+		if (!ok)
+		{
+			for (int n=0;n<3;++n)
+				delete[] E_lines[n];
+			return false;
+		}
 	}
 	else
 	{
-		ArrayLib::ArrayNIJK<std::complex<float>> E_fd_data;
-		ArrayLib::ArrayNIJK<std::complex<float>> H_fd_data;
-		for (size_t n=0;n<m_freq.size();++n)
+		H5FileGuard h5E(E_Field_file);
+		H5FileGuard h5H(H_Field_file);
+		const bool fastE = IsNonLegacyH5(h5E.id);
+		const bool fastH = IsNonLegacyH5(h5H.id);
+
+		const size_t nFreq = m_freq.size();
+		const unsigned int totalThreads = m_nf2ff.empty() ? 1u : max(1u, m_nf2ff.at(0)->GetNumThreads());
+		const size_t elemsPerField = (size_t)3 * E_numLines[0] * E_numLines[1] * E_numLines[2];
+		const size_t bytesPerFreq = 2 * elemsPerField * sizeof(std::complex<float>);
+		const size_t maxBatchBytes = 48ULL * 1024 * 1024;
+		const size_t batchSize = (nFreq >= 4 && totalThreads > 1)
+			? max<size_t>(1, min(nFreq, maxBatchBytes / max<size_t>(1, bytesPerFreq)))
+			: 1;
+
+		if (batchSize >= 4)
 		{
-			if (!E_file.GetFDVectorData(FD_index.at(n), E_fd_data))
+			vector<ArrayLib::ArrayNIJK<std::complex<float>>> E_batch(batchSize);
+			vector<ArrayLib::ArrayNIJK<std::complex<float>>> H_batch(batchSize);
+			for (size_t bStart = 0; bStart < nFreq; bStart += batchSize)
 			{
-				for (int n=0;n<3;++n)
-					delete[] E_lines[n];
-				return false;
-			}
-			if ((E_fd_data.extent(1)!=E_numLines[0]) || (E_fd_data.extent(2)!=E_numLines[1]) || (E_fd_data.extent(3)!=E_numLines[2]) )
-			{
-				cerr << E_fd_data.extent(1) << " != " << E_numLines[0]  << ", " <<  E_fd_data.extent(2) << " != " << E_numLines[1]  << ", " <<  E_fd_data.extent(3) << " != " << E_numLines[2] << endl;
-				cerr << "nf2ff::AnalyseFile: E- FD data size mismatch... " << endl;
-				for (int n=0;n<3;++n)
-					delete[] E_lines[n];
-				return false;
-			}
+				const size_t bCount = min(batchSize, nFreq - bStart);
+				for (size_t i = 0; i < bCount; ++i)
+				{
+					const size_t n = bStart + i;
+					bool okE = fastE && ReadFDVectorFast(h5E.id, FD_index.at(n), E_batch[i]);
+					if (!okE)
+						okE = E_file.GetFDVectorData(FD_index.at(n), E_batch[i]);
+					if (!okE)
+					{
+						for (int d=0;d<3;++d) delete[] E_lines[d];
+						return false;
+					}
+					if ((E_batch[i].extent(1)!=E_numLines[0]) || (E_batch[i].extent(2)!=E_numLines[1]) || (E_batch[i].extent(3)!=E_numLines[2]))
+					{
+						cerr << "nf2ff::AnalyseFile: E- FD data size mismatch... " << endl;
+						for (int d=0;d<3;++d) delete[] E_lines[d];
+						return false;
+					}
 
-			if (!H_file.GetFDVectorData(FD_index.at(n), H_fd_data))
-			{
-				for (int n=0;n<3;++n)
-					delete[] E_lines[n];
-				return false;
-			}
-			if ((H_fd_data.extent(1)!=E_numLines[0]) || (H_fd_data.extent(2)!=E_numLines[1]) || (H_fd_data.extent(3)!=E_numLines[2]) )
-			{
-				cerr << H_fd_data.extent(1) << " != " << E_numLines[0]  << ", " <<  H_fd_data.extent(2) << " != " << E_numLines[1]  << ", " <<  H_fd_data.extent(3) << " != " << E_numLines[2] << endl;
-				cerr << "nf2ff::AnalyseFile: H- FD data size mismatch... " << endl;
-				for (int n=0;n<3;++n)
-					delete[] E_lines[n];
-				return false;
-			}
+					bool okH = fastH && ReadFDVectorFast(h5H.id, FD_index.at(n), H_batch[i]);
+					if (!okH)
+						okH = H_file.GetFDVectorData(FD_index.at(n), H_batch[i]);
+					if (!okH)
+					{
+						for (int d=0;d<3;++d) delete[] E_lines[d];
+						return false;
+					}
+					if ((H_batch[i].extent(1)!=E_numLines[0]) || (H_batch[i].extent(2)!=E_numLines[1]) || (H_batch[i].extent(3)!=E_numLines[2]))
+					{
+						cerr << "nf2ff::AnalyseFile: H- FD data size mismatch... " << endl;
+						for (int d=0;d<3;++d) delete[] E_lines[d];
+						return false;
+					}
+				}
 
-			if (m_Verbose>1)
-				cerr << "nf2ff: f = " << m_freq.at(n) << "Hz (" << n+1 << "/" << m_freq.size() << ") ...";
-			if (!m_nf2ff.at(n)->AddPlane(E_lines, E_numLines, E_fd_data, H_fd_data, E_meshType, closedAlpha))
-			{
-				for (int n=0;n<3;++n)
-					delete[] E_lines[n];
-				return false;
+				const unsigned int outerThreads = (unsigned int)min<size_t>(totalThreads, bCount);
+				vector<int> fnOk(bCount, 1);
+				nf2ff_parallel_range(bCount, outerThreads, [&](unsigned int, size_t begin, size_t end) {
+					for (size_t i = begin; i < end; ++i)
+					{
+						const size_t n = bStart + i;
+						unsigned int saved = m_nf2ff.at(n)->GetNumThreads();
+						m_nf2ff.at(n)->SetNumThreads(1u);
+						if (!m_nf2ff.at(n)->AddPlane(E_lines, E_numLines, E_batch[i], H_batch[i], E_meshType, closedAlpha))
+							fnOk[i] = 0;
+						m_nf2ff.at(n)->SetNumThreads(saved);
+					}
+				});
+				for (size_t i = 0; i < bCount; ++i)
+				{
+					if (!fnOk[i])
+					{
+						for (int d=0;d<3;++d) delete[] E_lines[d];
+						return false;
+					}
+				}
 			}
-			if (m_Verbose>1)
-				cerr << " done." << endl;
+		}
+		else
+		{
+			ArrayLib::ArrayNIJK<std::complex<float>> E_fd_data;
+			ArrayLib::ArrayNIJK<std::complex<float>> H_fd_data;
+			for (size_t n=0;n<nFreq;++n)
+			{
+				bool okE = fastE && ReadFDVectorFast(h5E.id, FD_index.at(n), E_fd_data);
+				if (!okE)
+					okE = E_file.GetFDVectorData(FD_index.at(n), E_fd_data);
+				if (!okE)
+				{
+					for (int d=0;d<3;++d)
+						delete[] E_lines[d];
+					return false;
+				}
+				if ((E_fd_data.extent(1)!=E_numLines[0]) || (E_fd_data.extent(2)!=E_numLines[1]) || (E_fd_data.extent(3)!=E_numLines[2]) )
+				{
+					cerr << E_fd_data.extent(1) << " != " << E_numLines[0]  << ", " <<  E_fd_data.extent(2) << " != " << E_numLines[1]  << ", " <<  E_fd_data.extent(3) << " != " << E_numLines[2] << endl;
+					cerr << "nf2ff::AnalyseFile: E- FD data size mismatch... " << endl;
+					for (int d=0;d<3;++d)
+						delete[] E_lines[d];
+					return false;
+				}
+
+				bool okH = fastH && ReadFDVectorFast(h5H.id, FD_index.at(n), H_fd_data);
+				if (!okH)
+					okH = H_file.GetFDVectorData(FD_index.at(n), H_fd_data);
+				if (!okH)
+				{
+					for (int d=0;d<3;++d)
+						delete[] E_lines[d];
+					return false;
+				}
+				if ((H_fd_data.extent(1)!=E_numLines[0]) || (H_fd_data.extent(2)!=E_numLines[1]) || (H_fd_data.extent(3)!=E_numLines[2]) )
+				{
+					cerr << H_fd_data.extent(1) << " != " << E_numLines[0]  << ", " <<  H_fd_data.extent(2) << " != " << E_numLines[1]  << ", " <<  H_fd_data.extent(3) << " != " << E_numLines[2] << endl;
+					cerr << "nf2ff::AnalyseFile: H- FD data size mismatch... " << endl;
+					for (int d=0;d<3;++d)
+						delete[] E_lines[d];
+					return false;
+				}
+
+				if (m_Verbose>1)
+					cerr << "nf2ff: f = " << m_freq.at(n) << "Hz (" << n+1 << "/" << m_freq.size() << ") ...";
+				if (!m_nf2ff.at(n)->AddPlane(E_lines, E_numLines, E_fd_data, H_fd_data, E_meshType, closedAlpha))
+				{
+					for (int d=0;d<3;++d)
+						delete[] E_lines[d];
+					return false;
+				}
+				if (m_Verbose>1)
+					cerr << " done." << endl;
+			}
 		}
 	}
 

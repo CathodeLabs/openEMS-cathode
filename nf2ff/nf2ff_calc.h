@@ -19,11 +19,16 @@
 #define NF2FF_CALC_H
 
 #include <cstddef>
+#include <functional>
 #include <vector>
 #include <cmath>
 #include <complex>
 #include "../tools/arraylib/array_ij.h"
 #include "../tools/arraylib/array_nijk.h"
+
+//! Internal reusable thread-pool dispatch shared by nf2ff and nf2ff_calc
+void nf2ff_parallel_range(size_t count, unsigned int numThreads,
+                          const std::function<void(unsigned int, size_t, size_t)>& fn);
 
 enum MirrorType { MIRROR_OFF = 0, MIRROR_PEC = 1, MIRROR_PMC = 2 };
 
@@ -99,6 +104,10 @@ protected:
 	unsigned int m_numPhi;
 	float* m_theta;
 	float* m_phi;
+	std::vector<double> m_sinTheta;
+	std::vector<double> m_cosTheta;
+	std::vector<double> m_sinPhi;
+	std::vector<double> m_cosPhi;
 
 	bool m_ClosedAlpha = false; //see AddPlane()
 
