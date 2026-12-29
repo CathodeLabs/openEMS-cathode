@@ -87,16 +87,28 @@ struct GPU_Backend_Metal::Impl
 	id<MTLComputePipelineState> update[2];
 	id<MTLComputePipelineState> update_fast[2];
 	id<MTLComputePipelineState> update_uni[2];
+	id<MTLComputePipelineState> update_upml[2];
 	bool has_fast_x4 = false;
+	bool has_upml_x4[2] = {false, false};
+	bool has_line_slot[2] = {false, false};
+	uint32_t line_slot_split[2] = {0, 0};
 	bool field_stateless[2] = {false, false};
+	bool field_has_disp[2] = {false, false};
 	bool has_uni_ref[2] = {false, false};
 	float uni_m[2][3] = {{0,0,0}, {0,0,0}};
 	uint32_t z_pml_lo[2] = {0, 0}, z_pml_hi[2] = {0, 0};
 	uint32_t sp_nx = 0, sp_ny = 0, sp_nz = 0;
+	bool prefix_built = false;
 	std::vector<uint32_t> state_prefix[2];   // 3D prefix sum over 4x4x4 blocks for O(1) box-stateless test
 	std::vector<uint32_t> nonuni_prefix[2];  // 3D prefix sum over 4x4x4 blocks for O(1) box-uniform test
 	id<MTLBuffer> cm_index[2];
 	id<MTLBuffer> cm_fast[2];
+	id<MTLBuffer> cm_upml_combos[2];
+	id<MTLBuffer> cm_upml_prof[2];
+	id<MTLBuffer> cm_slot[2];
+	id<MTLBuffer> cm_line_slot[2];
+	id<MTLBuffer> cm_gxy[2];
+	id<MTLBuffer> cm_gz[2];
 	id<MTLBuffer> cm_g_axes;
 	id<MTLBuffer> cm_state[2];
 	size_t cm_state_bytes[2] = {0, 0};
@@ -131,13 +143,18 @@ struct GPU_Backend_Metal::Impl
 	};
 	std::vector<FieldDFT> field_dfts;
 
-	//! Multi-step 2.5D wavefront temporal blocking (K = 2..4, disjoint stateless + UPML + dispersive)
+	//! Multi-step 2.5D wavefront (stateless) & concurrent anti-diagonal SLC-parallelogram (UPML)
 	struct Wavefront
 	{
 		bool active = false;
+		bool slc_upml = false;
 		bool index16 = false;
 		bool hasState = false;
 		unsigned int kmax = 4;
+		std::vector<uint32_t> slc_bx, slc_by;
+		std::vector<GPU_WavefrontExcite> slc_exc_v, slc_exc_i;
+		std::vector<GPU_WavefrontProbe> slc_prb;
+		id<MTLBuffer> slc_exc_v_buf, slc_exc_i_buf, slc_prb_buf;
 		id<MTLBuffer> volt2, curr2;           //!< ping-pong secondary fields (Private storage!)
 		id<MTLBuffer> stateV2, stateI2;       //!< ping-pong secondary UPML/dispersive state (Private storage!)
 		id<MTLBuffer> g_axes;                 //!< packed 1D gx/gy/gz for V and I
@@ -147,11 +164,13 @@ struct GPU_Backend_Metal::Impl
 		id<MTLBuffer> branchless_tiles;
 		id<MTLBuffer> branchless_exc_tiles;
 		id<MTLBuffer> upml_tiles;
+		id<MTLBuffer> upml_z16_tiles;
 		id<MTLBuffer> disp_tiles;
 		uint32_t num_uniform = 0;
 		uint32_t num_branchless = 0;
 		uint32_t num_branchless_exc = 0;
 		uint32_t num_upml = 0;
+		uint32_t num_upml_z16 = 0;
 		uint32_t num_disp = 0;
 		id<MTLBuffer> excites_buf;
 		id<MTLBuffer> probes_buf;
@@ -164,6 +183,7 @@ struct GPU_Backend_Metal::Impl
 	std::vector<CM_Combo> wf_combos[2];
 	bool wf_index16 = false;
 	bool wf_has_state = false;
+	void BuildPrefixes();
 
 	id<MTLComputePipelineState> Pipeline(const char* function) {return ctx->Pipeline(function);}
 	id<MTLComputeCommandEncoder> Encoder() {return ctx->Encoder();}

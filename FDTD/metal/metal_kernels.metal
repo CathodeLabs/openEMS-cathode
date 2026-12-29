@@ -288,6 +288,278 @@ kernel void cm_currents16_uni_x4(device float* I [[buffer(0)]], device const flo
 	}
 }
 
+// Compact 20-byte AoS UPML z-profile entry (replaces 5 separate profile[0..4] arrays!)
+struct WF_Prof
+{
+	float m, vv, uvv, ufo, ufn;
+};
+
+// Compact 40-byte UPML+stateless combo (replaces 112-byte CM_Combo; zero CM_DISP bloat!)
+struct WF_UpmlCombo
+{
+	float vv0, vv1, vv2;
+	float m0, m1, m2;
+	int p0, p1, p2;
+	uchar flags0, flags1, flags2, state; // flags: bit0=is_upml, bit1=is_profile, bits2..3=state_off
+};
+
+inline float wf_upml_v2_comp(const float vv, const float m, const int p0, const uchar flg,
+                             device const WF_Prof* prof, const float gxy, const float gz,
+                             const uint z, const float x_val, const float curl, thread float& fl)
+{
+	const float a = m * gxy;
+	if (!(flg & 1u))
+		return vv * x_val + (a * gz) * curl;
+	const int p = p0 + ((flg & 2u) ? int(z) : 0);
+	const WF_Prof pr = prof[p];
+	const float Fn = pr.vv * fl + ((a * pr.m) * gz) * curl;
+	const float out = pr.uvv * x_val - pr.ufo * fl + pr.ufn * Fn;
+	fl = Fn;
+	return out;
+}
+
+// X4-unrolled, Z-shuffle, zero-CM_DISP 3D UPML kernels (16x8 TG: zero warp divergence on interior Z blocks!)
+#define CM_UPML_BODY_V(GET_SLOT) \
+	const uint z = B.z0 + gid.x, y = B.y0 + gid.y; \
+	const uint x_start = B.x0 + gid.z * 4u; \
+	const uint x_end = min(x_start + 4u, B.x1); \
+	const bool act = (z < B.z1 && y < B.y1 && x_start < B.x1); \
+	const uint sy = G.nz, sx = G.ny * G.nz, sN = G.nx * sx; \
+	const uint cz = min(z, G.nz - 1u), cy = min(y, G.ny - 1u); \
+	const uint base_yz = cy * sy + cz; \
+	const uint dy = (cy > 0u) ? sy : 0u; \
+	const uint dz = (cz > 0u) ? 1u : 0u; \
+	const bool can_z_shuf = (tid.x > 0u && cz > 0u); \
+	const float gz0 = gz[cz], gz1 = gz[G.nz + cz], gz2 = gz[2u * G.nz + cz]; \
+	float iy_prev = 0.0f, iz_prev = 0.0f; \
+	if (act) \
+	{ \
+		const uint xp = (x_start > 0u) ? (x_start - 1u) : 0u; \
+		const uint ip = xp * sx + base_yz; \
+		iy_prev = I[sN + ip]; \
+		iz_prev = I[2u * sN + ip]; \
+	} \
+	for (uint x = x_start; x < x_start + 4u; ++x) \
+	{ \
+		const bool a = act && (x < x_end); \
+		const uint cx = min(x, G.nx - 1u); \
+		const uint i = cx * sx + base_yz; \
+		const float i0 = a ? I[i] : 0.0f; \
+		const float i1 = a ? I[sN + i] : 0.0f; \
+		float ix_zm1 = simd_shuffle_up(i0, 1); \
+		float iy_zm1 = simd_shuffle_up(i1, 1); \
+		if (a) \
+		{ \
+			if (!can_z_shuf) { ix_zm1 = I[i - dz]; iy_zm1 = I[sN + i - dz]; } \
+			const float i2 = I[2u * sN + i]; \
+			const float iy_xm1 = (x > 0u) ? iy_prev : i1; \
+			const float iz_xm1 = (x > 0u) ? iz_prev : i2; \
+			const float c0 = ((i2 - I[2u * sN + i - dy]) - i1) + iy_zm1; \
+			const float c1 = ((i0 - ix_zm1) - i2) + iz_xm1; \
+			const float c2 = ((i1 - iy_xm1) - i0) + I[i - dy]; \
+			const float4 gxy = gxyBuf[cx * G.ny + cy]; \
+			const float gxy0 = gxy.x, gxy1 = gxy.y, gxy2 = gxy.z; \
+			device const WF_UpmlCombo& cb = combos[index[i]]; \
+			if (!(cb.state & CM_STATE)) \
+			{ \
+				V[i]           = cb.vv0 * V[i]           + ((cb.m0 * gxy0) * gz0) * c0; \
+				V[sN + i]      = cb.vv1 * V[sN + i]      + ((cb.m1 * gxy1) * gz1) * c1; \
+				V[2u * sN + i] = cb.vv2 * V[2u * sN + i] + ((cb.m2 * gxy2) * gz2) * c2; \
+			} \
+			else if (cb.state & 4u) \
+			{ \
+				const uint sl = GET_SLOT; \
+				{ \
+					const WF_Prof pr = prof[cb.p0 + ((cb.flags0 & 2u) ? int(cz) : 0)]; \
+					const float fl = stateBuf[sl]; \
+					const float fn = pr.vv * fl + (((cb.m0 * gxy0) * pr.m) * gz0) * c0; \
+					V[i] = pr.uvv * V[i] - pr.ufo * fl + pr.ufn * fn; \
+					stateBuf[sl] = fn; \
+				} \
+				{ \
+					const WF_Prof pr = prof[cb.p1 + ((cb.flags1 & 2u) ? int(cz) : 0)]; \
+					const float fl = stateBuf[numSlots + sl]; \
+					const float fn = pr.vv * fl + (((cb.m1 * gxy1) * pr.m) * gz1) * c1; \
+					V[sN + i] = pr.uvv * V[sN + i] - pr.ufo * fl + pr.ufn * fn; \
+					stateBuf[numSlots + sl] = fn; \
+				} \
+				{ \
+					const WF_Prof pr = prof[cb.p2 + ((cb.flags2 & 2u) ? int(cz) : 0)]; \
+					const float fl = stateBuf[2ul * numSlots + sl]; \
+					const float fn = pr.vv * fl + (((cb.m2 * gxy2) * pr.m) * gz2) * c2; \
+					V[2u * sN + i] = pr.uvv * V[2u * sN + i] - pr.ufo * fl + pr.ufn * fn; \
+					stateBuf[2ul * numSlots + sl] = fn; \
+				} \
+			} \
+			else \
+			{ \
+				const uint sl = GET_SLOT; \
+				float f0 = (cb.flags0 & 1u) ? stateBuf[ulong((cb.flags0 >> 2) & 3u) * numSlots + sl] : 0.0f; \
+				float f1 = (cb.flags1 & 1u) ? stateBuf[ulong((cb.flags1 >> 2) & 3u) * numSlots + sl] : 0.0f; \
+				float f2 = (cb.flags2 & 1u) ? stateBuf[ulong((cb.flags2 >> 2) & 3u) * numSlots + sl] : 0.0f; \
+				V[i]           = wf_upml_v2_comp(cb.vv0, cb.m0, cb.p0, cb.flags0, prof, gxy0, gz0, cz, V[i],           c0, f0); \
+				V[sN + i]      = wf_upml_v2_comp(cb.vv1, cb.m1, cb.p1, cb.flags1, prof, gxy1, gz1, cz, V[sN + i],      c1, f1); \
+				V[2u * sN + i] = wf_upml_v2_comp(cb.vv2, cb.m2, cb.p2, cb.flags2, prof, gxy2, gz2, cz, V[2u * sN + i], c2, f2); \
+				if (cb.flags0 & 1u) stateBuf[ulong((cb.flags0 >> 2) & 3u) * numSlots + sl] = f0; \
+				if (cb.flags1 & 1u) stateBuf[ulong((cb.flags1 >> 2) & 3u) * numSlots + sl] = f1; \
+				if (cb.flags2 & 1u) stateBuf[ulong((cb.flags2 >> 2) & 3u) * numSlots + sl] = f2; \
+			} \
+			iy_prev = i1; \
+			iz_prev = i2; \
+		} \
+	}
+
+#define CM_UPML_BODY_I(GET_SLOT) \
+	const uint z = B.z0 + gid.x, y = B.y0 + gid.y; \
+	const uint z_lim = min(B.z1, G.nz - 1u); \
+	const uint y_lim = min(B.y1, G.ny - 1u); \
+	const uint x_lim = min(B.x1, G.nx - 1u); \
+	const uint x_start = B.x0 + gid.z * 4u; \
+	const uint x_end = min(x_start + 4u, x_lim); \
+	const bool act = (z < z_lim && y < y_lim && x_start < x_end); \
+	const uint sy = G.nz, sx = G.ny * G.nz, sN = G.nx * sx; \
+	const uint cz = min(z, G.nz - 1u), cy = min(y, G.ny - 1u); \
+	const uint base_yz = cy * sy + cz; \
+	const bool can_z_shuf = (tid.x < 15u && (z + 1u) < z_lim); \
+	const float gz0 = gz[cz], gz1 = gz[G.nz + cz], gz2 = gz[2u * G.nz + cz]; \
+	float vy_next = 0.0f, vz_next = 0.0f; \
+	if (act) \
+	{ \
+		const uint ip = x_end * sx + base_yz; \
+		vy_next = V[sN + ip]; \
+		vz_next = V[2u * sN + ip]; \
+	} \
+	for (int s = 3; s >= 0; --s) \
+	{ \
+		const uint x = x_start + uint(s); \
+		const bool a = act && (x < x_end); \
+		const uint cx = min(x, G.nx - 1u); \
+		const uint i = cx * sx + base_yz; \
+		const float v0 = a ? V[i] : 0.0f; \
+		const float v1 = a ? V[sN + i] : 0.0f; \
+		float vx_zp1 = simd_shuffle_down(v0, 1); \
+		float vy_zp1 = simd_shuffle_down(v1, 1); \
+		if (a) \
+		{ \
+			if (!can_z_shuf) { vx_zp1 = V[i + 1u]; vy_zp1 = V[sN + i + 1u]; } \
+			const float v2 = V[2u * sN + i]; \
+			const float c0 = ((v2 - V[2u * sN + i + sy]) - v1) + vy_zp1; \
+			const float c1 = ((v0 - vx_zp1) - v2) + vz_next; \
+			const float c2 = ((v1 - vy_next) - v0) + V[i + sy]; \
+			const float4 gxy = gxyBuf[cx * G.ny + cy]; \
+			const float gxy0 = gxy.x, gxy1 = gxy.y, gxy2 = gxy.z; \
+			device const WF_UpmlCombo& cb = combos[index[i]]; \
+			if (!(cb.state & CM_STATE)) \
+			{ \
+				I[i]           = cb.vv0 * I[i]           + ((cb.m0 * gxy0) * gz0) * c0; \
+				I[sN + i]      = cb.vv1 * I[sN + i]      + ((cb.m1 * gxy1) * gz1) * c1; \
+				I[2u * sN + i] = cb.vv2 * I[2u * sN + i] + ((cb.m2 * gxy2) * gz2) * c2; \
+			} \
+			else if (cb.state & 4u) \
+			{ \
+				const uint sl = GET_SLOT; \
+				{ \
+					const WF_Prof pr = prof[cb.p0 + ((cb.flags0 & 2u) ? int(cz) : 0)]; \
+					const float fl = stateBuf[sl]; \
+					const float fn = pr.vv * fl + (((cb.m0 * gxy0) * pr.m) * gz0) * c0; \
+					I[i] = pr.uvv * I[i] - pr.ufo * fl + pr.ufn * fn; \
+					stateBuf[sl] = fn; \
+				} \
+				{ \
+					const WF_Prof pr = prof[cb.p1 + ((cb.flags1 & 2u) ? int(cz) : 0)]; \
+					const float fl = stateBuf[numSlots + sl]; \
+					const float fn = pr.vv * fl + (((cb.m1 * gxy1) * pr.m) * gz1) * c1; \
+					I[sN + i] = pr.uvv * I[sN + i] - pr.ufo * fl + pr.ufn * fn; \
+					stateBuf[numSlots + sl] = fn; \
+				} \
+				{ \
+					const WF_Prof pr = prof[cb.p2 + ((cb.flags2 & 2u) ? int(cz) : 0)]; \
+					const float fl = stateBuf[2ul * numSlots + sl]; \
+					const float fn = pr.vv * fl + (((cb.m2 * gxy2) * pr.m) * gz2) * c2; \
+					I[2u * sN + i] = pr.uvv * I[2u * sN + i] - pr.ufo * fl + pr.ufn * fn; \
+					stateBuf[2ul * numSlots + sl] = fn; \
+				} \
+			} \
+			else \
+			{ \
+				const uint sl = GET_SLOT; \
+				float f0 = (cb.flags0 & 1u) ? stateBuf[ulong((cb.flags0 >> 2) & 3u) * numSlots + sl] : 0.0f; \
+				float f1 = (cb.flags1 & 1u) ? stateBuf[ulong((cb.flags1 >> 2) & 3u) * numSlots + sl] : 0.0f; \
+				float f2 = (cb.flags2 & 1u) ? stateBuf[ulong((cb.flags2 >> 2) & 3u) * numSlots + sl] : 0.0f; \
+				I[i]           = wf_upml_v2_comp(cb.vv0, cb.m0, cb.p0, cb.flags0, prof, gxy0, gz0, cz, I[i],           c0, f0); \
+				I[sN + i]      = wf_upml_v2_comp(cb.vv1, cb.m1, cb.p1, cb.flags1, prof, gxy1, gz1, cz, I[sN + i],      c1, f1); \
+				I[2u * sN + i] = wf_upml_v2_comp(cb.vv2, cb.m2, cb.p2, cb.flags2, prof, gxy2, gz2, cz, I[2u * sN + i], c2, f2); \
+				if (cb.flags0 & 1u) stateBuf[ulong((cb.flags0 >> 2) & 3u) * numSlots + sl] = f0; \
+				if (cb.flags1 & 1u) stateBuf[ulong((cb.flags1 >> 2) & 3u) * numSlots + sl] = f1; \
+				if (cb.flags2 & 1u) stateBuf[ulong((cb.flags2 >> 2) & 3u) * numSlots + sl] = f2; \
+			} \
+			vy_next = v1; \
+			vz_next = v2; \
+		} \
+	}
+
+kernel void cm_voltages16_upml_x4(device float* V [[buffer(0)]], device const float* I [[buffer(1)]],
+                                  device const ushort* index [[buffer(2)]],
+                                  constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
+                                  device const WF_UpmlCombo* combos [[buffer(5)]],
+                                  device const WF_Prof* prof [[buffer(6)]],
+                                  device const uint* slotBuf [[buffer(7)]],
+                                  device float* stateBuf [[buffer(8)]],
+                                  device const float4* gxyBuf [[buffer(9)]],
+                                  device const float* gz [[buffer(10)]],
+                                  constant ulong& numSlots [[buffer(11)]],
+                                  uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
+{
+	CM_UPML_BODY_V(slotBuf[i])
+}
+
+kernel void cm_currents16_upml_x4(device float* I [[buffer(0)]], device const float* V [[buffer(1)]],
+                                  device const ushort* index [[buffer(2)]],
+                                  constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
+                                  device const WF_UpmlCombo* combos [[buffer(5)]],
+                                  device const WF_Prof* prof [[buffer(6)]],
+                                  device const uint* slotBuf [[buffer(7)]],
+                                  device float* stateBuf [[buffer(8)]],
+                                  device const float4* gxyBuf [[buffer(9)]],
+                                  device const float* gz [[buffer(10)]],
+                                  constant ulong& numSlots [[buffer(11)]],
+                                  uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
+{
+	CM_UPML_BODY_I(slotBuf[i])
+}
+
+kernel void cm_voltages16_upml_ls_x4(device float* V [[buffer(0)]], device const float* I [[buffer(1)]],
+                                     device const ushort* index [[buffer(2)]],
+                                     constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
+                                     device const WF_UpmlCombo* combos [[buffer(5)]],
+                                     device const WF_Prof* prof [[buffer(6)]],
+                                     device const uint2* lineSlot [[buffer(7)]],
+                                     device float* stateBuf [[buffer(8)]],
+                                     device const float4* gxyBuf [[buffer(9)]],
+                                     device const float* gz [[buffer(10)]],
+                                     constant ulong& numSlots [[buffer(11)]],
+                                     constant uint& slotSplit [[buffer(12)]],
+                                     uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
+{
+	CM_UPML_BODY_V((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz))
+}
+
+kernel void cm_currents16_upml_ls_x4(device float* I [[buffer(0)]], device const float* V [[buffer(1)]],
+                                     device const ushort* index [[buffer(2)]],
+                                     constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
+                                     device const WF_UpmlCombo* combos [[buffer(5)]],
+                                     device const WF_Prof* prof [[buffer(6)]],
+                                     device const uint2* lineSlot [[buffer(7)]],
+                                     device float* stateBuf [[buffer(8)]],
+                                     device const float4* gxyBuf [[buffer(9)]],
+                                     device const float* gz [[buffer(10)]],
+                                     constant ulong& numSlots [[buffer(11)]],
+                                     constant uint& slotSplit [[buffer(12)]],
+                                     uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
+{
+	CM_UPML_BODY_I((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz))
+}
+
 //! The points [r.x, r.y) of a point operation that the filter passes (and any grouped entries in order)
 #define CM_POINT_KERNELS(name, Op) \
 kernel void name(constant Op& op [[buffer(0)]], constant ulong2& r [[buffer(1)]], constant CM_PointFilter& filter [[buffer(2)]], \
@@ -374,8 +646,8 @@ struct WF_Tile
 	uint z0, z1;
 	float mv0, mv1, mv2;
 	float mi0, mi1, mi2;
-	uint has_exc;   // bit 0: has excite in tile load box; bit 1: has SS probe in tile core
-	uint pad;
+	uint exc_off, exc_cnt;
+	uint prb_off, prb_cnt;
 };
 
 struct WF_Excite
@@ -399,16 +671,11 @@ struct WF_Params
 	uint ts;
 	uint num_exc;
 	uint num_probes;
+	ulong numSlotsV;
+	ulong numSlotsI;
 };
 
-struct WF_MicroBrick
-{
-	uint x0, x1;
-	uint y0, y1;
-	uint z0, z1;
-};
-
-inline float wf_eval_excite(constant WF_Excite& e, uint ts)
+inline float wf_eval_excite(device const WF_Excite& e, uint ts)
 {
 	if (ts < e.delay)
 		return 0.0f;
@@ -420,8 +687,125 @@ inline float wf_eval_excite(constant WF_Excite& e, uint ts)
 	return e.amp * sig[pos];
 }
 
+#define WF_INIT_EXC_PRB \
+	ulong my_exc_v_mask = 0ul, my_exc_i_mask = 0ul, my_prb_mask = 0ul; \
+	bool my_exc_many = false, my_prb_many = false; \
+	if (T.exc_cnt && valid) { \
+		const uint n = T.exc_cnt; \
+		if (n <= 64u) { \
+			for (uint e = 0; e < n; ++e) { \
+				const WF_Excite ex = excites[T.exc_off + e]; \
+				if (ex.y == uint(y) && ex.z == uint(z)) { \
+					if (ex.comp < 3u) my_exc_v_mask |= (1ul << e); \
+					else my_exc_i_mask |= (1ul << e); \
+				} \
+			} \
+		} else { \
+			for (uint e = 0; e < n; ++e) { \
+				const WF_Excite ex = excites[T.exc_off + e]; \
+				if (ex.y == uint(y) && ex.z == uint(z)) { my_exc_many = true; break; } \
+			} \
+		} \
+	} \
+	if (T.prb_cnt && own_yz) { \
+		const uint n = T.prb_cnt; \
+		if (n <= 64u) { \
+			for (uint p = 0; p < n; ++p) { \
+				const WF_Probe pr = probes[T.prb_off + p]; \
+				if (pr.y == uint(y) && pr.z == uint(z)) \
+					my_prb_mask |= (1ul << p); \
+			} \
+		} else { \
+			for (uint p = 0; p < n; ++p) { \
+				const WF_Probe pr = probes[T.prb_off + p]; \
+				if (pr.y == uint(y) && pr.z == uint(z)) { my_prb_many = true; break; } \
+			} \
+		} \
+	}
+
+#define WF_APPLY_EXC_V(s, xs, vn0, vn1, vn2) \
+	if ((my_exc_v_mask || my_exc_many) && xs >= 0 && xs < int(P.nx)) { \
+		const uint t_step = P.ts + uint(s); \
+		if (my_exc_v_mask) { \
+			ulong m = my_exc_v_mask; \
+			while (m) { \
+				uint e = uint(ctz(m)); m &= (m - 1ul); \
+				device const WF_Excite& ex = excites[T.exc_off + e]; \
+				if (ex.x == uint(xs)) { \
+					float dv = wf_eval_excite(ex, t_step); \
+					if (ex.comp == 0u) vn0 += dv; \
+					else if (ex.comp == 1u) vn1 += dv; \
+					else vn2 += dv; \
+				} \
+			} \
+		} else { \
+			for (uint e = 0; e < T.exc_cnt; ++e) { \
+				device const WF_Excite& ex = excites[T.exc_off + e]; \
+				if (ex.comp < 3u && ex.x == uint(xs) && ex.y == uint(y) && ex.z == uint(z)) { \
+					float dv = wf_eval_excite(ex, t_step); \
+					if (ex.comp == 0u) vn0 += dv; \
+					else if (ex.comp == 1u) vn1 += dv; \
+					else vn2 += dv; \
+				} \
+			} \
+		} \
+	}
+
+#define WF_APPLY_PRB(s, xs, vn0, vn1, vn2) \
+	if ((my_prb_mask || my_prb_many) && xs >= x_core_start && xs < x_core_end) { \
+		const uint t_step = P.ts + uint(s); \
+		if (my_prb_mask) { \
+			ulong m = my_prb_mask; \
+			while (m) { \
+				uint p = uint(ctz(m)); m &= (m - 1ul); \
+				device const WF_Probe& pr = probes[T.prb_off + p]; \
+				if (pr.x == uint(xs)) { \
+					device float* rec = reinterpret_cast<device float*>(pr.records_addr); \
+					float val = (pr.comp == 0u) ? vn0 : ((pr.comp == 1u) ? vn1 : vn2); \
+					rec[t_step % pr.length] = val; \
+				} \
+			} \
+		} else { \
+			for (uint p = 0; p < T.prb_cnt; ++p) { \
+				device const WF_Probe& pr = probes[T.prb_off + p]; \
+				if (pr.x == uint(xs) && pr.y == uint(y) && pr.z == uint(z)) { \
+					device float* rec = reinterpret_cast<device float*>(pr.records_addr); \
+					float val = (pr.comp == 0u) ? vn0 : ((pr.comp == 1u) ? vn1 : vn2); \
+					rec[t_step % pr.length] = val; \
+				} \
+			} \
+		} \
+	}
+
+#define WF_APPLY_EXC_I(s, xs, i0, i1, i2) \
+	if ((my_exc_i_mask || my_exc_many) && xs - 1 >= 0 && xs - 1 < int(P.nx)) { \
+		const uint t_step = P.ts + uint(s); \
+		if (my_exc_i_mask) { \
+			ulong m = my_exc_i_mask; \
+			while (m) { \
+				uint e = uint(ctz(m)); m &= (m - 1ul); \
+				device const WF_Excite& ex = excites[T.exc_off + e]; \
+				if (ex.x == uint(xs - 1)) { \
+					float di = wf_eval_excite(ex, t_step); \
+					if (ex.comp == 3u) i0 += di; \
+					else if (ex.comp == 4u) i1 += di; \
+					else i2 += di; \
+				} \
+			} \
+		} else { \
+			for (uint e = 0; e < T.exc_cnt; ++e) { \
+				device const WF_Excite& ex = excites[T.exc_off + e]; \
+				if (ex.comp >= 3u && ex.x == uint(xs - 1) && ex.y == uint(y) && ex.z == uint(z)) { \
+					float di = wf_eval_excite(ex, t_step); \
+					if (ex.comp == 3u) i0 += di; \
+					else if (ex.comp == 4u) i1 += di; \
+					else i2 += di; \
+				} \
+			} \
+		} \
+	}
+
 // Tier 0: Single-Dispatch Uniform/Graded Lossless Wavefront (K=2, 3, 4)
-// Includes pre-filtered bitmask excites/probes so ALL tiles of a uniform model run in ONE dispatch (ZERO PSO switch!).
 #define WF_STAGE_UNIFORM(s, vp0, vp1, vp2, ip0, ip1, ip2, gxv0, gxv1, gxv2, gxi0, gxi1, gxi2) \
 { \
 	int xs = x - s; \
@@ -440,31 +824,8 @@ inline float wf_eval_excite(constant WF_Excite& e, uint ts)
 	float vn0 = v0 + (gxv0 * gyz_v0) * c0; \
 	float vn1 = v1 + (gxv1 * gyz_v1) * c1; \
 	float vn2 = v2 + (gxv2 * gyz_v2) * c2; \
-	if (my_exc_v_mask && xs >= 0 && xs < int(P.nx)) { \
-		uint t_step = P.ts + uint(s); \
-		ulong m = my_exc_v_mask; \
-		while (m) { \
-			uint e = uint(ctz(m)); m &= (m - 1ul); \
-			if (excites[e].x == uint(xs)) { \
-				float dv = wf_eval_excite(excites[e], t_step); \
-				if (excites[e].comp == 0u) vn0 += dv; \
-				else if (excites[e].comp == 1u) vn1 += dv; \
-				else vn2 += dv; \
-			} \
-		} \
-	} \
-	if (my_prb_mask && xs >= x_core_start && xs < x_core_end) { \
-		uint t_step = P.ts + uint(s); \
-		ulong m = my_prb_mask; \
-		while (m) { \
-			uint p = uint(ctz(m)); m &= (m - 1ul); \
-			if (probes[p].x == uint(xs)) { \
-				device float* rec = reinterpret_cast<device float*>(probes[p].records_addr); \
-				float val = (probes[p].comp == 0u) ? vn0 : ((probes[p].comp == 1u) ? vn1 : vn2); \
-				rec[t_step % probes[p].length] = val; \
-			} \
-		} \
-	} \
+	WF_APPLY_EXC_V(s, xs, vn0, vn1, vn2) \
+	WF_APPLY_PRB(s, xs, vn0, vn1, vn2) \
 	float iold0 = ip0, iold1 = ip1, iold2 = ip2; \
 	ip0 = i0; ip1 = i1; ip2 = i2; \
 	float vprev0 = vp0, vprev1 = vp1, vprev2 = vp2; \
@@ -486,19 +847,7 @@ inline float wf_eval_excite(constant WF_Excite& e, uint ts)
 	} else { \
 		i0 = iold0; i1 = iold1; i2 = iold2; \
 	} \
-	if (my_exc_i_mask && xs - 1 >= 0 && xs - 1 < int(P.nx)) { \
-		uint t_step = P.ts + uint(s); \
-		ulong m = my_exc_i_mask; \
-		while (m) { \
-			uint e = uint(ctz(m)); m &= (m - 1ul); \
-			if (excites[e].x == uint(xs - 1)) { \
-				float di = wf_eval_excite(excites[e], t_step); \
-				if (excites[e].comp == 3u) i0 += di; \
-				else if (excites[e].comp == 4u) i1 += di; \
-				else i2 += di; \
-			} \
-		} \
-	} \
+	WF_APPLY_EXC_I(s, xs, i0, i1, i2) \
 	v0 = vprev0; v1 = vprev1; v2 = vprev2; \
 }
 
@@ -510,8 +859,8 @@ kernel void NAME(device const float* Vin [[buffer(0)]], \
                  constant WF_Params& P [[buffer(4)]], \
                  device const WF_Tile* tiles [[buffer(5)]], \
                  constant float* g_axes [[buffer(6)]], \
-                 constant WF_Excite* excites [[buffer(7)]], \
-                 constant WF_Probe* probes [[buffer(8)]], \
+                 device const WF_Excite* excites [[buffer(7)]], \
+                 device const WF_Probe* probes [[buffer(8)]], \
                  uint3 tgid [[threadgroup_position_in_grid]], \
                  uint3 tid [[thread_position_in_threadgroup]]) \
 { \
@@ -519,14 +868,15 @@ kernel void NAME(device const float* Vin [[buffer(0)]], \
 	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ]; \
 	const WF_Tile T = tiles[tgid.x]; \
 	const uint tz = tid.x, ty = tid.y; \
-	const int z = int(T.z0) + int(tz) - int(K); \
-	const int y = int(T.y0) + int(ty) - int(K); \
+	const int z_load_start = max(0, int(T.z0) - int(K)); \
+	const int y_load_start = max(0, int(T.y0) - int(K)); \
+	const int z = z_load_start + int(tz); \
+	const int y = y_load_start + int(ty); \
 	const int x_core_start = int(T.x0), x_core_end = int(T.x1); \
 	const int x_load_start = max(0, x_core_start - int(K)); \
 	const int x_load_end   = min(int(P.nx), x_core_end + int(K)); \
 	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny)); \
-	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K) \
-	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1)); \
+	const bool own_yz = valid && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1)); \
 	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx; \
 	const uint cy = uint(clamp(y, 0, int(P.ny - 1))); \
 	const uint cz = uint(clamp(z, 0, int(P.nz - 1))); \
@@ -534,21 +884,7 @@ kernel void NAME(device const float* Vin [[buffer(0)]], \
 	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1)); \
 	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1)); \
 	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1)); \
-	ulong my_exc_v_mask = 0ul, my_exc_i_mask = 0ul, my_prb_mask = 0ul; \
-	if ((T.has_exc & 1u) && valid) { \
-		for (uint e = 0; e < P.num_exc; ++e) { \
-			if (excites[e].y == uint(y) && excites[e].z == uint(z)) { \
-				if (excites[e].comp < 3u) my_exc_v_mask |= (1ul << e); \
-				else my_exc_i_mask |= (1ul << e); \
-			} \
-		} \
-	} \
-	if ((T.has_exc & 2u) && own_yz) { \
-		for (uint p = 0; p < P.num_probes; ++p) { \
-			if (probes[p].y == uint(y) && probes[p].z == uint(z)) \
-				my_prb_mask |= (1ul << p); \
-		} \
-	} \
+	WF_INIT_EXC_PRB \
 	constant float* gxv = g_axes; \
 	constant float* gyv = gxv + 3 * P.nx; \
 	constant float* gzv = gyv + 3 * P.ny; \
@@ -672,14 +1008,15 @@ kernel void NAME(device const float* Vin [[buffer(0)]], \
 	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ]; \
 	const WF_Tile T = tiles[tgid.x]; \
 	const uint tz = tid.x, ty = tid.y; \
-	const int z = int(T.z0) + int(tz) - int(K); \
-	const int y = int(T.y0) + int(ty) - int(K); \
+	const int z_load_start = max(0, int(T.z0) - int(K)); \
+	const int y_load_start = max(0, int(T.y0) - int(K)); \
+	const int z = z_load_start + int(tz); \
+	const int y = y_load_start + int(ty); \
 	const int x_core_start = int(T.x0), x_core_end = int(T.x1); \
 	const int x_load_start = max(0, x_core_start - int(K)); \
 	const int x_load_end   = min(int(P.nx), x_core_end + int(K)); \
 	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny)); \
-	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K) \
-	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1)); \
+	const bool own_yz = valid && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1)); \
 	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx; \
 	const uint cy = uint(clamp(y, 0, int(P.ny - 1))); \
 	const uint cz = uint(clamp(z, 0, int(P.nz - 1))); \
@@ -772,31 +1109,8 @@ DEFINE_WF_BRANCHLESS_KERNEL(wf_branchless_k4, 4,
 	float vn0 = cbv.vv0 * v0 + (cbv.m0 * (gxv0 * gyz_v0)) * c0; \
 	float vn1 = cbv.vv1 * v1 + (cbv.m1 * (gxv1 * gyz_v1)) * c1; \
 	float vn2 = cbv.vv2 * v2 + (cbv.m2 * (gxv2 * gyz_v2)) * c2; \
-	if (my_exc_v_mask && xs >= 0 && xs < int(P.nx)) { \
-		uint t_step = P.ts + uint(s); \
-		ulong m = my_exc_v_mask; \
-		while (m) { \
-			uint e = uint(ctz(m)); m &= (m - 1ul); \
-			if (excites[e].x == uint(xs)) { \
-				float dv = wf_eval_excite(excites[e], t_step); \
-				if (excites[e].comp == 0u) vn0 += dv; \
-				else if (excites[e].comp == 1u) vn1 += dv; \
-				else vn2 += dv; \
-			} \
-		} \
-	} \
-	if (my_prb_mask && xs >= x_core_start && xs < x_core_end) { \
-		uint t_step = P.ts + uint(s); \
-		ulong m = my_prb_mask; \
-		while (m) { \
-			uint p = uint(ctz(m)); m &= (m - 1ul); \
-			if (probes[p].x == uint(xs)) { \
-				device float* rec = reinterpret_cast<device float*>(probes[p].records_addr); \
-				float val = (probes[p].comp == 0u) ? vn0 : ((probes[p].comp == 1u) ? vn1 : vn2); \
-				rec[t_step % probes[p].length] = val; \
-			} \
-		} \
-	} \
+	WF_APPLY_EXC_V(s, xs, vn0, vn1, vn2) \
+	WF_APPLY_PRB(s, xs, vn0, vn1, vn2) \
 	float iold0 = ip0, iold1 = ip1, iold2 = ip2; \
 	ip0 = i0; ip1 = i1; ip2 = i2; \
 	float vprev0 = vp0, vprev1 = vp1, vprev2 = vp2; \
@@ -819,19 +1133,7 @@ DEFINE_WF_BRANCHLESS_KERNEL(wf_branchless_k4, 4,
 	} else { \
 		i0 = iold0; i1 = iold1; i2 = iold2; \
 	} \
-	if (my_exc_i_mask && xs - 1 >= 0 && xs - 1 < int(P.nx)) { \
-		uint t_step = P.ts + uint(s); \
-		ulong m = my_exc_i_mask; \
-		while (m) { \
-			uint e = uint(ctz(m)); m &= (m - 1ul); \
-			if (excites[e].x == uint(xs - 1)) { \
-				float di = wf_eval_excite(excites[e], t_step); \
-				if (excites[e].comp == 3u) i0 += di; \
-				else if (excites[e].comp == 4u) i1 += di; \
-				else i2 += di; \
-			} \
-		} \
-	} \
+	WF_APPLY_EXC_I(s, xs, i0, i1, i2) \
 	v0 = vprev0; v1 = vprev1; v2 = vprev2; \
 }
 
@@ -847,8 +1149,8 @@ kernel void NAME(device const float* Vin [[buffer(0)]], \
                  device const ushort* idxI [[buffer(8)]], \
                  device const WF_BranchlessCombo* combosV [[buffer(9)]], \
                  device const WF_BranchlessCombo* combosI [[buffer(10)]], \
-                 constant WF_Excite* excites [[buffer(11)]], \
-                 constant WF_Probe* probes [[buffer(12)]], \
+                 device const WF_Excite* excites [[buffer(11)]], \
+                 device const WF_Probe* probes [[buffer(12)]], \
                  uint3 tgid [[threadgroup_position_in_grid]], \
                  uint3 tid [[thread_position_in_threadgroup]]) \
 { \
@@ -856,14 +1158,15 @@ kernel void NAME(device const float* Vin [[buffer(0)]], \
 	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ]; \
 	const WF_Tile T = tiles[tgid.x]; \
 	const uint tz = tid.x, ty = tid.y; \
-	const int z = int(T.z0) + int(tz) - int(K); \
-	const int y = int(T.y0) + int(ty) - int(K); \
+	const int z_load_start = max(0, int(T.z0) - int(K)); \
+	const int y_load_start = max(0, int(T.y0) - int(K)); \
+	const int z = z_load_start + int(tz); \
+	const int y = y_load_start + int(ty); \
 	const int x_core_start = int(T.x0), x_core_end = int(T.x1); \
 	const int x_load_start = max(0, x_core_start - int(K)); \
 	const int x_load_end   = min(int(P.nx), x_core_end + int(K)); \
 	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny)); \
-	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K) \
-	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1)); \
+	const bool own_yz = valid && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1)); \
 	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx; \
 	const uint cy = uint(clamp(y, 0, int(P.ny - 1))); \
 	const uint cz = uint(clamp(z, 0, int(P.nz - 1))); \
@@ -871,21 +1174,7 @@ kernel void NAME(device const float* Vin [[buffer(0)]], \
 	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1)); \
 	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1)); \
 	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1)); \
-	ulong my_exc_v_mask = 0ul, my_exc_i_mask = 0ul, my_prb_mask = 0ul; \
-	if ((T.has_exc & 1u) && valid) { \
-		for (uint e = 0; e < P.num_exc; ++e) { \
-			if (excites[e].y == uint(y) && excites[e].z == uint(z)) { \
-				if (excites[e].comp < 3u) my_exc_v_mask |= (1ul << e); \
-				else my_exc_i_mask |= (1ul << e); \
-			} \
-		} \
-	} \
-	if ((T.has_exc & 2u) && own_yz) { \
-		for (uint p = 0; p < P.num_probes; ++p) { \
-			if (probes[p].y == uint(y) && probes[p].z == uint(z)) \
-				my_prb_mask |= (1ul << p); \
-		} \
-	} \
+	WF_INIT_EXC_PRB \
 	constant float* gxv = g_axes; \
 	constant float* gyv = gxv + 3 * P.nx; \
 	constant float* gzv = gyv + 3 * P.ny; \
@@ -950,541 +1239,45 @@ DEFINE_WF_BRANCHLESS_EXC_KERNEL(wf_branchless_exc_k4, 4,
 	WF_STAGE_BRANCHLESS_EXC(3, vp0_3, vp1_3, vp2_3, ip0_3, ip1_3, ip2_3, pk3, pk4, gxv[cx3], gxv[P.nx+cx3], gxv[2*P.nx+cx3], gxi[cx4], gxi[P.nx+cx4], gxi[2*P.nx+cx4])
 )
 
-// Tier 2: Disjoint Stateful UPML Wavefront (K=2, 3) - ZERO micro-bricks, ZERO full-grid copies!
-// Handles CM_LOSSLESS, CM_LOSSY, CM_ZERO, CM_SKIP, CM_UPML, CM_UPML_PROFILE + inline bitmask excites/probes.
-inline float wf_upml_comp(device const CM_Combo& cb, constant CM_Field& F, int n, uint line, uint z,
-                          float x_val, float curl, thread float& fl)
+// Inline point excitation & probe micro-kernels for concurrent anti-diagonal SLC-parallelogram UPML execution
+struct WF_SlcPointParams
 {
-	const uchar cls = cb.cls[n];
-	if (cls == CM_SKIP) return x_val;
-	if (cls == CM_ZERO) return 0.0f;
-	const float a = cb.m[n] * F.gxy[n][line];
-	const float gf = F.gz[n][z];
-	if (cls == CM_LOSSLESS) return x_val + a * gf * curl;
-	if (cls == CM_LOSSY) return cb.vv[n] * x_val + a * gf * curl;
-	const CM_Comp c = cb.c[n];
-	if (cls == CM_UPML) {
-		const float Fn = cb.vv[n] * fl + a * gf * curl;
-		const float out = c.uvv * x_val - c.ufo * fl + c.ufn * Fn;
-		fl = Fn;
-		return out;
-	}
-	const int p = c.p0 + int(z);
-	const float Fn = F.profile[1][p] * fl + a * F.profile[0][p] * gf * curl;
-	const float out = F.profile[2][p] * x_val - F.profile[3][p] * fl + F.profile[4][p] * Fn;
-	fl = Fn;
-	return out;
-}
+	uint nx, ny, nz, ts;
+	uint x0, x1, y0, y1;
+	uint count, compBase;
+};
 
-#define WF_STAGE_UPML(s, vp0, vp1, vp2, ip0, ip1, ip2, svp0, svp1, svp2, sip0, sip1, sip2, pkV, pkI) \
-{ \
-	int xs = x - s; \
-	shI0[ty][tz] = i0; shI2[ty][tz] = i2; \
-	threadgroup_barrier(mem_flags::mem_threadgroup); \
-	float ix_ym1 = can_ym1 ? shI0[ty - 1][tz] : i0; \
-	float iz_ym1 = can_ym1 ? shI2[ty - 1][tz] : i2; \
-	float ix_zm1 = simd_shuffle_up(i0, 1); \
-	float iy_zm1 = simd_shuffle_up(i1, 1); \
-	if (!can_zm1) { ix_zm1 = i0; iy_zm1 = i1; } \
-	float iy_xm1 = (xs > 0) ? ip1 : i1; \
-	float iz_xm1 = (xs > 0) ? ip2 : i2; \
-	float c0 = ((i2 - iz_ym1) - i1) + iy_zm1; \
-	float c1 = ((i0 - ix_zm1) - i2) + iz_xm1; \
-	float c2 = ((i1 - iy_xm1) - i0) + ix_ym1; \
-	float vn0 = v0, vn1 = v1, vn2 = v2; \
-	if (xs >= 0 && xs < int(P.nx) && valid) { \
-		uint lineV = uint(xs) * P.ny + cy; \
-		device const CM_Combo& cbv = FV.combos[pkV & 0xFFFFu]; \
-		if (cbv.state & CM_LOSSLESS3) { \
-			vn0 = v0 + (cbv.m[0] * FV.gxy[0][lineV]) * gzv0 * c0; \
-			vn1 = v1 + (cbv.m[1] * FV.gxy[1][lineV]) * gzv1 * c1; \
-			vn2 = v2 + (cbv.m[2] * FV.gxy[2][lineV]) * gzv2 * c2; \
-		} else { \
-			vn0 = wf_upml_comp(cbv, FV, 0, lineV, cz, v0, c0, sv0); \
-			vn1 = wf_upml_comp(cbv, FV, 1, lineV, cz, v1, c1, sv1); \
-			vn2 = wf_upml_comp(cbv, FV, 2, lineV, cz, v2, c2, sv2); \
-		} \
-		if (my_exc_v_mask) { \
-			uint t_step = P.ts + uint(s); \
-			ulong m = my_exc_v_mask; \
-			while (m) { \
-				uint e = uint(ctz(m)); m &= (m - 1ul); \
-				if (excites[e].x == uint(xs)) { \
-					float dv = wf_eval_excite(excites[e], t_step); \
-					if (excites[e].comp == 0u) vn0 += dv; \
-					else if (excites[e].comp == 1u) vn1 += dv; \
-					else vn2 += dv; \
-				} \
-			} \
-		} \
-		if (my_prb_mask && xs >= x_core_start && xs < x_core_end) { \
-			uint t_step = P.ts + uint(s); \
-			ulong m = my_prb_mask; \
-			while (m) { \
-				uint p = uint(ctz(m)); m &= (m - 1ul); \
-				if (probes[p].x == uint(xs)) { \
-					device float* rec = reinterpret_cast<device float*>(probes[p].records_addr); \
-					float val = (probes[p].comp == 0u) ? vn0 : ((probes[p].comp == 1u) ? vn1 : vn2); \
-					rec[t_step % probes[p].length] = val; \
-				} \
-			} \
-		} \
-	} \
-	float iold0 = ip0, iold1 = ip1, iold2 = ip2; \
-	ip0 = i0; ip1 = i1; ip2 = i2; \
-	float siold0 = sip0, siold1 = sip1, siold2 = sip2; \
-	sip0 = si0; sip1 = si1; sip2 = si2; \
-	float vprev0 = vp0, vprev1 = vp1, vprev2 = vp2; \
-	vp0 = vn0; vp1 = vn1; vp2 = vn2; \
-	float svprev0 = svp0, svprev1 = svp1, svprev2 = svp2; \
-	svp0 = sv0; svp1 = sv1; svp2 = sv2; \
-	shV0[ty][tz] = vprev0; shV2[ty][tz] = vprev2; \
-	threadgroup_barrier(mem_flags::mem_threadgroup); \
-	float vx_yp1 = can_yp1 ? shV0[ty + 1][tz] : vprev0; \
-	float vz_yp1 = can_yp1 ? shV2[ty + 1][tz] : vprev2; \
-	float vx_zp1 = simd_shuffle_down(vprev0, 1); \
-	float vy_zp1 = simd_shuffle_down(vprev1, 1); \
-	if (!can_zp1) { vx_zp1 = vprev0; vy_zp1 = vprev1; } \
-	if (xs - 1 >= 0 && xs - 1 < int(P.nx - 1) && y_ltN && z_ltN && valid) { \
-		float d0 = ((vprev2 - vz_yp1) - vprev1) + vy_zp1; \
-		float d1 = ((vprev0 - vx_zp1) - vprev2) + vn2; \
-		float d2 = ((vprev1 - vn1)    - vprev0) + vx_yp1; \
-		uint lineI = uint(xs - 1) * P.ny + cy; \
-		device const CM_Combo& cbi = FI.combos[pkI >> 16]; \
-		if (cbi.state & CM_LOSSLESS3) { \
-			i0 = iold0 + (cbi.m[0] * FI.gxy[0][lineI]) * gzi0 * d0; \
-			i1 = iold1 + (cbi.m[1] * FI.gxy[1][lineI]) * gzi1 * d1; \
-			i2 = iold2 + (cbi.m[2] * FI.gxy[2][lineI]) * gzi2 * d2; \
-		} else { \
-			i0 = wf_upml_comp(cbi, FI, 0, lineI, cz, iold0, d0, siold0); \
-			i1 = wf_upml_comp(cbi, FI, 1, lineI, cz, iold1, d1, siold1); \
-			i2 = wf_upml_comp(cbi, FI, 2, lineI, cz, iold2, d2, siold2); \
-		} \
-	} else { \
-		i0 = iold0; i1 = iold1; i2 = iold2; \
-	} \
-	if (my_exc_i_mask && xs - 1 >= 0 && xs - 1 < int(P.nx)) { \
-		uint t_step = P.ts + uint(s); \
-		ulong m = my_exc_i_mask; \
-		while (m) { \
-			uint e = uint(ctz(m)); m &= (m - 1ul); \
-			if (excites[e].x == uint(xs - 1)) { \
-				float di = wf_eval_excite(excites[e], t_step); \
-				if (excites[e].comp == 3u) i0 += di; \
-				else if (excites[e].comp == 4u) i1 += di; \
-				else i2 += di; \
-			} \
-		} \
-	} \
-	v0 = vprev0; v1 = vprev1; v2 = vprev2; \
-	sv0 = svprev0; sv1 = svprev1; sv2 = svprev2; \
-	si0 = siold0; si1 = siold1; si2 = siold2; \
-}
-
-#define DEFINE_WF_UPML_KERNEL(NAME, KVAL, PKOUT, STAGES_CODE) \
-kernel void NAME(device const float* Vin [[buffer(0)]], \
-                 device const float* Iin [[buffer(1)]], \
-                 device float* Vout [[buffer(2)]], \
-                 device float* Iout [[buffer(3)]], \
-                 constant WF_Params& P [[buffer(4)]], \
-                 device const WF_Tile* tiles [[buffer(5)]], \
-                 device const ushort* idxV [[buffer(6)]], \
-                 device const ushort* idxI [[buffer(7)]], \
-                 constant CM_Field& FV [[buffer(8)]], \
-                 constant CM_Field& FI [[buffer(9)]], \
-                 device const float* stateV_in [[buffer(10)]], \
-                 device const float* stateI_in [[buffer(11)]], \
-                 device float* stateV_out [[buffer(12)]], \
-                 device float* stateI_out [[buffer(13)]], \
-                 constant WF_Excite* excites [[buffer(14)]], \
-                 constant WF_Probe* probes [[buffer(15)]], \
-                 uint3 tgid [[threadgroup_position_in_grid]], \
-                 uint3 tid [[thread_position_in_threadgroup]]) \
-{ \
-	constexpr uint TZ = 32, TY = 32, K = KVAL; \
-	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ]; \
-	const WF_Tile T = tiles[tgid.x]; \
-	const uint tz = tid.x, ty = tid.y; \
-	const int z = int(T.z0) + int(tz) - int(K); \
-	const int y = int(T.y0) + int(ty) - int(K); \
-	const int x_core_start = int(T.x0), x_core_end = int(T.x1); \
-	const int x_load_start = max(0, x_core_start - int(K)); \
-	const int x_load_end   = min(int(P.nx), x_core_end + int(K)); \
-	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny)); \
-	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K) \
-	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1)); \
-	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx; \
-	const uint cy = uint(clamp(y, 0, int(P.ny - 1))); \
-	const uint cz = uint(clamp(z, 0, int(P.nz - 1))); \
-	const uint base_yz = cy * sy + cz; \
-	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1)); \
-	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1)); \
-	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1)); \
-	const float gzv0 = FV.gz[0][cz], gzv1 = FV.gz[1][cz], gzv2 = FV.gz[2][cz]; \
-	const float gzi0 = FI.gz[0][cz], gzi1 = FI.gz[1][cz], gzi2 = FI.gz[2][cz]; \
-	ulong my_exc_v_mask = 0ul, my_exc_i_mask = 0ul, my_prb_mask = 0ul; \
-	if ((T.has_exc & 1u) && valid) { \
-		for (uint e = 0; e < P.num_exc; ++e) { \
-			if (excites[e].y == uint(y) && excites[e].z == uint(z)) { \
-				if (excites[e].comp < 3u) my_exc_v_mask |= (1ul << e); \
-				else my_exc_i_mask |= (1ul << e); \
-			} \
-		} \
-	} \
-	if ((T.has_exc & 2u) && own_yz) { \
-		for (uint p = 0; p < P.num_probes; ++p) { \
-			if (probes[p].y == uint(y) && probes[p].z == uint(z)) \
-				my_prb_mask |= (1ul << p); \
-		} \
-	} \
-	float vp0_0=0, vp1_0=0, vp2_0=0, ip0_0=0, ip1_0=0, ip2_0=0; \
-	float vp0_1=0, vp1_1=0, vp2_1=0, ip0_1=0, ip1_1=0, ip2_1=0; \
-	float vp0_2=0, vp1_2=0, vp2_2=0, ip0_2=0, ip1_2=0, ip2_2=0; \
-	float svp0_0=0, svp1_0=0, svp2_0=0, sip0_0=0, sip1_0=0, sip2_0=0; \
-	float svp0_1=0, svp1_1=0, svp2_1=0, sip0_1=0, sip1_1=0, sip2_1=0; \
-	float svp0_2=0, svp1_2=0, svp2_2=0, sip0_2=0, sip1_2=0, sip2_2=0; \
-	uint pk0 = 0, pk1 = 0, pk2 = 0, pk3 = 0; \
-	for (int x = x_load_start; x < x_load_end + int(K); ++x) { \
-		float v0 = 0, v1 = 0, v2 = 0, i0 = 0, i1 = 0, i2 = 0; \
-		float sv0 = 0, sv1 = 0, sv2 = 0, si0 = 0, si1 = 0, si2 = 0; \
-		pk3 = pk2; pk2 = pk1; pk1 = pk0; \
-		if (x < int(P.nx) && valid) { \
-			uint idx = uint(x) * sx + base_yz; \
-			v0 = Vin[idx]; v1 = Vin[sN + idx]; v2 = Vin[2*sN + idx]; \
-			i0 = Iin[idx]; i1 = Iin[sN + idx]; i2 = Iin[2*sN + idx]; \
-			uint iv = uint(idxV[idx]), ii = uint(idxI[idx]); \
-			pk0 = iv | (ii << 16); \
-			device const CM_Combo& cbv = FV.combos[iv]; \
-			if (cbv.state & CM_STATE) { \
-				uint sl = FV.slot[idx]; ulong ns = FV.numSlots; \
-				if (cbv.cls[0]==CM_UPML || cbv.cls[0]==CM_UPML_PROFILE) sv0 = stateV_in[ulong(cbv.c[0].state)*ns + sl]; \
-				if (cbv.cls[1]==CM_UPML || cbv.cls[1]==CM_UPML_PROFILE) sv1 = stateV_in[ulong(cbv.c[1].state)*ns + sl]; \
-				if (cbv.cls[2]==CM_UPML || cbv.cls[2]==CM_UPML_PROFILE) sv2 = stateV_in[ulong(cbv.c[2].state)*ns + sl]; \
-			} \
-			device const CM_Combo& cbi = FI.combos[ii]; \
-			if (cbi.state & CM_STATE) { \
-				uint sl = FI.slot[idx]; ulong ns = FI.numSlots; \
-				if (cbi.cls[0]==CM_UPML || cbi.cls[0]==CM_UPML_PROFILE) si0 = stateI_in[ulong(cbi.c[0].state)*ns + sl]; \
-				if (cbi.cls[1]==CM_UPML || cbi.cls[1]==CM_UPML_PROFILE) si1 = stateI_in[ulong(cbi.c[1].state)*ns + sl]; \
-				if (cbi.cls[2]==CM_UPML || cbi.cls[2]==CM_UPML_PROFILE) si2 = stateI_in[ulong(cbi.c[2].state)*ns + sl]; \
-			} \
-		} else { \
-			pk0 = 0; \
-		} \
-		(void)vp0_2; (void)vp1_2; (void)vp2_2; (void)ip0_2; (void)ip1_2; (void)ip2_2; \
-		(void)svp0_2; (void)svp1_2; (void)svp2_2; (void)sip0_2; (void)sip1_2; (void)sip2_2; (void)pk3; \
-		STAGES_CODE \
-		int x_out = x - int(K); \
-		if (x_out >= x_core_start && x_out < x_core_end && own_yz) { \
-			uint idx = uint(x_out) * sx + base_yz; \
-			Vout[idx] = v0; Vout[sN + idx] = v1; Vout[2*sN + idx] = v2; \
-			Iout[idx] = i0; Iout[sN + idx] = i1; Iout[2*sN + idx] = i2; \
-			device const CM_Combo& cbv_o = FV.combos[PKOUT & 0xFFFFu]; \
-			if (cbv_o.state & CM_STATE) { \
-				uint sl = FV.slot[idx]; ulong ns = FV.numSlots; \
-				if (cbv_o.cls[0]==CM_UPML || cbv_o.cls[0]==CM_UPML_PROFILE) stateV_out[ulong(cbv_o.c[0].state)*ns + sl] = sv0; \
-				if (cbv_o.cls[1]==CM_UPML || cbv_o.cls[1]==CM_UPML_PROFILE) stateV_out[ulong(cbv_o.c[1].state)*ns + sl] = sv1; \
-				if (cbv_o.cls[2]==CM_UPML || cbv_o.cls[2]==CM_UPML_PROFILE) stateV_out[ulong(cbv_o.c[2].state)*ns + sl] = sv2; \
-			} \
-			device const CM_Combo& cbi_o = FI.combos[PKOUT >> 16]; \
-			if (cbi_o.state & CM_STATE) { \
-				uint sl = FI.slot[idx]; ulong ns = FI.numSlots; \
-				if (cbi_o.cls[0]==CM_UPML || cbi_o.cls[0]==CM_UPML_PROFILE) stateI_out[ulong(cbi_o.c[0].state)*ns + sl] = si0; \
-				if (cbi_o.cls[1]==CM_UPML || cbi_o.cls[1]==CM_UPML_PROFILE) stateI_out[ulong(cbi_o.c[1].state)*ns + sl] = si1; \
-				if (cbi_o.cls[2]==CM_UPML || cbi_o.cls[2]==CM_UPML_PROFILE) stateI_out[ulong(cbi_o.c[2].state)*ns + sl] = si2; \
-			} \
-		} \
-	} \
-}
-
-DEFINE_WF_UPML_KERNEL(wf_upml_k2, 2, pk2,
-	WF_STAGE_UPML(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, svp0_0, svp1_0, svp2_0, sip0_0, sip1_0, sip2_0, pk0, pk1)
-	WF_STAGE_UPML(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, svp0_1, svp1_1, svp2_1, sip0_1, sip1_1, sip2_1, pk1, pk2)
-)
-
-DEFINE_WF_UPML_KERNEL(wf_upml_k3, 3, pk3,
-	WF_STAGE_UPML(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, svp0_0, svp1_0, svp2_0, sip0_0, sip1_0, sip2_0, pk0, pk1)
-	WF_STAGE_UPML(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, svp0_1, svp1_1, svp2_1, sip0_1, sip1_1, sip2_1, pk1, pk2)
-	WF_STAGE_UPML(2, vp0_2, vp1_2, vp2_2, ip0_2, ip1_2, ip2_2, svp0_2, svp1_2, svp2_2, sip0_2, sip1_2, sip2_2, pk2, pk3)
-)
-
-// Tier 3: Disjoint General Stateful Dispersive + UPML Wavefront (K=2, up to 6 state floats on V, 3 on I)
-inline float wf_disp_comp(device const CM_Combo& cb, constant CM_Field& F, int n, uint line, uint z,
-                          float x_val, float curl, thread float* sv)
+kernel void wf_slc_exc(device float* F [[buffer(0)]],
+                       device const WF_Excite* excites [[buffer(1)]],
+                       constant WF_SlcPointParams& P [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]])
 {
-	const uchar cls = cb.cls[n];
-	if (cls == CM_SKIP) return x_val;
-	if (cls == CM_ZERO) return 0.0f;
-	const float a = cb.m[n] * F.gxy[n][line];
-	const float gf = F.gz[n][z];
-	if (cls == CM_LOSSLESS) return x_val + a * gf * curl;
-	if (cls == CM_LOSSY) return cb.vv[n] * x_val + a * gf * curl;
-	const CM_Comp c = cb.c[n];
-	if (cls == CM_UPML) {
-		const float fl = sv[c.state];
-		const float Fn = cb.vv[n] * fl + a * gf * curl;
-		sv[c.state] = Fn;
-		return c.uvv * x_val - c.ufo * fl + c.ufn * Fn;
-	}
-	if (cls == CM_UPML_PROFILE) {
-		const int p = c.p0 + int(z);
-		const float fl = sv[c.state];
-		const float Fn = F.profile[1][p] * fl + a * F.profile[0][p] * gf * curl;
-		sv[c.state] = Fn;
-		return F.profile[2][p] * x_val - F.profile[3][p] * fl + F.profile[4][p] * Fn;
-	}
-	// CM_DISP: bit-exact to cm_apply_component()
-	device const CM_Pole* P = F.poles + c.p0;
-	device const CM_Pole* D = P + c.nl;
-	uint j = c.state;
-	float X0 = x_val;
-	for (uint p = 0; p < c.nl; ++p) {
-		uint oJ = j++;
-		if (P[p].k_lor != 0.0f) {
-			uint oL = j++;
-			float l = sv[oL] + P[p].k_lor * sv[oJ];
-			float jn = sv[oJ] * P[p].k_int + P[p].k_ext * (X0 - l);
-			sv[oL] = l;
-			sv[oJ] = jn;
-		} else {
-			sv[oJ] = sv[oJ] * P[p].k_int + P[p].k_ext * X0;
+	if (gid > 0u) return;
+	const uint sx = P.ny * P.nz, sN = P.nx * sx;
+	for (uint e = 0; e < P.count; ++e)
+	{
+		device const WF_Excite& ex = excites[e];
+		if (ex.x >= P.x0 && ex.x < P.x1 && ex.y >= P.y0 && ex.y < P.y1)
+		{
+			const uint c = ex.comp - P.compBase;
+			const uint idx = (ex.x * P.ny + ex.y) * P.nz + ex.z;
+			F[c * sN + idx] += wf_eval_excite(ex, P.ts);
 		}
 	}
-	const uint jd = j;
-	float pre = 0.0f;
-	for (uint p = 0; p < c.nd; ++p) {
-		float w = D[p].k_int * sv[jd + p] + D[p].k_ext * X0;
-		pre += w - sv[jd + p];
-		sv[jd + p] = w;
-	}
-	X0 = cb.vv[n] * X0 + a * gf * curl;
-	if (c.nd > 0) {
-		X0 = X0 - pre;
-		X0 = X0 - c.share * X0;
-		for (uint p = 0; p < c.nd; ++p)
-			sv[jd + p] += D[p].k_ext * X0;
-	}
-	j = c.state;
-	for (uint p = 0; p < c.nl; ++p) {
-		X0 -= sv[j];
-		j += (P[p].k_lor != 0.0f) ? 2u : 1u;
-	}
-	return X0;
 }
 
-#define WF_STAGE_DISP(s, vp0, vp1, vp2, ip0, ip1, ip2, svp, sip0, sip1, sip2, pkV, pkI) \
-{ \
-	int xs = x - s; \
-	shI0[ty][tz] = i0; shI2[ty][tz] = i2; \
-	threadgroup_barrier(mem_flags::mem_threadgroup); \
-	float ix_ym1 = can_ym1 ? shI0[ty - 1][tz] : i0; \
-	float iz_ym1 = can_ym1 ? shI2[ty - 1][tz] : i2; \
-	float ix_zm1 = simd_shuffle_up(i0, 1); \
-	float iy_zm1 = simd_shuffle_up(i1, 1); \
-	if (!can_zm1) { ix_zm1 = i0; iy_zm1 = i1; } \
-	float iy_xm1 = (xs > 0) ? ip1 : i1; \
-	float iz_xm1 = (xs > 0) ? ip2 : i2; \
-	float c0 = ((i2 - iz_ym1) - i1) + iy_zm1; \
-	float c1 = ((i0 - ix_zm1) - i2) + iz_xm1; \
-	float c2 = ((i1 - iy_xm1) - i0) + ix_ym1; \
-	float vn0 = v0, vn1 = v1, vn2 = v2; \
-	if (xs >= 0 && xs < int(P.nx) && valid) { \
-		uint lineV = uint(xs) * P.ny + cy; \
-		device const CM_Combo& cbv = FV.combos[pkV & 0xFFFFu]; \
-		if (cbv.state & CM_LOSSLESS3) { \
-			vn0 = v0 + (cbv.m[0] * FV.gxy[0][lineV]) * gzv0 * c0; \
-			vn1 = v1 + (cbv.m[1] * FV.gxy[1][lineV]) * gzv1 * c1; \
-			vn2 = v2 + (cbv.m[2] * FV.gxy[2][lineV]) * gzv2 * c2; \
-		} else { \
-			vn0 = wf_disp_comp(cbv, FV, 0, lineV, cz, v0, c0, sv); \
-			vn1 = wf_disp_comp(cbv, FV, 1, lineV, cz, v1, c1, sv); \
-			vn2 = wf_disp_comp(cbv, FV, 2, lineV, cz, v2, c2, sv); \
-		} \
-		if (my_exc_v_mask) { \
-			uint t_step = P.ts + uint(s); \
-			ulong m = my_exc_v_mask; \
-			while (m) { \
-				uint e = uint(ctz(m)); m &= (m - 1ul); \
-				if (excites[e].x == uint(xs)) { \
-					float dv = wf_eval_excite(excites[e], t_step); \
-					if (excites[e].comp == 0u) vn0 += dv; \
-					else if (excites[e].comp == 1u) vn1 += dv; \
-					else vn2 += dv; \
-				} \
-			} \
-		} \
-		if (my_prb_mask && xs >= x_core_start && xs < x_core_end) { \
-			uint t_step = P.ts + uint(s); \
-			ulong m = my_prb_mask; \
-			while (m) { \
-				uint p = uint(ctz(m)); m &= (m - 1ul); \
-				if (probes[p].x == uint(xs)) { \
-					device float* rec = reinterpret_cast<device float*>(probes[p].records_addr); \
-					float val = (probes[p].comp == 0u) ? vn0 : ((probes[p].comp == 1u) ? vn1 : vn2); \
-					rec[t_step % probes[p].length] = val; \
-				} \
-			} \
-		} \
-	} \
-	float iold0 = ip0, iold1 = ip1, iold2 = ip2; \
-	ip0 = i0; ip1 = i1; ip2 = i2; \
-	float siold0 = sip0, siold1 = sip1, siold2 = sip2; \
-	sip0 = si0; sip1 = si1; sip2 = si2; \
-	float vprev0 = vp0, vprev1 = vp1, vprev2 = vp2; \
-	vp0 = vn0; vp1 = vn1; vp2 = vn2; \
-	float svprev[6]; \
-	for (uint j = 0; j < 6u; ++j) { svprev[j] = svp[j]; svp[j] = sv[j]; } \
-	shV0[ty][tz] = vprev0; shV2[ty][tz] = vprev2; \
-	threadgroup_barrier(mem_flags::mem_threadgroup); \
-	float vx_yp1 = can_yp1 ? shV0[ty + 1][tz] : vprev0; \
-	float vz_yp1 = can_yp1 ? shV2[ty + 1][tz] : vprev2; \
-	float vx_zp1 = simd_shuffle_down(vprev0, 1); \
-	float vy_zp1 = simd_shuffle_down(vprev1, 1); \
-	if (!can_zp1) { vx_zp1 = vprev0; vy_zp1 = vprev1; } \
-	if (xs - 1 >= 0 && xs - 1 < int(P.nx - 1) && y_ltN && z_ltN && valid) { \
-		float d0 = ((vprev2 - vz_yp1) - vprev1) + vy_zp1; \
-		float d1 = ((vprev0 - vx_zp1) - vprev2) + vn2; \
-		float d2 = ((vprev1 - vn1)    - vprev0) + vx_yp1; \
-		uint lineI = uint(xs - 1) * P.ny + cy; \
-		device const CM_Combo& cbi = FI.combos[pkI >> 16]; \
-		if (cbi.state & CM_LOSSLESS3) { \
-			i0 = iold0 + (cbi.m[0] * FI.gxy[0][lineI]) * gzi0 * d0; \
-			i1 = iold1 + (cbi.m[1] * FI.gxy[1][lineI]) * gzi1 * d1; \
-			i2 = iold2 + (cbi.m[2] * FI.gxy[2][lineI]) * gzi2 * d2; \
-		} else { \
-			i0 = wf_upml_comp(cbi, FI, 0, lineI, cz, iold0, d0, siold0); \
-			i1 = wf_upml_comp(cbi, FI, 1, lineI, cz, iold1, d1, siold1); \
-			i2 = wf_upml_comp(cbi, FI, 2, lineI, cz, iold2, d2, siold2); \
-		} \
-	} else { \
-		i0 = iold0; i1 = iold1; i2 = iold2; \
-	} \
-	if (my_exc_i_mask && xs - 1 >= 0 && xs - 1 < int(P.nx)) { \
-		uint t_step = P.ts + uint(s); \
-		ulong m = my_exc_i_mask; \
-		while (m) { \
-			uint e = uint(ctz(m)); m &= (m - 1ul); \
-			if (excites[e].x == uint(xs - 1)) { \
-				float di = wf_eval_excite(excites[e], t_step); \
-				if (excites[e].comp == 3u) i0 += di; \
-				else if (excites[e].comp == 4u) i1 += di; \
-				else i2 += di; \
-			} \
-		} \
-	} \
-	v0 = vprev0; v1 = vprev1; v2 = vprev2; \
-	for (uint j = 0; j < 6u; ++j) sv[j] = svprev[j]; \
-	si0 = siold0; si1 = siold1; si2 = siold2; \
-}
-
-kernel void wf_disp_k2(device const float* Vin [[buffer(0)]],
-                       device const float* Iin [[buffer(1)]],
-                       device float* Vout [[buffer(2)]],
-                       device float* Iout [[buffer(3)]],
-                       constant WF_Params& P [[buffer(4)]],
-                       device const WF_Tile* tiles [[buffer(5)]],
-                       device const ushort* idxV [[buffer(6)]],
-                       device const ushort* idxI [[buffer(7)]],
-                       constant CM_Field& FV [[buffer(8)]],
-                       constant CM_Field& FI [[buffer(9)]],
-                       device const float* stateV_in [[buffer(10)]],
-                       device const float* stateI_in [[buffer(11)]],
-                       device float* stateV_out [[buffer(12)]],
-                       device float* stateI_out [[buffer(13)]],
-                       constant WF_Excite* excites [[buffer(14)]],
-                       constant WF_Probe* probes [[buffer(15)]],
-                       constant uint& slotFloatsV [[buffer(16)]],
-                       uint3 tgid [[threadgroup_position_in_grid]],
-                       uint3 tid [[thread_position_in_threadgroup]])
+kernel void wf_slc_prb(device const float* V [[buffer(0)]],
+                       device const WF_Probe* probes [[buffer(1)]],
+                       constant WF_SlcPointParams& P [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]])
 {
-	constexpr uint TZ = 32, TY = 32, K = 2;
-	threadgroup float shI0[TY][TZ], shI2[TY][TZ], shV0[TY][TZ], shV2[TY][TZ];
-	const WF_Tile T = tiles[tgid.x];
-	const uint tz = tid.x, ty = tid.y;
-	const int z = int(T.z0) + int(tz) - int(K);
-	const int y = int(T.y0) + int(ty) - int(K);
-	const int x_core_start = int(T.x0), x_core_end = int(T.x1);
-	const int x_load_start = max(0, x_core_start - int(K));
-	const int x_load_end   = min(int(P.nx), x_core_end + int(K));
-	const bool valid = (z >= 0 && z < int(P.nz) && y >= 0 && y < int(P.ny));
-	const bool own_yz = valid && (tz >= K && tz < TZ - K) && (ty >= K && ty < TY - K)
-	                    && (z >= int(T.z0) && z < int(T.z1)) && (y >= int(T.y0) && y < int(T.y1));
-	const uint sy = P.nz, sx = P.ny * P.nz, sN = P.nx * sx;
-	const uint cy = uint(clamp(y, 0, int(P.ny - 1)));
-	const uint cz = uint(clamp(z, 0, int(P.nz - 1)));
-	const uint base_yz = cy * sy + cz;
-	const bool can_ym1 = (ty > 0 && y > 0), can_yp1 = (ty + 1 < TY && y < int(P.ny - 1));
-	const bool can_zm1 = (tz > 0 && z > 0), can_zp1 = (tz + 1 < TZ && z < int(P.nz - 1));
-	const bool y_ltN = (y < int(P.ny - 1)), z_ltN = (z < int(P.nz - 1));
-	const float gzv0 = FV.gz[0][cz], gzv1 = FV.gz[1][cz], gzv2 = FV.gz[2][cz];
-	const float gzi0 = FI.gz[0][cz], gzi1 = FI.gz[1][cz], gzi2 = FI.gz[2][cz];
-	ulong my_exc_v_mask = 0ul, my_exc_i_mask = 0ul, my_prb_mask = 0ul;
-	if ((T.has_exc & 1u) && valid) {
-		for (uint e = 0; e < P.num_exc; ++e) {
-			if (excites[e].y == uint(y) && excites[e].z == uint(z)) {
-				if (excites[e].comp < 3u) my_exc_v_mask |= (1ul << e);
-				else my_exc_i_mask |= (1ul << e);
-			}
-		}
-	}
-	if ((T.has_exc & 2u) && own_yz) {
-		for (uint p = 0; p < P.num_probes; ++p) {
-			if (probes[p].y == uint(y) && probes[p].z == uint(z))
-				my_prb_mask |= (1ul << p);
-		}
-	}
-	float vp0_0=0, vp1_0=0, vp2_0=0, ip0_0=0, ip1_0=0, ip2_0=0;
-	float vp0_1=0, vp1_1=0, vp2_1=0, ip0_1=0, ip1_1=0, ip2_1=0;
-	float svp0[6] = {0,0,0,0,0,0}, svp1[6] = {0,0,0,0,0,0};
-	float sip0_0=0, sip1_0=0, sip2_0=0, sip0_1=0, sip1_1=0, sip2_1=0;
-	uint pk0 = 0, pk1 = 0, pk2 = 0;
-	for (int x = x_load_start; x < x_load_end + int(K); ++x) {
-		float v0 = 0, v1 = 0, v2 = 0, i0 = 0, i1 = 0, i2 = 0;
-		float sv[6] = {0,0,0,0,0,0};
-		float si0 = 0, si1 = 0, si2 = 0;
-		pk2 = pk1; pk1 = pk0;
-		if (x < int(P.nx) && valid) {
-			uint idx = uint(x) * sx + base_yz;
-			v0 = Vin[idx]; v1 = Vin[sN + idx]; v2 = Vin[2*sN + idx];
-			i0 = Iin[idx]; i1 = Iin[sN + idx]; i2 = Iin[2*sN + idx];
-			uint iv = uint(idxV[idx]), ii = uint(idxI[idx]);
-			pk0 = iv | (ii << 16);
-			device const CM_Combo& cbv = FV.combos[iv];
-			if (cbv.state & CM_STATE) {
-				uint sl = FV.slot[idx]; ulong ns = FV.numSlots;
-				for (uint j = 0; j < slotFloatsV; ++j)
-					sv[j] = stateV_in[ulong(j)*ns + sl];
-			}
-			device const CM_Combo& cbi = FI.combos[ii];
-			if (cbi.state & CM_STATE) {
-				uint sl = FI.slot[idx]; ulong ns = FI.numSlots;
-				if (cbi.cls[0]==CM_UPML || cbi.cls[0]==CM_UPML_PROFILE) si0 = stateI_in[ulong(cbi.c[0].state)*ns + sl];
-				if (cbi.cls[1]==CM_UPML || cbi.cls[1]==CM_UPML_PROFILE) si1 = stateI_in[ulong(cbi.c[1].state)*ns + sl];
-				if (cbi.cls[2]==CM_UPML || cbi.cls[2]==CM_UPML_PROFILE) si2 = stateI_in[ulong(cbi.c[2].state)*ns + sl];
-			}
-		} else {
-			pk0 = 0;
-		}
-		WF_STAGE_DISP(0, vp0_0, vp1_0, vp2_0, ip0_0, ip1_0, ip2_0, svp0, sip0_0, sip1_0, sip2_0, pk0, pk1)
-		WF_STAGE_DISP(1, vp0_1, vp1_1, vp2_1, ip0_1, ip1_1, ip2_1, svp1, sip0_1, sip1_1, sip2_1, pk1, pk2)
-		int x_out = x - int(K);
-		if (x_out >= x_core_start && x_out < x_core_end && own_yz) {
-			uint idx = uint(x_out) * sx + base_yz;
-			Vout[idx] = v0; Vout[sN + idx] = v1; Vout[2*sN + idx] = v2;
-			Iout[idx] = i0; Iout[sN + idx] = i1; Iout[2*sN + idx] = i2;
-			device const CM_Combo& cbv_o = FV.combos[pk2 & 0xFFFFu];
-			if (cbv_o.state & CM_STATE) {
-				uint sl = FV.slot[idx]; ulong ns = FV.numSlots;
-				for (uint j = 0; j < slotFloatsV; ++j)
-					stateV_out[ulong(j)*ns + sl] = sv[j];
-			}
-			device const CM_Combo& cbi_o = FI.combos[pk2 >> 16];
-			if (cbi_o.state & CM_STATE) {
-				uint sl = FI.slot[idx]; ulong ns = FI.numSlots;
-				if (cbi_o.cls[0]==CM_UPML || cbi_o.cls[0]==CM_UPML_PROFILE) stateI_out[ulong(cbi_o.c[0].state)*ns + sl] = si0;
-				if (cbi_o.cls[1]==CM_UPML || cbi_o.cls[1]==CM_UPML_PROFILE) stateI_out[ulong(cbi_o.c[1].state)*ns + sl] = si1;
-				if (cbi_o.cls[2]==CM_UPML || cbi_o.cls[2]==CM_UPML_PROFILE) stateI_out[ulong(cbi_o.c[2].state)*ns + sl] = si2;
-			}
-		}
+	if (gid >= P.count) return;
+	device const WF_Probe& pr = probes[gid];
+	if (pr.x >= P.x0 && pr.x < P.x1 && pr.y >= P.y0 && pr.y < P.y1)
+	{
+		const uint sx = P.ny * P.nz, sN = P.nx * sx;
+		const uint idx = (pr.x * P.ny + pr.y) * P.nz + pr.z;
+		device float* rec = reinterpret_cast<device float*>(pr.records_addr);
+		rec[P.ts % pr.length] = V[pr.comp * sN + idx];
 	}
 }
