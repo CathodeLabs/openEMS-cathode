@@ -88,6 +88,7 @@ struct Engine_BlockedPlan
 	unsigned int k = 0;   //!< the timesteps of a block
 	unsigned int tiles[2] = {0, 0};   //!< the tiles along the split and the mid axis
 	std::vector< std::vector< std::vector<Engine_Step> > > phases;   //!< [phase][thread] its steps
+	std::vector< std::vector< std::vector<Engine_Step> > > pieces;   //!< [phase][piece] independent pieces for dynamic work-stealing
 
 	unsigned int GetNumThreads() const {return phases.empty() ? 0 : phases[0].size();}
 	//! The tiles of \a width lines along an axis of \a N lines: a short last tile is folded into the one before
@@ -122,6 +123,9 @@ struct Engine_BlockedPlan
 	  */
 	static Engine_BlockedPlan Tiles(const unsigned int numLines[3], unsigned int numThreads, int splitAxis, int midAxis,
 	                                unsigned int widthS, unsigned int widthM, unsigned int k);
+	//! Trapezoids along all three axes (S, M, F): up to 8 phases, keeping 3D tiles small enough for L1/L2 cache even on long fast-axis lines
+	static Engine_BlockedPlan Tiles3D(const unsigned int numLines[3], unsigned int numThreads, int splitAxis, int midAxis, int fastAxis,
+	                                  unsigned int widthS, unsigned int widthM, unsigned int widthF, unsigned int k);
 };
 
 //! The blocked plans an engine offers its thread pool (Engine::BuildBlockedPlans())

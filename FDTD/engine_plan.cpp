@@ -135,6 +135,28 @@ double AddSteps(std::vector<Engine_Step>& steps, const unsigned int numLines[3],
 		}
 	return cells;
 }
+
+//! the steps of the product of \a s along \a S, \a m along \a M, and \a f along \a F through the k timesteps of a block
+double AddSteps3D(std::vector<Engine_Step>& steps, const unsigned int numLines[3], int S, int M, int F,
+                  const Piece& s, const Piece& m, const Piece& f, unsigned int k)
+{
+	double cells = 0;
+	for (unsigned int t=0; t<k; ++t)
+		for (int volt=1; volt>=0; --volt)
+		{
+			Engine_Step st;
+			st.volt = volt;
+			st.t = t;
+			s.Range(numLines[S], t, volt, st.box.start[S], st.box.stop[S]);
+			m.Range(numLines[M], t, volt, st.box.start[M], st.box.stop[M]);
+			f.Range(numLines[F], t, volt, st.box.start[F], st.box.stop[F]);
+			if (st.box.Empty())
+				continue;
+			steps.push_back(st);
+			cells += (double)(st.box.stop[0]-st.box.start[0])*(st.box.stop[1]-st.box.start[1])*(st.box.stop[2]-st.box.start[2]);
+		}
+	return cells;
+}
 }
 
 Engine_BlockedPlan Engine_BlockedPlan::Parallelograms(const unsigned int numLines[3], int S, int M,
@@ -196,6 +218,53 @@ Engine_BlockedPlan Engine_BlockedPlan::Tiles(const unsigned int numLines[3], uns
 			done += cells[p];
 		}
 		plan.phases.push_back(threads);
+		plan.pieces.push_back(std::move(pieces));
+	}
+	return plan;
+}
+
+Engine_BlockedPlan Engine_BlockedPlan::Tiles3D(const unsigned int numLines[3], unsigned int numThreads, int S, int M, int F,
+                                               unsigned int widthS, unsigned int widthM, unsigned int widthF, unsigned int k)
+{
+	Engine_BlockedPlan plan;
+	plan.k = k;
+	const std::vector<unsigned int> bS = TileBorders(numLines[S], std::max(widthS, 2*k+1));
+	const std::vector<unsigned int> bM = TileBorders(numLines[M], std::max(widthM, 2*k+1));
+	const std::vector<unsigned int> bF = TileBorders(numLines[F], std::max(widthF, 2*k+1));
+	plan.tiles[0] = bS.size()-1;
+	plan.tiles[1] = bM.size()-1;
+	numThreads = std::max(1u, numThreads);
+	for (int phase=0; phase<8; ++phase)
+	{
+		std::vector< std::vector<Engine_Step> > pieces;
+		std::vector<double> cells;
+		double total = 0;
+		for (const Piece& s : Pieces(bS, (phase&1) ? Piece::WEDGE : Piece::CORE))
+			for (const Piece& m : Pieces(bM, (phase&2) ? Piece::WEDGE : Piece::CORE))
+				for (const Piece& f : Pieces(bF, (phase&4) ? Piece::WEDGE : Piece::CORE))
+				{
+					std::vector<Engine_Step> steps;
+					const double n = AddSteps3D(steps, numLines, S, M, F, s, m, f, k);
+					if (steps.empty())
+						continue;
+					pieces.push_back(std::move(steps));
+					cells.push_back(n);
+					total += n;
+				}
+		if (pieces.empty())
+			continue;
+		std::vector< std::vector<Engine_Step> > threads(numThreads);
+		double done = 0;
+		unsigned int th = 0;
+		for (size_t p=0; p<pieces.size(); ++p)
+		{
+			while ((th+1<numThreads) && (done + cells[p]/2 > total*(th+1)/numThreads))
+				++th;
+			threads[th].insert(threads[th].end(), pieces[p].begin(), pieces[p].end());
+			done += cells[p];
+		}
+		plan.phases.push_back(std::move(threads));
+		plan.pieces.push_back(std::move(pieces));
 	}
 	return plan;
 }

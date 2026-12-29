@@ -196,6 +196,7 @@ protected:
 	boost::barrier* m_startBarrier;
 	boost::barrier* m_stopBarrier;
 	Engine_SpinBarrier* m_IterateBarrier;
+	std::atomic<size_t> m_PhaseCursor[16];   //!< dynamic work-stealing piece cursors (ring of 16 slots)
 	volatile unsigned int m_iterTS;
 	volatile bool m_stopThreads;
 	unsigned int m_numThreads;       //!< number of worker threads

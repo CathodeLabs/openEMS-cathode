@@ -67,6 +67,7 @@ void Engine_ThreadPool_Worker::operator()()
 			// the rest as single flat steps; every thread finds the same lengths
 			unsigned int ts = m_pool->m_Eng->numTS;
 			unsigned int left = m_pool->m_iterTS;
+			unsigned int phaseSeq = 0;
 			while (left>0)
 			{
 				const unsigned int k = m_pool->BlockLength(ts, left);
@@ -74,11 +75,33 @@ void Engine_ThreadPool_Worker::operator()()
 				{
 					const std::vector<Engine_BlockedPlan>& plans = m_pool->BlockedPlans();
 					const Engine_BlockedPlan& plan = plans[plans.front().k - k];
-					for (const auto& phase : plan.phases)
+					const bool useSteal = !plan.pieces.empty() && (plan.pieces.size()==plan.phases.size());
+					for (size_t p=0; p<plan.phases.size(); ++p)
 					{
-						if (m_threadID<phase.size())
-							for (const Engine_Step& step : phase[m_threadID])
-								m_pool->BlockedStep(step, ts + step.t);
+						if (useSteal)
+						{
+							const auto& phasePieces = plan.pieces[p];
+							const size_t nPieces = phasePieces.size();
+							std::atomic<size_t>& cursor = m_pool->m_PhaseCursor[phaseSeq & 15u];
+							for (;;)
+							{
+								const size_t idx = cursor.fetch_add(1, std::memory_order_relaxed);
+								if (idx >= nPieces)
+									break;
+								for (const Engine_Step& step : phasePieces[idx])
+									m_pool->BlockedStep(step, ts + step.t);
+							}
+							if (m_threadID == 0)
+								m_pool->m_PhaseCursor[(phaseSeq + 8u) & 15u].store(0, std::memory_order_relaxed);
+							++phaseSeq;
+						}
+						else
+						{
+							const auto& phase = plan.phases[p];
+							if (m_threadID<phase.size())
+								for (const Engine_Step& step : phase[m_threadID])
+									m_pool->BlockedStep(step, ts + step.t);
+						}
 						m_pool->m_IterateBarrier->wait();
 					}
 					if (m_threadID == 0)
@@ -437,6 +460,8 @@ void Engine_ThreadPool::ChangeNumThreads(unsigned int numThreads)
 	delete m_IterateBarrier;
 	// make sure all threads are waiting
 	m_IterateBarrier = new Engine_SpinBarrier(m_numThreads); // numThread workers
+	for (unsigned int i=0; i<16; ++i)
+		m_PhaseCursor[i].store(0, std::memory_order_relaxed);
 
 	delete m_startBarrier;
 	m_startBarrier = new boost::barrier(m_numThreads+1); // numThread workers + 1 controller
@@ -484,6 +509,8 @@ void Engine_ThreadPool::IterateTS(unsigned int iterTS)
 		iterTS -= n;
 
 		const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+		for (unsigned int i=0; i<16; ++i)
+			m_PhaseCursor[i].store(0, std::memory_order_relaxed);
 		m_iterTS = n;
 		m_startBarrier->wait(); // start the threads
 		m_stopBarrier->wait(); // wait for the threads to finish <n> time steps

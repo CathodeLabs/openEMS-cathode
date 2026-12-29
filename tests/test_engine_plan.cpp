@@ -223,6 +223,28 @@ int main()
 					}
 			}
 
+	// 3D tiles along all three axes (S, M, F): up to 8 phases, causal order & zero races
+	const unsigned int t3sizes[][3] = {{23, 17, 25}, {16, 15, 19}, {11, 21, 13}};
+	const unsigned int k3ww[][4] = {{2, 5, 5, 7}, {3, 7, 9, 7}, {2, 7, 7, 11}, {4, 9, 9, 9}};
+	for (const auto& numLines : t3sizes)
+		for (int F=0; F<3; ++F)
+		{
+			const int S = (F+1)%3, M = (F+2)%3;
+			for (const auto& p : k3ww)
+				for (unsigned int threads : {1u, 3u, 8u})
+				{
+					std::ostringstream what;
+					what << numLines[0] << "x" << numLines[1] << "x" << numLines[2] << ", tiles3d S=" << "xyz"[S]
+					     << " M=" << "xyz"[M] << " F=" << "xyz"[F] << ", k " << p[0] << ", widths " << p[1] << "x" << p[2] << "x" << p[3]
+					     << ", " << threads << " threads";
+					const Engine_BlockedPlan plan = Engine_BlockedPlan::Tiles3D(numLines, threads, S, M, F, p[1], p[2], p[3], p[0]);
+					CHECK(plan.k==p[0], what.str() << ": k " << plan.k);
+					CHECK(plan.phases.size()<=8, what.str() << ": " << plan.phases.size() << " phases");
+					CHECK(plan.pieces.size()==plan.phases.size(), what.str() << ": pieces/phases size mismatch");
+					CheckBlocked(plan, numLines, what.str());
+				}
+		}
+
 	if (fails==0)
 		std::cout << "all Engine_Plan checks passed\n";
 	return fails ? 1 : 0;
