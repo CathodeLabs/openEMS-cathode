@@ -40,6 +40,17 @@ namespace ENGINE_CPU_NAMESPACE
 static inline unsigned int Max(unsigned int a, unsigned int b) {return a>b ? a : b;}
 static inline unsigned int Min(unsigned int a, unsigned int b) {return a<b ? a : b;}
 
+//! Whether the vector loop takes the first line of the fast axis too: the neighbour below it is the line itself
+static inline bool FirstInVector(unsigned int stop)
+{
+#if defined(OPENEMS_CPU_HAS_NEON)
+	return stop>=4;
+#else
+	(void)stop;
+	return false;
+#endif
+}
+
 #ifndef ENGINE_CPU_NOINLINE
 #if defined(__GNUC__)
 #define ENGINE_CPU_NOINLINE __attribute__((noinline))
@@ -302,10 +313,10 @@ static ENGINE_CPU_NOINLINE void UpdateVoltagesFused(unsigned int fk0, unsigned i
 	const float* __restrict I1_d0 = I1 + d0;
 	const float* __restrict I2_d0 = I2 + d0;
 	unsigned int k = fk0;
-	if (k == 0 && k < fk1)
+	if (k == 0 && k < fk1 && !FirstInVector(fk1))
 	{
 		const float i0c = I0[0], i1c = I1[0], i2c = I2[0];
-		const float c0 = i2c - I2_d1[0];
+		const float c0 = ((i2c - I2_d1[0]) - i1c) + i1c;   // rounds like the other lines
 		const float c1 = -i2c + I2_d0[0];
 		const float c2 = ((i1c - I1_d0[0]) - i0c) + I0_d1[0];
 		const float ag0 = UniformGf ? a0 : (a0 * gf0[0]);
@@ -320,8 +331,8 @@ static ENGINE_CPU_NOINLINE void UpdateVoltagesFused(unsigned int fk0, unsigned i
 	{
 		const float32x4_t va0 = vdupq_n_f32(a0), va1 = vdupq_n_f32(a1), va2 = vdupq_n_f32(a2);
 		const float32x4_t vvv0 = vdupq_n_f32(vv0), vvv1 = vdupq_n_f32(vv1), vvv2 = vdupq_n_f32(vv2);
-		float32x4_t i0_prev = vdupq_n_f32(I0[k - 1]);
-		float32x4_t i1_prev = vdupq_n_f32(I1[k - 1]);
+		float32x4_t i0_prev = vdupq_n_f32(I0[k > 0 ? k - 1 : 0]);
+		float32x4_t i1_prev = vdupq_n_f32(I1[k > 0 ? k - 1 : 0]);
 		for (; k + 4 <= fk1; k += 4)
 		{
 			const float32x4_t i0c = vld1q_f32(I0 + k);
@@ -614,7 +625,7 @@ static ENGINE_CPU_NOINLINE void UpdateUpmlFused(unsigned int fk0, unsigned int f
 	};
 	if constexpr (!IsCurr)
 	{
-		if (k == 0 && k < fk1)
+		if (k == 0 && k < fk1 && !FirstInVector(fk1))
 		{
 			scalarOne(0, Y0[0], Y1[0]);
 			k = 1;
@@ -679,8 +690,8 @@ static ENGINE_CPU_NOINLINE void UpdateUpmlFused(unsigned int fk0, unsigned int f
 		};
 		if constexpr (!IsCurr)
 		{
-			float32x4_t y0_prev = vdupq_n_f32(Y0[k - 1]);
-			float32x4_t y1_prev = vdupq_n_f32(Y1[k - 1]);
+			float32x4_t y0_prev = vdupq_n_f32(Y0[k > 0 ? k - 1 : 0]);
+			float32x4_t y1_prev = vdupq_n_f32(Y1[k > 0 ? k - 1 : 0]);
 			for (; k + 4 <= fk1; k += 4)
 			{
 				const float32x4_t y0c = vld1q_f32(Y0 + k);
@@ -776,7 +787,7 @@ static ENGINE_CPU_NOINLINE void UpdateProfFused(unsigned int fk0, unsigned int f
 	};
 	if constexpr (!IsCurr)
 	{
-		if (k == 0 && k < fk1)
+		if (k == 0 && k < fk1 && !FirstInVector(fk1))
 		{
 			scalarOne(0, Y0[0], Y1[0]);
 			k = 1;
@@ -824,8 +835,8 @@ static ENGINE_CPU_NOINLINE void UpdateProfFused(unsigned int fk0, unsigned int f
 		};
 		if constexpr (!IsCurr)
 		{
-			float32x4_t y0_prev = vdupq_n_f32(Y0[k - 1]);
-			float32x4_t y1_prev = vdupq_n_f32(Y1[k - 1]);
+			float32x4_t y0_prev = vdupq_n_f32(Y0[k > 0 ? k - 1 : 0]);
+			float32x4_t y1_prev = vdupq_n_f32(Y1[k > 0 ? k - 1 : 0]);
 			for (; k + 4 <= fk1; k += 4)
 			{
 				const float32x4_t y0c = vld1q_f32(Y0 + k);
@@ -906,7 +917,7 @@ static ENGINE_CPU_NOINLINE void UpdateMixedFused(unsigned int fk0, unsigned int 
 	};
 	if constexpr (!IsCurr)
 	{
-		if (k == 0 && k < fk1)
+		if (k == 0 && k < fk1 && !FirstInVector(fk1))
 		{
 			scalarOne(0, Y0[0], Y1[0]);
 			k = 1;
@@ -950,8 +961,8 @@ static ENGINE_CPU_NOINLINE void UpdateMixedFused(unsigned int fk0, unsigned int 
 		};
 		if constexpr (!IsCurr)
 		{
-			float32x4_t y0_prev = vdupq_n_f32(Y0[k - 1]);
-			float32x4_t y1_prev = vdupq_n_f32(Y1[k - 1]);
+			float32x4_t y0_prev = vdupq_n_f32(Y0[k > 0 ? k - 1 : 0]);
+			float32x4_t y1_prev = vdupq_n_f32(Y1[k > 0 ? k - 1 : 0]);
 			for (; k + 4 <= fk1; k += 4)
 			{
 				const float32x4_t y0c = vld1q_f32(Y0 + k);
@@ -1060,7 +1071,7 @@ static ENGINE_CPU_NOINLINE void UpdateVIFused(unsigned int fk0, unsigned int fk1
 		Ip1[kk] = (LossyI ? (vvi1 * ip1) : ip1) + agi1 * ci1;
 		Ip2[kk] = (LossyI ? (vvi2 * ip2) : ip2) + agi2 * ci2;
 	};
-	if (k == 0 && k < fk1)
+	if (k == 0 && k < fk1 && !FirstInVector(fk1))
 	{
 		scalarOne(0, I0[0], I1[0]);
 		k = 1;
@@ -1073,8 +1084,8 @@ static ENGINE_CPU_NOINLINE void UpdateVIFused(unsigned int fk0, unsigned int fk1
 		const float32x4_t vai0 = vdupq_n_f32(ai0), vai1 = vdupq_n_f32(ai1), vai2 = vdupq_n_f32(ai2);
 		const float32x4_t vvvi0 = vdupq_n_f32(vvi0), vvvi1 = vdupq_n_f32(vvi1), vvvi2 = vdupq_n_f32(vvi2);
 
-		float32x4_t i0_prev = vdupq_n_f32(I0[k - 1]);
-		float32x4_t i1_prev = vdupq_n_f32(I1[k - 1]);
+		float32x4_t i0_prev = vdupq_n_f32(I0[k > 0 ? k - 1 : 0]);
+		float32x4_t i1_prev = vdupq_n_f32(I1[k > 0 ? k - 1 : 0]);
 		float32x4_t vp0c = vld1q_f32(Vp0 + k);
 		float32x4_t vp1c = vld1q_f32(Vp1 + k);
 
@@ -1259,7 +1270,7 @@ static ENGINE_CPU_NOINLINE void UpdateVIUpml1Fused(unsigned int fk0, unsigned in
 		if constexpr (FluxComp == 2) { const float fn = vvi2 * Fi[kk] + agi2 * ci2; Ip2[kk] = uvv_i * ip2 - ufo_i * Fi[kk] + ufn_i * fn; Fi[kk] = fn; }
 		else                         { Ip2[kk] = vvi2 * ip2 + agi2 * ci2; }
 	};
-	if (k == 0 && k < fk1)
+	if (k == 0 && k < fk1 && !FirstInVector(fk1))
 	{
 		scalarOne(0, I0[0], I1[0]);
 		k = 1;
@@ -1274,8 +1285,8 @@ static ENGINE_CPU_NOINLINE void UpdateVIUpml1Fused(unsigned int fk0, unsigned in
 		const float32x4_t vvvi0 = vdupq_n_f32(vvi0), vvvi1 = vdupq_n_f32(vvi1), vvvi2 = vdupq_n_f32(vvi2);
 		const float32x4_t vuvv_i = vdupq_n_f32(uvv_i), vufo_i = vdupq_n_f32(ufo_i), vufn_i = vdupq_n_f32(ufn_i);
 
-		float32x4_t i0_prev = vdupq_n_f32(I0[k - 1]);
-		float32x4_t i1_prev = vdupq_n_f32(I1[k - 1]);
+		float32x4_t i0_prev = vdupq_n_f32(I0[k > 0 ? k - 1 : 0]);
+		float32x4_t i1_prev = vdupq_n_f32(I1[k > 0 ? k - 1 : 0]);
 		float32x4_t vp0c = vld1q_f32(Vp0 + k);
 		float32x4_t vp1c = vld1q_f32(Vp1 + k);
 

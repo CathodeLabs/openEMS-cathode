@@ -24,8 +24,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 #if defined(_MSC_VER)
 #include <intrin.h>   // _mm_pause(), __yield()
 #endif
@@ -84,12 +87,6 @@ public:
 		}
 	}
 
-protected:
-	//! the spin, then the yields, in microseconds (the spin measured as 2000 pauses on a Ryzen 7 5800X, ~27 us;
-	//! small models up to 2x). A sleep after 1 ms of yields cost small models up to 16 % (woken after every
-	//! gap between two calls); after 10 ms a wakeup is ~1 % of the wait. Enums, not static members:
-	//! std::chrono takes them by reference
-	enum {SPIN_US = 30, YIELD_US = 10000};
 	//! the CPU's hint for a spin-wait loop: less power, and the core's other thread runs on
 	static void Pause()
 	{
@@ -103,6 +100,13 @@ protected:
 		__yield();
 #endif
 	}
+
+protected:
+	//! the spin, then the yields, in microseconds (the spin measured as 2000 pauses on a Ryzen 7 5800X, ~27 us;
+	//! small models up to 2x). A sleep after 1 ms of yields cost small models up to 16 % (woken after every
+	//! gap between two calls); after 10 ms a wakeup is ~1 % of the wait. Enums, not static members:
+	//! std::chrono takes them by reference
+	enum {SPIN_US = 30, YIELD_US = 10000};
 	const unsigned int m_Count;
 	std::atomic<unsigned int> m_Waiting;
 	std::atomic<unsigned int> m_Generation;
@@ -128,6 +132,9 @@ protected:
   with its own plan, followed by the coupling of the grids, innermost
   first (Engine::SyncSubGridVoltages(), Engine::SyncSubGridCurrents()); after the
   timesteps the grids are filled from their sub-grids (Engine::InterpolateFromSubGrid()).
+
+  If the pieces of the blocked plans allow it (BuildGraph()), consecutive blocks run
+  without the barriers: a piece starts once the pieces it shares cells with are done.
   */
 class Engine_ThreadPool
 {
@@ -172,7 +179,45 @@ protected:
 	int m_Active;
 	bool m_Blocked;   //!< m_Active>=0
 	const std::vector<Engine_BlockedPlan>& BlockedPlans() const {return m_Choice.candidates[m_Active];}
-	void SetActive(int active) {m_Active = active; m_Blocked = (active>=0);}
+	void SetActive(int active);
+
+	//! The pieces of the active candidate and their order, for running blocks without a barrier per phase
+	/*!
+	  Piece p is the same tile in the plans of every k. Two pieces that share cells are neighbours: within a
+	  block they run in the order of their phases, and a piece runs its next block after itself and its
+	  neighbours of later phases. So a piece is never waited for twice at a time, one counter each is enough.
+	  */
+	struct PieceGraph
+	{
+		std::vector< std::vector<const std::vector<Engine_Step>*> > steps;   //!< [plan][piece]
+		std::vector< std::vector<uint32_t> > before, after;   //!< per piece its neighbours of earlier and of later phases
+		bool Empty() const {return steps.empty();}
+	} m_Graph;
+	//! m_Graph from the plans of the active candidate; empty (phases with barriers) if two pieces of a phase share cells
+	void BuildGraph();
+	//! the blocks of the next timesteps from \a ts on, at most \a left, up to a flat step, about equally long; empty: a flat step
+	std::vector<unsigned int> BlockLengths(unsigned int ts, unsigned int left) const;
+	//! set up m_Graph's run of \a numBlocks blocks, by one thread
+	void StartGraph(size_t numBlocks);
+	//! run pieces until all blocks \a blocks from timestep \a ts on are done, by every thread
+	void RunGraph(const std::vector<unsigned int>& blocks, unsigned int ts);
+	void PushPiece(uint32_t piece);
+	bool PopPiece(uint32_t& piece);
+	struct PieceState
+	{
+		std::atomic<uint32_t> waiting{0};   //!< the pieces to finish before its next block
+		uint32_t block = 0;                 //!< its next block
+	};
+	struct QueueSlot
+	{
+		std::atomic<uint64_t> seq{0};   //!< the number of the push that filled it, from 1
+		std::atomic<uint32_t> piece{0};
+	};
+	std::unique_ptr<PieceState[]> m_Pieces;
+	std::unique_ptr<QueueSlot[]> m_Queue;   //!< the pieces ready to run, a ring with a slot per piece
+	alignas(128) std::atomic<uint64_t> m_QueueHead{0};
+	alignas(128) std::atomic<uint64_t> m_QueueTail{0};
+	alignas(128) std::atomic<size_t> m_PiecesLeft{0};
 	//! the trials of the candidates and the flat sweep at the start (Engine_BlockedChoice::trialSeconds)
 	bool m_Trying;
 	int m_Trial;                       //!< -1 the warm-up (the start candidate), then the candidates, then the flat sweep
@@ -192,8 +237,6 @@ protected:
 	void BlockedPiece(const std::vector<Engine_Step>& steps, unsigned int ts);
 	//! throws if \a eng cannot update \a box (Engine::CanUpdateBox())
 	static void CheckPlanBox(const Engine* eng, const Engine_Box& box, bool currents);
-	//! the timesteps of the next block from timestep \a ts on, at most \a left; below 2: a flat step
-	unsigned int BlockLength(unsigned int ts, unsigned int left) const;
 	boost::thread_group* m_thread_group;
 	boost::barrier* m_startBarrier;
 	boost::barrier* m_stopBarrier;

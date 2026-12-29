@@ -743,6 +743,8 @@ bool Engine_CPU::BuildBlockedPlans(unsigned int numThreads, Engine_BlockedChoice
 {
 	std::vector< std::pair<unsigned int, unsigned int> > tiles;   // OPENEMS_CPU_TBLOCK=k:W,k:W,...
 	const bool explicitTile = Engine_TilesFromEnv("OPENEMS_CPU_TBLOCK", tiles);
+	// the seconds per trial: OPENEMS_CPU_TRIAL, default 0.5 with the automatic tiles, none with given ones
+	const double trialSeconds = Engine_NumberFromEnv("OPENEMS_CPU_TRIAL", explicitTile ? 0 : 0.5, true);
 	std::string why;
 	unsigned int k = 0, W = 0;
 	if (explicitTile && tiles.empty())
@@ -823,7 +825,9 @@ bool Engine_CPU::BuildBlockedPlans(unsigned int numThreads, Engine_BlockedChoice
 			--k;
 		if (k<2)
 			why = "the smallest tile is too large for a thread's share of the cache";
-		else if (lines*lineBytes < 1.25*cache)   // measured: blocked at 1.3x the cache 15-20% faster, at 1.1x and below slower
+		// a model in the cache gains no memory traffic, but the blocks need far fewer barriers than the hooks of
+		// a flat step: the trials decide, without them it runs flat
+		else if ((trialSeconds<=0) && (lines*lineBytes < 1.25*cache))
 			why = "the model fits the cache";
 		else
 		{
@@ -861,8 +865,7 @@ bool Engine_CPU::BuildBlockedPlans(unsigned int numThreads, Engine_BlockedChoice
 		}
 		choice.candidates.push_back(plans);
 	};
-	// the seconds per trial: OPENEMS_CPU_TRIAL, default 0.5 with the automatic tiles, none with given ones
-	choice.trialSeconds = Engine_NumberFromEnv("OPENEMS_CPU_TRIAL", explicitTile ? 0 : 0.5, true);
+	choice.trialSeconds = trialSeconds;
 	if (!explicitTile)
 	{
 		// the tile from the estimate, and as candidates the tiles of up to 2 timesteps more and fewer (up to

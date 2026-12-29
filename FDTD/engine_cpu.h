@@ -55,8 +55,8 @@
   of the cache, up to 8 timesteps at a time (Engine_BlockedPlan::Tiles(),
   walked by Engine_ThreadPool), the extensions per step on the box of the
   step (Engine_Extension::SupportsBoxes()). It needs every extension to
-  support boxes, no cylindrical multi-grid, and a model larger than the cache;
-  else the engine runs the flat sweep. The results are the same either way.
+  support boxes and no cylindrical multi-grid; else, or if the trials find it
+  faster, the engine runs the flat sweep. The results are the same either way.
   */
 class Engine_CPU : public Engine
 {
@@ -108,7 +108,8 @@ protected:
 	  the cache, smaller if the threads get fewer than two each; as candidates
 	  those of up to 2 timesteps more and fewer. The thread pool searches them
 	  from the estimate and tries the flat sweep at the start of the run
-	  (OPENEMS_CPU_TRIAL seconds each, default 0.5, 0 none).
+	  (OPENEMS_CPU_TRIAL seconds each, less for one far behind, default 0.5,
+	  0 none: then a model that fits the cache runs flat).
 	  OPENEMS_CPU_TBLOCK=0 keeps the flat sweep, =k:W[,k:W...] sets the
 	  timesteps per block and the tile widths in lines, without trials.
 	  */
