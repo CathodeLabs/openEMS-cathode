@@ -77,6 +77,11 @@ Engine_GPU::~Engine_GPU()
 	Reset();
 }
 
+bool Engine_GPU::NeedsExtension(const Operator_Extension* op_ext) const
+{
+	return !m_InitModel->IsFused(op_ext);
+}
+
 void Engine_GPU::Init()
 {
 	m_DumpPath = 0;
@@ -103,11 +108,11 @@ void Engine_GPU::Init()
 	model.Analyse(true);
 	lap("analysis");
 	// OPENEMS_GPU_FAST_SETUP: the model for the device from the coefficients, without the runs of the CPU engine:
-	// 1 on meshes of uniform line spacing, 2 on graded ones too; the runs where it can not (NoDirectBuild())
+	// 1 on meshes of uniform line spacing, 2 (default) on graded ones too, 0 never; the runs where it can not (NoDirectBuild())
 	std::unique_ptr<const GPU_CellModel> expanded;
 	const char* fastEnv = getenv("OPENEMS_GPU_FAST_SETUP");
-	const std::string fast = fastEnv ? fastEnv : "";
-	if (!fast.empty() && (fast!="0"))
+	const std::string fast = (fastEnv && *fastEnv) ? fastEnv : "2";
+	if (fast!="0")
 	{
 		if ((fast!="1") && (fast!="2"))
 			throw std::invalid_argument("OPENEMS_GPU_FAST_SETUP must be 0, 1 or 2");
@@ -172,8 +177,9 @@ void Engine_GPU::Init()
 	FDTD_FLOAT* volt = m_Backend->GetShared(false);
 	FDTD_FLOAT* curr = m_Backend->GetShared(true);
 	m_SharedMemory = volt && curr;
+	m_InitModel = &model;
 	InitWithFields(m_SharedMemory ? volt : nullptr, m_SharedMemory ? curr : nullptr);
-	model.DropFused(m_Eng_exts);
+	m_InitModel = NULL;
 	model.FreeFused();
 	lap("fields and extensions");
 

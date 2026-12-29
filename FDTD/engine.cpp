@@ -131,6 +131,8 @@ void Engine::InitExtensions()
 	for (size_t n=0; n<Op->GetNumberOfExtentions(); ++n)
 	{
 		Operator_Extension* op_ext = Op->GetExtension(n);
+		if (!NeedsExtension(op_ext))
+			continue;
 		Engine_Extension* eng_ext = op_ext->CreateEngineExtention();
 		if (eng_ext)
 		{

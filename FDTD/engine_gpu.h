@@ -29,6 +29,8 @@
 
 class GPU_Backend;
 class GPU_Extension;
+class GPU_Ext_History;
+class CellModel;
 
 //! FDTD engine running the main updates on a GPU backend
 /*!
@@ -207,6 +209,9 @@ protected:
 	void MarkStale(StaleField& field);
 
 	void ClearGPUExtensions();
+	//! Not the extensions fused into the main updates: some of them allocate as much as the fields
+	virtual bool NeedsExtension(const Operator_Extension* op_ext) const;
+	const CellModel* m_InitModel = NULL;   //!< during Init()
 	//! All lines of the grid: the main updates of a flat timestep
 	Engine_Box Domain() const {return {{0, 0, 0}, {numLines[0], numLines[1], numLines[2]}};}
 	//! The hooks of the device extensions around \a update, the main update of the voltages or \a currents of \a box at timestep \a ts, in the order of Engine

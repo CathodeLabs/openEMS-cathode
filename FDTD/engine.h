@@ -204,6 +204,8 @@ protected:
 	//! Initialize the fields and extensions, borrowing device storage when supplied.
 	void InitWithFields(FDTD_FLOAT* volt, FDTD_FLOAT* curr);
 	virtual void InitExtensions();
+	//! Whether the engine needs its own extension of \a op_ext, called by InitExtensions()
+	virtual bool NeedsExtension(const Operator_Extension* op_ext) const {(void)op_ext; return true;}
 	virtual void ClearExtensions();
 	std::vector<Engine_Extension*> m_Eng_exts;
 
