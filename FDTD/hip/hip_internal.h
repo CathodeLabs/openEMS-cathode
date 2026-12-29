@@ -94,11 +94,12 @@ struct HIP_Context
 };
 
 #ifdef OPENEMS_HIP_AS_CUDA
-//! What the kernels of one field read for the nodes whose components are all LOSSLESS or all UPML, nearly all of most models: a
+//! What the kernels of one field read for the nodes whose components are all stateless or all UPML, nearly all of most models: a
 //! few aligned loads in place of CM_Combo and the slot of each node (see PackModel() in hip_cell_model.hip)
 struct CM_Packed
 {
-	const float4* head;      //!< per combination m[0..2] and the flags (as bits): CM_LOSSLESS3, CMP_UPML3, CMP_PROFILE<<n
+	const float4* head;      //!< per combination m[0..2] and the flags (as bits): CMP_STATELESS, CMP_UPML3, CMP_PROFILE<<n
+	const float4* vv;        //!< per stateless combination the factors of the old values, and a bit (1<<n) for each ZERO component
 	const int4* base;        //!< per combination the entry in coef and coef_m of each UPML component (of z = 0 with a profile)
 	const float4* coef;      //!< vv, uvv, ufo, ufn: the profiles, then the constant ones
 	const float* coef_m;     //!< the factor of m: the profiles, then 1
@@ -107,7 +108,7 @@ struct CM_Packed
 	const uint4* line;       //!< per (x, y): the state slot of z=0, the first z after the gap, the nodes without state in it
 	bool general;            //!< other nodes with state run cm_update_voltages() and cm_update_currents()
 };
-enum {CMP_UPML3 = 4, CMP_PROFILE = 8};
+enum {CMP_STATELESS = 1, CMP_UPML3 = 2, CMP_PROFILE = 4};
 #endif
 
 //! State of one grid

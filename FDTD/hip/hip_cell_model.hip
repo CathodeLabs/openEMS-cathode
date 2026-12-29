@@ -87,13 +87,10 @@ __device__ __forceinline__ float cmp_upml(const float4& c, float a, float gf, fl
 	return c.y*x - c.z*fl + c.w*Fn;
 }
 
-__device__ __forceinline__ float cmp_stateless(uint8_t cls, float vv, float x, float a, float gf, float curl)
+//! ZERO, LOSSLESS (\a vv 1) and LOSSY without a branch: nearly every warp holds a cell at a metal wall; \a mask 0 for ZERO, else all bits
+__device__ __forceinline__ float cmp_stateless(float vv, uint32_t mask, float a, float gf, float curl, float x)
 {
-	if (cls==CM_SKIP)
-		return x;
-	if (cls==CM_ZERO)
-		return 0;
-	return (cls==CM_LOSSLESS) ? x + a*gf*curl : vv*x + a*gf*curl;
+	return __uint_as_float(mask & __float_as_uint(vv*x + a*gf*curl));
 }
 
 //! Update node \a i (line z) of field \a X from its curls, \a line the index of its (x, y)
@@ -103,33 +100,33 @@ __device__ __forceinline__ void cmp_update(float* __restrict__ X, const float4& 
 {
 	const float4 gxy = P.gxy[line], gz = P.gz[z];
 	const float a0 = head.x*gxy.x, a1 = head.y*gxy.y, a2 = head.z*gxy.z;
-	if (flags & CM_LOSSLESS3)
-	{
-		X[i]      += a0*gz.x*c0;
-		X[sN+i]   += a1*gz.y*c1;
-		X[2*sN+i] += a2*gz.z*c2;
-		return;
-	}
-	if (!(flags & CMP_UPML3))
-	{
-		const CM_Combo& cb = F.combos[idx];
-		X[i]      = cmp_stateless(cb.cls[0], cb.vv[0], X[i],      a0, gz.x, c0);
-		X[sN+i]   = cmp_stateless(cb.cls[1], cb.vv[1], X[sN+i],   a1, gz.y, c1);
-		X[2*sN+i] = cmp_stateless(cb.cls[2], cb.vv[2], X[2*sN+i], a2, gz.z, c2);
-		return;
-	}
-	const uint4 ln = P.line[line];
-	const A slot = (A)(ln.x + z - ((z>=ln.y) ? ln.z : 0)), ns = (A)F.numSlots;
-	const int4 base = P.base[idx];
-	const int p0 = base.x + ((flags & CMP_PROFILE) ? (int)z : 0);
-	const int p1 = base.y + ((flags & (CMP_PROFILE<<1)) ? (int)z : 0);
-	const int p2 = base.z + ((flags & (CMP_PROFILE<<2)) ? (int)z : 0);
-	const float4 k0 = P.coef[p0], k1 = P.coef[p1], k2 = P.coef[p2];
-	const float m0 = P.coef_m[p0], m1 = P.coef_m[p1], m2 = P.coef_m[p2];
 	const float x0 = X[i], x1 = X[sN+i], x2 = X[2*sN+i];
-	X[i]      = cmp_upml(k0, a0*m0, gz.x, c0, x0, F.state + slot);
-	X[sN+i]   = cmp_upml(k1, a1*m1, gz.y, c1, x1, F.state + ns + slot);
-	X[2*sN+i] = cmp_upml(k2, a2*m2, gz.z, c2, x2, F.state + 2*ns + slot);
+	float y0, y1, y2;
+	if (flags & CMP_UPML3)
+	{
+		const uint4 ln = P.line[line];
+		const A slot = (A)(ln.x + z - ((z>=ln.y) ? ln.z : 0)), ns = (A)F.numSlots;
+		const int4 base = P.base[idx];
+		const int p0 = base.x + ((flags & CMP_PROFILE) ? (int)z : 0);
+		const int p1 = base.y + ((flags & (CMP_PROFILE<<1)) ? (int)z : 0);
+		const int p2 = base.z + ((flags & (CMP_PROFILE<<2)) ? (int)z : 0);
+		const float4 k0 = P.coef[p0], k1 = P.coef[p1], k2 = P.coef[p2];
+		const float m0 = P.coef_m[p0], m1 = P.coef_m[p1], m2 = P.coef_m[p2];
+		y0 = cmp_upml(k0, a0*m0, gz.x, c0, x0, F.state + slot);
+		y1 = cmp_upml(k1, a1*m1, gz.y, c1, x1, F.state + ns + slot);
+		y2 = cmp_upml(k2, a2*m2, gz.z, c2, x2, F.state + 2*ns + slot);
+	}
+	else
+	{
+		const float4 vv = P.vv[idx];
+		const uint32_t zero = __float_as_uint(vv.w);
+		y0 = cmp_stateless(vv.x, (zero & 1) - 1, a0, gz.x, c0, x0);
+		y1 = cmp_stateless(vv.y, ((zero>>1) & 1) - 1, a1, gz.y, c1, x1);
+		y2 = cmp_stateless(vv.z, ((zero>>2) & 1) - 1, a2, gz.z, c2, x2);
+	}
+	X[i] = y0;
+	X[sN+i] = y1;
+	X[2*sN+i] = y2;
 }
 
 //! As cm_voltages(); \a General: CM_Packed::general
@@ -145,7 +142,7 @@ __global__ void cmp_voltages(float* __restrict__ V, const float* __restrict__ I,
 	const unsigned int idx = index[i];
 	const float4 head = P.head[idx];
 	const uint32_t flags = __float_as_uint(head.w);
-	if (General && !(flags & (CM_LOSSLESS3 | CMP_UPML3)))
+	if (General && !(flags & (CMP_STATELESS | CMP_UPML3)))
 	{
 		cm_update_voltages<Index, A>(V, I, index, F, N.nx, N.ny, N.nz, x, y, z);
 		return;
@@ -170,7 +167,7 @@ __global__ void cmp_currents(float* __restrict__ I, const float* __restrict__ V,
 	const unsigned int idx = index[i];
 	const float4 head = P.head[idx];
 	const uint32_t flags = __float_as_uint(head.w);
-	if (General && !(flags & (CM_LOSSLESS3 | CMP_UPML3)))
+	if (General && !(flags & (CMP_STATELESS | CMP_UPML3)))
 	{
 		cm_update_currents<Index, A>(I, V, index, F, N.nx, N.ny, N.nz, x, y, z);
 		return;
@@ -230,14 +227,19 @@ static bool PackModel(GPU_Backend_HIP::Impl* d, int f, const GPU_CellModel::Fiel
 	CM_Packed& P = d->cm_packed[f];
 	P.general = false;
 	std::map<std::tuple<float, float, float, float>, int> constants;
-	std::vector<float4> head;
+	std::vector<float4> head, vv;
 	std::vector<int4> base;
 	for (const CM_Combo& cb : src.combos)
 	{
-		uint32_t flags = cb.state & CM_LOSSLESS3;
-		bool upml = true;
+		uint32_t flags = 0, zero = 0;
+		bool upml = true, stateless = true;
 		for (int n=0; n<3; ++n)
+		{
+			// the kernels leave out the last lines, the only currents CM_SKIP
+			stateless = stateless && ((cb.cls[n]<=CM_LOSSY) || ((f==1) && (cb.cls[n]==CM_SKIP)));
+			zero |= (uint32_t)(cb.cls[n]==CM_ZERO)<<n;
 			upml = upml && ((cb.cls[n]==CM_UPML) || (cb.cls[n]==CM_UPML_PROFILE)) && (cb.c[n].state==n);
+		}
 		int b[3] = {0, 0, 0};
 		for (int n=0; n<3 && upml; ++n)
 		{
@@ -256,11 +258,14 @@ static bool PackModel(GPU_Backend_HIP::Impl* d, int f, const GPU_CellModel::Fiel
 				coef_m.push_back(1);
 			}
 		}
-		if (!upml && (cb.state & CM_STATE))
+		if (stateless)
+			flags = CMP_STATELESS;
+		if (!upml && !stateless)
 			P.general = true;
-		float bits;
-		memcpy(&bits, &flags, sizeof(bits));
-		head.push_back(make_float4(cb.m[0], cb.m[1], cb.m[2], bits));
+		auto bits = [](uint32_t u) {float v; memcpy(&v, &u, sizeof(v)); return v;};
+		auto loss = [&cb](int n) {return (cb.cls[n]==CM_LOSSLESS) ? 1.0f : cb.vv[n];};
+		head.push_back(make_float4(cb.m[0], cb.m[1], cb.m[2], bits(flags)));
+		vv.push_back(make_float4(loss(0), loss(1), loss(2), bits(zero)));
 		base.push_back(make_int4(b[0], b[1], b[2], 0));
 	}
 	if (coef.size()>INT32_MAX)
@@ -271,6 +276,7 @@ static bool PackModel(GPU_Backend_HIP::Impl* d, int f, const GPU_CellModel::Fiel
 	for (unsigned int z=0; z<nz; ++z)
 		gz[z] = make_float4(src.gz[0][z], src.gz[1][z], src.gz[2][z], 0);
 	P.head = d->AllocAsync<float4>(head.size(), head.data());
+	P.vv = d->AllocAsync<float4>(vv.size(), vv.data());
 	P.base = d->AllocAsync<int4>(base.size(), base.data());
 	P.coef = d->AllocAsync<float4>(coef.size(), coef.data());
 	P.coef_m = d->AllocAsync<float>(coef_m.size(), coef_m.data());
