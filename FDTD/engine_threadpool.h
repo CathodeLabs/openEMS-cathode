@@ -94,7 +94,9 @@ public:
 		__builtin_ia32_pause();
 #elif defined(_M_X64) || defined(_M_IX86)
 		_mm_pause();
-#elif defined(__aarch64__) || defined(__arm__)
+#elif defined(__aarch64__)
+		__asm__ __volatile__("isb" ::: "memory");
+#elif defined(__arm__)
 		__asm__ __volatile__("yield");
 #elif defined(_M_ARM64) || defined(_M_ARM)
 		__yield();
@@ -187,12 +189,22 @@ protected:
 	  block they run in the order of their phases, and a piece runs its next block after itself and its
 	  neighbours of later phases. So a piece is never waited for twice at a time, one counter each is enough.
 	  */
+	//! Pre-classified step dispatch inside a piece so hot loops skip per-step virtual TouchesBox calls
+	struct CompiledStep
+	{
+		enum Mode : uint8_t {EXT = 0, VOLT_ONLY = 1, CURR_ONLY = 2, FUSED_VI = 3};
+		uint16_t idx;
+		uint8_t mode;
+	};
 	struct PieceGraph
 	{
 		std::vector< std::vector<const std::vector<Engine_Step>*> > steps;   //!< [plan][piece]
+		std::vector< std::vector< std::vector<CompiledStep> > > compiled;    //!< [plan][piece]
 		std::vector< std::vector<uint32_t> > before, after;   //!< per piece its neighbours of earlier and of later phases
 		bool Empty() const {return steps.empty();}
 	} m_Graph;
+	std::vector<PieceGraph> m_GraphCache;   //!< cached graphs per candidate to avoid rebuilding across trials
+	std::vector<uint8_t> m_GraphBuilt;      //!< whether m_GraphCache[c] has been computed
 	//! m_Graph from the plans of the active candidate; empty (phases with barriers) if two pieces of a phase share cells
 	void BuildGraph();
 	//! the blocks of the next timesteps from \a ts on, at most \a left, up to a flat step, about equally long; empty: a flat step
@@ -203,12 +215,12 @@ protected:
 	void RunGraph(const std::vector<unsigned int>& blocks, unsigned int ts);
 	void PushPiece(uint32_t piece);
 	bool PopPiece(uint32_t& piece);
-	struct PieceState
+	struct alignas(128) PieceState
 	{
 		std::atomic<uint32_t> waiting{0};   //!< the pieces to finish before its next block
 		uint32_t block = 0;                 //!< its next block
 	};
-	struct QueueSlot
+	struct alignas(64) QueueSlot
 	{
 		std::atomic<uint64_t> seq{0};   //!< the number of the push that filled it, from 1
 		std::atomic<uint32_t> piece{0};
@@ -235,6 +247,8 @@ protected:
 	void BlockedStep(const Engine_Step& step, unsigned int ts);
 	//! execute all steps of a piece, pipelining V+I in L1d when no extension touches the box
 	void BlockedPiece(const std::vector<Engine_Step>& steps, unsigned int ts);
+	//! execute all steps of a piece using precompiled extension-touch classification
+	void BlockedPieceCompiled(const std::vector<Engine_Step>& steps, const std::vector<CompiledStep>& compiled, unsigned int ts);
 	//! throws if \a eng cannot update \a box (Engine::CanUpdateBox())
 	static void CheckPlanBox(const Engine* eng, const Engine_Box& box, bool currents);
 	boost::thread_group* m_thread_group;

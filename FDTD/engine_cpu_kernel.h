@@ -54,21 +54,25 @@ struct Engine_CPU_Kernel
 	//! Compact per-line fused 3-component segment along fast axis F (cyclic components c0=(F+1)%3, c1=(F+2)%3, c2=F)
 	struct FastSeg
 	{
-		enum Class : uint8_t {NONE = 0, LOSSLESS = 1, LOSSY = 2, UPML = 3, UPML_PROFILE = 4, FALLBACK = 5, MIXED = 6, UPML4 = 7};
+		enum Class : uint8_t
+		{
+			NONE = 0, LOSSLESS = 1, LOSSY = 2, UPML = 3, UPML_PROFILE = 4, FALLBACK = 5,
+			MIXED = 6, UPML_VEC = 7, UPML_1AXIS = 8, UPML_VEC_1AXIS = 9
+		};
 		uint32_t k0, k1;         //!< fast-axis range [k0, k1)
-		uint32_t aux;            //!< index into fastUpml[f] (UPML) or fastProf[f] (UPML_PROFILE)
+		uint32_t aux;            //!< index into fastUpml[f], fastProf[f], fastUpmlVec[f], or fastUpmlVec1[f]
 		uint8_t cls;             //!< FastSeg::Class
-		uint8_t mask;            //!< UPML: 3-bit UPML mask; MIXED: 2 bits/comp (0=inert, 1=zero, 2=lossless, 3=lossy)
+		uint8_t mask;            //!< UPML: 3-bit UPML mask; MIXED: 2 bits/comp; UPML_1AXIS/UPML_VEC_1AXIS: lossy comp L in 0..2
 		uint16_t pad;
-		float a[3];              //!< pre-multiplied (float)(set.m * slow) * (gfUniformAll ? gfConst : 1.0f) for c0,c1,c2
-		float vv[3];             //!< vv for c0,c1,c2 (1.0f for LOSSLESS)
+		float a[4];              //!< pre-multiplied (float)(set.m * slow) * (gfUniformAll ? gfConst : 1.0f) for c0,c1,c2 (padded to 4 for SIMD)
+		float vv[4];             //!< vv for c0,c1,c2 (1.0f for LOSSLESS, padded to 4 for SIMD)
 	};
-	//! Auxiliary UPML data for FastSeg::UPML (ordered by c0,c1,c2)
+	//! Auxiliary UPML data for FastSeg::UPML and FastSeg::UPML_1AXIS (ordered by c0,c1,c2, padded to 4 for SIMD)
 	struct FastUpml
 	{
-		float uvv[3];
-		float ufo[3];
-		float ufn[3];
+		float uvv[4];
+		float ufo[4];
+		float ufn[4];
 		int64_t stateOff[3];     //!< (int64_t)run.u - (int64_t)run.start into comp[f][c_i].state
 	};
 	//! Auxiliary profile data for FastSeg::UPML_PROFILE (ordered by c0,c1,c2)
@@ -80,17 +84,56 @@ struct Engine_CPU_Kernel
 		bool constant[3];        //!< true for a constant component mixed with a UPML profile
 		uint8_t pad;
 	};
-	//! Four adjacent single-cell UPML runs, transposed for a contiguous SIMD load.
-	struct Upml4
+	//! Four-cell transposed UPML coefficient block for contiguous SIMD loads (deduplicated across lines)
+	struct alignas(16) UpmlChunk
 	{
 		float vv[3][4], ag[3][4], uvv[3][4], ufo[3][4], ufn[3][4];
-		uint64_t state[3];   //!< first state index in the group
 	};
-	const Upml4* upml4[2];
+	//! Compact 128-byte (1 cache line) four-cell block for 1-axis UPML_VEC (comp L lossy, C1 vv=uvv=1, C2 vv=1 ufo=ufn)
+	struct alignas(16) Upml1AxisChunk
+	{
+		float agL[4], vvL[4];
+		float ag1[4], ufo1[4], ufn1[4];
+		float ag2[4], uvv2[4], ufo2[4];
+	};
+	//! Auxiliary descriptor for FastSeg::UPML_VEC and FastSeg::UPML_VEC_1AXIS
+	struct FastUpmlVec
+	{
+		uint32_t chunkOff;       //!< first chunk index in upmlChunks[f] or upml1AxisChunks[f]
+		uint32_t pad;
+		int64_t stateOff[3];     //!< (int64_t)run.u - (int64_t)run.start into comp[f][c_i].state
+	};
+	//! Pre-merged paired V(s,m) + I(s-1,m) segment along fast axis F
+	struct VISeg
+	{
+		enum Op : uint8_t
+		{
+			SPLIT = 0,
+			LL_LL = 1,
+			LY_LL = 2,
+			LY_LY = 3,
+			UPML3_UPML3 = 4,
+			UPML1_UPML1 = 5,
+			UPMLVEC_UPMLVEC = 6,
+			UPML1AXIS_UPML1AXIS = 7,
+			UPMLVEC1_UPMLVEC1 = 8
+		};
+		uint32_t k0, k1;         //!< fast-axis range [k0, k1)
+		uint32_t idxV, idxI;     //!< indices into fastSegs[0], fastSegs[1] (UINT32_MAX if absent)
+		uint8_t op;              //!< VISeg::Op
+		uint8_t aux;             //!< UPML1: flux comp; UPML1AXIS/UPMLVEC1: lossy comp L in 0..2
+		uint16_t pad;
+	};
+	const UpmlChunk* upmlChunks[2];
+	const Upml1AxisChunk* upml1AxisChunks[2];
+	const FastUpmlVec* fastUpmlVec[2];
+	const FastUpmlVec* fastUpmlVec1[2];
 	const FastSeg* fastSegs[2];   //!< [voltages, currents] packed fused segments
 	const uint64_t* fastFirst[2]; //!< [voltages, currents] first segment index per line (size nS*nM + 1)
 	const FastUpml* fastUpml[2];  //!< [voltages, currents] UPML aux data
 	const FastProf* fastProf[2];  //!< [voltages, currents] UPML_PROFILE aux data
+	const VISeg* viSegs;          //!< pre-merged V(s,m)+I(s-1,m) paired segments
+	const uint64_t* viFirst;      //!< first VISeg index per V-line (size nS*nM + 1; empty for s==0)
 	bool gfUniformAll[2];         //!< true if gfUniform for all 3 components of field f
 };
 

@@ -215,13 +215,14 @@ void Engine_ThreadPool::Trial(unsigned int iterTS, double seconds)
 {
 	m_TrialTS += iterTS;
 	m_TrialSeconds += seconds;
-	if (m_TrialSeconds < m_Choice.trialSeconds)
+	const double target = (m_Trial < 0) ? std::min(0.015, 0.25 * m_Choice.trialSeconds) : m_Choice.trialSeconds;
+	if (m_TrialSeconds < target)
 	{
 		// a trial far behind ends early: on a large model the flat sweep runs at a fraction of the speed
 		double fastest = 0;
 		for (double speed : m_TrialSpeed)
 			fastest = std::max(fastest, speed);
-		if ((m_Trial<0) || (m_TrialSeconds < 0.1*m_Choice.trialSeconds) || (m_TrialTS/m_TrialSeconds > 0.7*fastest))
+		if ((m_Trial<0) || (m_TrialSeconds < 0.1*m_Choice.trialSeconds) || (m_TrialTS/m_TrialSeconds > 0.78*fastest))
 			return;
 	}
 	const int n = m_Choice.candidates.size();   // the trials 0..n-1 the candidates, n the flat sweep
@@ -294,7 +295,30 @@ void Engine_ThreadPool::SetActive(int active)
 {
 	m_Active = active;
 	m_Blocked = (active>=0);
+	if (!m_Blocked)
+	{
+		m_Graph = PieceGraph();
+		return;
+	}
+	if ((size_t)active < m_GraphBuilt.size() && m_GraphBuilt[active])
+	{
+		m_Graph = m_GraphCache[active];
+		const size_t count = m_Graph.before.size();
+		if (count > 0)
+		{
+			m_Pieces.reset(new PieceState[count]);
+			m_Queue.reset(new QueueSlot[count]);
+			m_QueueHead.store(0, std::memory_order_relaxed);
+			m_QueueTail.store(0, std::memory_order_relaxed);
+		}
+		return;
+	}
 	BuildGraph();
+	if ((size_t)active < m_GraphBuilt.size())
+	{
+		m_GraphCache[active] = m_Graph;
+		m_GraphBuilt[active] = 1;
+	}
 }
 
 std::vector<unsigned int> Engine_ThreadPool::BlockLengths(unsigned int ts, unsigned int left) const
@@ -375,12 +399,20 @@ void Engine_ThreadPool::BuildGraph()
 	if ((count==0) || (count>=UINT32_MAX))
 		return;
 	std::vector<Footprint> foot(count);
+	const std::vector<Engine_Extension*>& exts = m_Eng->m_Eng_exts;
+	auto isTouched = [&](const Engine_Box& b) {
+		for (size_t n = 0; n < exts.size(); ++n)
+			if (exts[n]->TouchesBox(b))
+				return true;
+		return false;
+	};
 	for (const Engine_BlockedPlan& plan : plans)
 	{
 		// the same pieces in every plan
 		if (plan.pieces.size()!=first.pieces.size())
 			return;
 		std::vector<const std::vector<Engine_Step>*> steps;
+		std::vector<std::vector<CompiledStep>> compiled;
 		for (size_t p=0; p<plan.pieces.size(); ++p)
 		{
 			if (plan.pieces[p].size()!=first.pieces[p].size())
@@ -401,10 +433,40 @@ void Engine_ThreadPool::BuildGraph()
 					f.read[1-own].Add(box, step.volt ? 1 : 0, step.volt ? 0 : 1);
 					f.all.Add(box, 1, 1);
 				}
+				std::vector<CompiledStep> csteps;
+				const size_t nSteps = piece.size();
+				csteps.reserve(nSteps);
+				for (size_t i = 0; i < nSteps; )
+				{
+					if (i + 1 < nSteps && piece[i].volt && !piece[i + 1].volt && piece[i].t == piece[i + 1].t)
+					{
+						Engine_Box hookI = piece[i + 1].box;
+						for (int a = 0; a < 3; ++a)
+							if (hookI.stop[a] + 1 == m_Eng->numLines[a])
+								hookI.stop[a] = m_Eng->numLines[a];
+						if (!isTouched(piece[i].box) && !isTouched(hookI))
+						{
+							csteps.push_back(CompiledStep{(uint16_t)i, CompiledStep::FUSED_VI});
+							i += 2;
+							continue;
+						}
+					}
+					Engine_Box hook = piece[i].box;
+					if (!piece[i].volt)
+						for (int a = 0; a < 3; ++a)
+							if (hook.stop[a] + 1 == m_Eng->numLines[a])
+								hook.stop[a] = m_Eng->numLines[a];
+					const uint8_t mode = isTouched(hook) ? CompiledStep::EXT :
+					                     (piece[i].volt ? CompiledStep::VOLT_ONLY : CompiledStep::CURR_ONLY);
+					csteps.push_back(CompiledStep{(uint16_t)i, mode});
+					++i;
+				}
 				steps.push_back(&piece);
+				compiled.push_back(std::move(csteps));
 			}
 		}
-		graph.steps.push_back(steps);
+		graph.steps.push_back(std::move(steps));
+		graph.compiled.push_back(std::move(compiled));
 	}
 	// the pieces that share cells: a sweep along the axis with the most different positions
 	int axis = 0;
@@ -506,11 +568,13 @@ void Engine_ThreadPool::RunGraph(const std::vector<unsigned int>& blocks, unsign
 			// nothing ready: spin, then yield, until a piece is or all are done
 			const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 			bool yield = false;
-			for (unsigned int i=1; !PopPiece(p); ++i)
+			for (unsigned int i=1; ; ++i)
 			{
+				if (m_QueueHead.load(std::memory_order_relaxed) != m_QueueTail.load(std::memory_order_relaxed) && PopPiece(p))
+					break;
 				if (m_PiecesLeft.load(std::memory_order_acquire)==0)
 					return;
-				if (!yield && ((i&31)==0))
+				if (!yield && ((i&127)==0))
 					yield = std::chrono::steady_clock::now()-t0 > std::chrono::microseconds(30);
 				if (yield)
 					std::this_thread::yield();
@@ -526,7 +590,8 @@ void Engine_ThreadPool::RunGraph(const std::vector<unsigned int>& blocks, unsign
 		// for its next block; nothing counts it down before this one is done
 		state.waiting.store((uint32_t)(before.size()+after.size()+1), std::memory_order_relaxed);
 
-		BlockedPiece(*m_Graph.steps[kmax-blocks[block]][p], start[block]);
+		const size_t planIdx = kmax - blocks[block];
+		BlockedPieceCompiled(*m_Graph.steps[planIdx][p], m_Graph.compiled[planIdx][p], start[block]);
 
 		// what it was the last to hold up: the first of them, of this block if any, runs here, its cells are in the cache
 		auto finish = [&](uint32_t q) {
@@ -546,6 +611,28 @@ void Engine_ThreadPool::RunGraph(const std::vector<unsigned int>& blocks, unsign
 			finish(p);
 		}
 		m_PiecesLeft.fetch_sub(1, std::memory_order_acq_rel);
+	}
+}
+
+void Engine_ThreadPool::BlockedPieceCompiled(const std::vector<Engine_Step>& steps, const std::vector<CompiledStep>& compiled, unsigned int ts)
+{
+	for (const CompiledStep& cs : compiled)
+	{
+		switch (cs.mode)
+		{
+		case CompiledStep::FUSED_VI:
+			m_Eng->UpdateVoltagesAndCurrents(steps[cs.idx].box, steps[cs.idx + 1].box);
+			break;
+		case CompiledStep::VOLT_ONLY:
+			m_Eng->UpdateVoltages(steps[cs.idx].box);
+			break;
+		case CompiledStep::CURR_ONLY:
+			m_Eng->UpdateCurrents(steps[cs.idx].box);
+			break;
+		default:
+			BlockedStep(steps[cs.idx], ts + steps[cs.idx].t);
+			break;
+		}
 	}
 }
 
@@ -730,6 +817,8 @@ void Engine_ThreadPool::ChangeNumThreads(unsigned int numThreads)
 	// the blocked plans, on a single grid only: the start candidate, others and the flat sweep tried at the start
 	m_Choice = Engine_BlockedChoice();
 	const bool blocked = (m_Grids.size()==1) && m_Eng->BuildBlockedPlans(m_numThreads, m_Choice) && !m_Choice.candidates.empty();
+	m_GraphCache.assign(m_Choice.candidates.size(), PieceGraph());
+	m_GraphBuilt.assign(m_Choice.candidates.size(), 0);
 	SetActive(blocked ? (int)m_Choice.start : -1);
 	m_Trying = blocked && (m_Choice.trialSeconds>0);
 	if (m_Trying)
@@ -793,8 +882,10 @@ void Engine_ThreadPool::ChangeNumThreads(unsigned int numThreads)
 unsigned int Engine_ThreadPool::TrialChunk() const
 {
 	const unsigned int step = m_Blocked ? BlockedPlans().front().k : 1;
-	// the warm-up has no speed to go by yet
-	unsigned int n = 16;
+	if (m_Trial < 0)
+		return std::max(step, 2u * step);   // short 2-block warmup
+	// the first timed trial before m_TrialRate is known
+	unsigned int n = std::max(16u, 2u * step);
 	if (m_TrialRate>0)
 	{
 		// the rest of the trial running at its own speed so far, else at the speed of the one before; and a few
@@ -802,7 +893,7 @@ unsigned int Engine_ThreadPool::TrialChunk() const
 		const double rate = ((m_TrialTS>0) && (m_TrialSeconds>0)) ? m_TrialTS/m_TrialSeconds : m_TrialRate;
 		const double rest = std::max(m_Choice.trialSeconds - m_TrialSeconds, 0.0);
 		n = (unsigned int)std::min(std::ceil(rest*rate), 1e6);
-		n = std::max(n, (m_TrialTS>0) ? step : 4*step);
+		n = std::max(n, (m_TrialTS>0) ? step : 2*step);
 	}
 	// whole blocks: no flat step or short block at the end of each chunk
 	return (n+step-1)/step*step;

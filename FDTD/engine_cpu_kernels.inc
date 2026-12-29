@@ -71,12 +71,14 @@ static ENGINE_CPU_NOINLINE void UpdateRunDisp(const CellModel_Run& run, const Ce
 {
 	const float vv = set.vv;
 	const float* __restrict gf = c.gf;
+	const bool uniGf = c.gfUniform;
+	const float agConst = uniGf ? (a * c.gfConst) : a;
 	const ptrdiff_t len = (ptrdiff_t)run.stop - (ptrdiff_t)run.start;
 	const CellModel_Pole* P = c.poles + set.offset;
 	const CellModel_Pole* D = P + set.nl;
 	float* const S = c.state + ((ptrdiff_t)run.u - (ptrdiff_t)run.start);
 	const unsigned int CHUNK = 64;
-	float pre[CHUNK];
+	alignas(16) float pre[CHUNK];
 	for (unsigned int c0=k0; c0<k1; c0+=CHUNK)
 	{
 		const unsigned int c1 = Min(c0+CHUNK, k1);
@@ -90,15 +92,37 @@ static ENGINE_CPU_NOINLINE void UpdateRunDisp(const CellModel_Run& run, const Ce
 			{
 				float* __restrict L = s;
 				s += len;
-				for (unsigned int k=c0; k<c1; ++k)
+				unsigned int k = c0;
+#if defined(OPENEMS_CPU_HAS_NEON)
+				const float32x4_t vkl = vdupq_n_f32(kl), vki = vdupq_n_f32(ki), vke = vdupq_n_f32(ke);
+				for (; k + 4 <= c1; k += 4)
+				{
+					const float32x4_t jv = vld1q_f32(J + k);
+					const float32x4_t lv = vaddq_f32(vld1q_f32(L + k), vmulq_f32(vkl, jv));
+					vst1q_f32(L + k, lv);
+					vst1q_f32(J + k, vaddq_f32(vmulq_f32(jv, vki), vmulq_f32(vke, vsubq_f32(vld1q_f32(X + k), lv))));
+				}
+#endif
+				for (; k<c1; ++k)
 				{
 					L[k] += kl*J[k];
 					J[k] = J[k]*ki + ke*(X[k] - L[k]);
 				}
 			}
 			else
-				for (unsigned int k=c0; k<c1; ++k)
+			{
+				unsigned int k = c0;
+#if defined(OPENEMS_CPU_HAS_NEON)
+				const float32x4_t vki = vdupq_n_f32(ki), vke = vdupq_n_f32(ke);
+				for (; k + 4 <= c1; k += 4)
+				{
+					const float32x4_t jv = vld1q_f32(J + k);
+					vst1q_f32(J + k, vaddq_f32(vmulq_f32(jv, vki), vmulq_f32(vke, vld1q_f32(X + k))));
+				}
+#endif
+				for (; k<c1; ++k)
 					J[k] = J[k]*ki + ke*X[k];
+			}
 		}
 		float* const Wd = s;
 		if (set.nd>0)
@@ -109,7 +133,18 @@ static ENGINE_CPU_NOINLINE void UpdateRunDisp(const CellModel_Run& run, const Ce
 			{
 				const float kr = D[p].k_int, kd = D[p].k_ext;
 				float* __restrict W = Wd + p*len;
-				for (unsigned int k=c0; k<c1; ++k)
+				unsigned int k = c0;
+#if defined(OPENEMS_CPU_HAS_NEON)
+				const float32x4_t vkr = vdupq_n_f32(kr), vkd = vdupq_n_f32(kd);
+				for (; k + 4 <= c1; k += 4)
+				{
+					const float32x4_t wo = vld1q_f32(W + k);
+					const float32x4_t w = vaddq_f32(vmulq_f32(vkr, wo), vmulq_f32(vkd, vld1q_f32(X + k)));
+					vst1q_f32(pre + (k - c0), vaddq_f32(vld1q_f32(pre + (k - c0)), vsubq_f32(w, wo)));
+					vst1q_f32(W + k, w);
+				}
+#endif
+				for (; k<c1; ++k)
 				{
 					const float w = kr*W[k] + kd*X[k];
 					pre[k-c0] += w - W[k];
@@ -117,12 +152,52 @@ static ENGINE_CPU_NOINLINE void UpdateRunDisp(const CellModel_Run& run, const Ce
 				}
 			}
 		}
-		for (unsigned int k=c0; k<c1; ++k)
-			X[k] = vv*X[k] + a*gf[k]*(A[k] - A[k+dA] - B[k] + B[k+dB]);
+		{
+			const float* __restrict Ad = A + dA;
+			const float* __restrict Bd = B + dB;
+			unsigned int k = c0;
+#if defined(OPENEMS_CPU_HAS_NEON)
+			const float32x4_t vvv = vdupq_n_f32(vv);
+			if (uniGf)
+			{
+				const float32x4_t vag = vdupq_n_f32(agConst);
+				for (; k + 4 <= c1; k += 4)
+				{
+					const float32x4_t curl = vaddq_f32(vsubq_f32(vsubq_f32(vld1q_f32(A + k), vld1q_f32(Ad + k)), vld1q_f32(B + k)), vld1q_f32(Bd + k));
+					vst1q_f32(X + k, vaddq_f32(vmulq_f32(vvv, vld1q_f32(X + k)), vmulq_f32(vag, curl)));
+				}
+			}
+			else
+			{
+				const float32x4_t va = vdupq_n_f32(a);
+				for (; k + 4 <= c1; k += 4)
+				{
+					const float32x4_t curl = vaddq_f32(vsubq_f32(vsubq_f32(vld1q_f32(A + k), vld1q_f32(Ad + k)), vld1q_f32(B + k)), vld1q_f32(Bd + k));
+					const float32x4_t ag = vmulq_f32(va, vld1q_f32(gf + k));
+					vst1q_f32(X + k, vaddq_f32(vmulq_f32(vvv, vld1q_f32(X + k)), vmulq_f32(ag, curl)));
+				}
+			}
+#endif
+			if (uniGf)
+				for (; k<c1; ++k)
+					X[k] = vv*X[k] + agConst*(A[k] - Ad[k] - B[k] + Bd[k]);
+			else
+				for (; k<c1; ++k)
+					X[k] = vv*X[k] + a*gf[k]*(A[k] - Ad[k] - B[k] + Bd[k]);
+		}
 		if (set.nd>0)
 		{
 			const float share = set.share;
-			for (unsigned int k=c0; k<c1; ++k)
+			unsigned int k = c0;
+#if defined(OPENEMS_CPU_HAS_NEON)
+			const float32x4_t vshare = vdupq_n_f32(share);
+			for (; k + 4 <= c1; k += 4)
+			{
+				const float32x4_t y = vsubq_f32(vld1q_f32(X + k), vld1q_f32(pre + (k - c0)));
+				vst1q_f32(X + k, vsubq_f32(y, vmulq_f32(vshare, y)));
+			}
+#endif
+			for (; k<c1; ++k)
 			{
 				const float y = X[k] - pre[k-c0];
 				X[k] = y - share*y;
@@ -131,8 +206,14 @@ static ENGINE_CPU_NOINLINE void UpdateRunDisp(const CellModel_Run& run, const Ce
 			{
 				const float kd = D[p].k_ext;
 				float* __restrict W = Wd + p*len;
-				for (unsigned int k=c0; k<c1; ++k)
-					W[k] += kd*X[k];
+				unsigned int kw = c0;
+#if defined(OPENEMS_CPU_HAS_NEON)
+				const float32x4_t vkd = vdupq_n_f32(kd);
+				for (; kw + 4 <= c1; kw += 4)
+					vst1q_f32(W + kw, vaddq_f32(vld1q_f32(W + kw), vmulq_f32(vkd, vld1q_f32(X + kw))));
+#endif
+				for (; kw<c1; ++kw)
+					W[kw] += kd*X[kw];
 			}
 		}
 		s = S;
@@ -140,7 +221,12 @@ static ENGINE_CPU_NOINLINE void UpdateRunDisp(const CellModel_Run& run, const Ce
 		{
 			const float* __restrict J = s;
 			s += (P[p].k_lor!=0) ? 2*len : len;
-			for (unsigned int k=c0; k<c1; ++k)
+			unsigned int k = c0;
+#if defined(OPENEMS_CPU_HAS_NEON)
+			for (; k + 4 <= c1; k += 4)
+				vst1q_f32(X + k, vsubq_f32(vld1q_f32(X + k), vld1q_f32(J + k)));
+#endif
+			for (; k<c1; ++k)
 				X[k] -= J[k];
 		}
 	}
@@ -634,11 +720,11 @@ static ENGINE_CPU_NOINLINE void UpdateUpmlFused(unsigned int fk0, unsigned int f
 #if defined(OPENEMS_CPU_HAS_NEON)
 	if (k + 4 <= fk1)
 	{
-		const float32x4_t va0 = vdupq_n_f32(a0), va1 = vdupq_n_f32(a1), va2 = vdupq_n_f32(a2);
-		const float32x4_t vvv0 = vdupq_n_f32(vv0), vvv1 = vdupq_n_f32(vv1), vvv2 = vdupq_n_f32(vv2);
-		const float32x4_t vuvv0 = vdupq_n_f32(uvv0), vuvv1 = vdupq_n_f32(uvv1), vuvv2 = vdupq_n_f32(uvv2);
-		const float32x4_t vufo0 = vdupq_n_f32(ufo0), vufo1 = vdupq_n_f32(ufo1), vufo2 = vdupq_n_f32(ufo2);
-		const float32x4_t vufn0 = vdupq_n_f32(ufn0), vufn1 = vdupq_n_f32(ufn1), vufn2 = vdupq_n_f32(ufn2);
+		const float32x4_t v_a   = {a0, a1, a2, 0.0f};
+		const float32x4_t v_vv  = {vv0, vv1, vv2, 0.0f};
+		const float32x4_t v_uvv = {uvv0, uvv1, uvv2, 0.0f};
+		const float32x4_t v_ufo = {ufo0, ufo1, ufo2, 0.0f};
+		const float32x4_t v_ufn = {ufn0, ufn1, ufn2, 0.0f};
 		auto body = [&](unsigned int kk, float32x4_t y0c, float32x4_t y1c, float32x4_t y0_s, float32x4_t y1_s) ENGINE_CPU_LAMBDA_INLINE {
 			const float32x4_t y2c = vld1q_f32(Y2 + kk);
 			const float32x4_t y2_d1 = vld1q_f32(Y2_d1 + kk);
@@ -650,9 +736,9 @@ static ENGINE_CPU_NOINLINE void UpdateUpmlFused(unsigned int fk0, unsigned int f
 			const float32x4_t c1 = vaddq_f32(vsubq_f32(vsubq_f32(y0c, y0_s), y2c), y2_d0);
 			const float32x4_t c2 = vaddq_f32(vsubq_f32(vsubq_f32(y1c, y1_d0), y0c), y0_d1);
 
-			const float32x4_t ag0 = UniformGf ? va0 : vmulq_f32(va0, vld1q_f32(gf0 + kk));
-			const float32x4_t ag1 = UniformGf ? va1 : vmulq_f32(va1, vld1q_f32(gf1 + kk));
-			const float32x4_t ag2 = UniformGf ? va2 : vmulq_f32(va2, vld1q_f32(gf2 + kk));
+			const float32x4_t agc0 = UniformGf ? vmulq_laneq_f32(c0, v_a, 0) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gf0 + kk), v_a, 0), c0);
+			const float32x4_t agc1 = UniformGf ? vmulq_laneq_f32(c1, v_a, 1) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gf1 + kk), v_a, 1), c1);
+			const float32x4_t agc2 = UniformGf ? vmulq_laneq_f32(c2, v_a, 2) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gf2 + kk), v_a, 2), c2);
 
 			const float32x4_t x0 = vld1q_f32(X0 + kk);
 			const float32x4_t x1 = vld1q_f32(X1 + kk);
@@ -661,32 +747,32 @@ static ENGINE_CPU_NOINLINE void UpdateUpmlFused(unsigned int fk0, unsigned int f
 			if (mask & 1)
 			{
 				const float32x4_t f0 = vld1q_f32(F0 + kk);
-				const float32x4_t fn0 = vaddq_f32(vmulq_f32(vvv0, f0), vmulq_f32(ag0, c0));
-				vst1q_f32(X0 + kk, vaddq_f32(vsubq_f32(vmulq_f32(vuvv0, x0), vmulq_f32(vufo0, f0)), vmulq_f32(vufn0, fn0)));
+				const float32x4_t fn0 = vaddq_f32(vmulq_laneq_f32(f0, v_vv, 0), agc0);
+				vst1q_f32(X0 + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(x0, v_uvv, 0), vmulq_laneq_f32(f0, v_ufo, 0)), vmulq_laneq_f32(fn0, v_ufn, 0)));
 				vst1q_f32(F0 + kk, fn0);
 			}
 			else
-				vst1q_f32(X0 + kk, vaddq_f32(vmulq_f32(vvv0, x0), vmulq_f32(ag0, c0)));
+				vst1q_f32(X0 + kk, vaddq_f32(vmulq_laneq_f32(x0, v_vv, 0), agc0));
 
 			if (mask & 2)
 			{
 				const float32x4_t f1 = vld1q_f32(F1 + kk);
-				const float32x4_t fn1 = vaddq_f32(vmulq_f32(vvv1, f1), vmulq_f32(ag1, c1));
-				vst1q_f32(X1 + kk, vaddq_f32(vsubq_f32(vmulq_f32(vuvv1, x1), vmulq_f32(vufo1, f1)), vmulq_f32(vufn1, fn1)));
+				const float32x4_t fn1 = vaddq_f32(vmulq_laneq_f32(f1, v_vv, 1), agc1);
+				vst1q_f32(X1 + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(x1, v_uvv, 1), vmulq_laneq_f32(f1, v_ufo, 1)), vmulq_laneq_f32(fn1, v_ufn, 1)));
 				vst1q_f32(F1 + kk, fn1);
 			}
 			else
-				vst1q_f32(X1 + kk, vaddq_f32(vmulq_f32(vvv1, x1), vmulq_f32(ag1, c1)));
+				vst1q_f32(X1 + kk, vaddq_f32(vmulq_laneq_f32(x1, v_vv, 1), agc1));
 
 			if (mask & 4)
 			{
 				const float32x4_t f2 = vld1q_f32(F2 + kk);
-				const float32x4_t fn2 = vaddq_f32(vmulq_f32(vvv2, f2), vmulq_f32(ag2, c2));
-				vst1q_f32(X2 + kk, vaddq_f32(vsubq_f32(vmulq_f32(vuvv2, x2), vmulq_f32(vufo2, f2)), vmulq_f32(vufn2, fn2)));
+				const float32x4_t fn2 = vaddq_f32(vmulq_laneq_f32(f2, v_vv, 2), agc2);
+				vst1q_f32(X2 + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(x2, v_uvv, 2), vmulq_laneq_f32(f2, v_ufo, 2)), vmulq_laneq_f32(fn2, v_ufn, 2)));
 				vst1q_f32(F2 + kk, fn2);
 			}
 			else
-				vst1q_f32(X2 + kk, vaddq_f32(vmulq_f32(vvv2, x2), vmulq_f32(ag2, c2)));
+				vst1q_f32(X2 + kk, vaddq_f32(vmulq_laneq_f32(x2, v_vv, 2), agc2));
 		};
 		if constexpr (!IsCurr)
 		{
@@ -999,29 +1085,53 @@ static ENGINE_CPU_NOINLINE void UpdateMixedFused(unsigned int fk0, unsigned int 
 }
 
 // ============================================================================
-// Leaf fused 6-component V(s, m) + I(s-1, m) kernels (NOINLINE)
+// Leaf fused 6-component V(s, m) + I(s-1, m) kernels (NOINLINE, compact ctx)
 // ============================================================================
+
+struct VILineCtx
+{
+	float* __restrict V0;
+	float* __restrict V1;
+	float* __restrict V2;
+	const float* __restrict I0;
+	const float* __restrict I1;
+	const float* __restrict I2;
+	const float* __restrict Vp0;
+	const float* __restrict Vp1;
+	const float* __restrict Vp2;
+	float* __restrict Ip0;
+	float* __restrict Ip1;
+	float* __restrict Ip2;
+	const float* __restrict I_mA;
+	const float* __restrict I_mB;
+	const float* __restrict Vp_mA;
+	const float* __restrict Vp_mB;
+	const float* __restrict gfv0;
+	const float* __restrict gfv1;
+	const float* __restrict gfv2;
+	const float* __restrict gfi0;
+	const float* __restrict gfi1;
+	const float* __restrict gfi2;
+};
 
 template <bool LossyV, bool LossyI, bool SIsC0, bool UniformGf>
 static ENGINE_CPU_NOINLINE void UpdateVIFused(unsigned int fk0, unsigned int fk1,
-                                              float* __restrict V0, float* __restrict V1, float* __restrict V2,
-                                              const float* __restrict I0, const float* __restrict I1, const float* __restrict I2,
-                                              const float* __restrict Vp0, const float* __restrict Vp1, const float* __restrict Vp2,
-                                              float* __restrict Ip0, float* __restrict Ip1, float* __restrict Ip2,
-                                              ptrdiff_t dMv, ptrdiff_t dMi,
-                                              const Engine_CPU_Kernel::FastSeg& sv, const Engine_CPU_Kernel::FastSeg& si,
-                                              const float* __restrict gfv0, const float* __restrict gfv1, const float* __restrict gfv2,
-                                              const float* __restrict gfi0, const float* __restrict gfi1, const float* __restrict gfi2)
+                                              const VILineCtx& ctx,
+                                              const Engine_CPU_Kernel::FastSeg& sv, const Engine_CPU_Kernel::FastSeg& si)
 {
+	float* __restrict V0 = ctx.V0; float* __restrict V1 = ctx.V1; float* __restrict V2 = ctx.V2;
+	const float* __restrict I0 = ctx.I0; const float* __restrict I1 = ctx.I1; const float* __restrict I2 = ctx.I2;
+	const float* __restrict Vp0 = ctx.Vp0; const float* __restrict Vp1 = ctx.Vp1; const float* __restrict Vp2 = ctx.Vp2;
+	float* __restrict Ip0 = ctx.Ip0; float* __restrict Ip1 = ctx.Ip1; float* __restrict Ip2 = ctx.Ip2;
+	const float* __restrict I_mA = ctx.I_mA; const float* __restrict I_mB = ctx.I_mB;
+	const float* __restrict Vp_mA = ctx.Vp_mA; const float* __restrict Vp_mB = ctx.Vp_mB;
+	const float* __restrict gfv0 = ctx.gfv0; const float* __restrict gfv1 = ctx.gfv1; const float* __restrict gfv2 = ctx.gfv2;
+	const float* __restrict gfi0 = ctx.gfi0; const float* __restrict gfi1 = ctx.gfi1; const float* __restrict gfi2 = ctx.gfi2;
+
 	const float av0 = sv.a[0], av1 = sv.a[1], av2 = sv.a[2];
 	const float vvv0 = sv.vv[0], vvv1 = sv.vv[1], vvv2 = sv.vv[2];
 	const float ai0 = si.a[0], ai1 = si.a[1], ai2 = si.a[2];
 	const float vvi0 = si.vv[0], vvi1 = si.vv[1], vvi2 = si.vv[2];
-
-	const float* __restrict I_mA = I2 + dMv;
-	const float* __restrict I_mB = (SIsC0 ? I0 : I1) + dMv;
-	const float* __restrict Vp_mA = Vp2 + dMi;
-	const float* __restrict Vp_mB = (SIsC0 ? Vp0 : Vp1) + dMi;
 
 	unsigned int k = fk0;
 	auto scalarOne = [&](unsigned int kk, float i0s, float i1s) ENGINE_CPU_LAMBDA_INLINE {
@@ -1079,17 +1189,17 @@ static ENGINE_CPU_NOINLINE void UpdateVIFused(unsigned int fk0, unsigned int fk1
 #if defined(OPENEMS_CPU_HAS_NEON)
 	if (k + 4 <= fk1)
 	{
-		const float32x4_t vav0 = vdupq_n_f32(av0), vav1 = vdupq_n_f32(av1), vav2 = vdupq_n_f32(av2);
-		const float32x4_t vvvv0 = vdupq_n_f32(vvv0), vvvv1 = vdupq_n_f32(vvv1), vvvv2 = vdupq_n_f32(vvv2);
-		const float32x4_t vai0 = vdupq_n_f32(ai0), vai1 = vdupq_n_f32(ai1), vai2 = vdupq_n_f32(ai2);
-		const float32x4_t vvvi0 = vdupq_n_f32(vvi0), vvvi1 = vdupq_n_f32(vvi1), vvvi2 = vdupq_n_f32(vvi2);
+		const float32x4_t v_av = {av0, av1, av2, 0.0f};
+		const float32x4_t v_vvv = {vvv0, vvv1, vvv2, 0.0f};
+		const float32x4_t v_ai = {ai0, ai1, ai2, 0.0f};
+		const float32x4_t v_vvi = {vvi0, vvi1, vvi2, 0.0f};
 
 		float32x4_t i0_prev = vdupq_n_f32(I0[k > 0 ? k - 1 : 0]);
 		float32x4_t i1_prev = vdupq_n_f32(I1[k > 0 ? k - 1 : 0]);
 		float32x4_t vp0c = vld1q_f32(Vp0 + k);
 		float32x4_t vp1c = vld1q_f32(Vp1 + k);
 
-		auto step = [&](unsigned int kk, float32x4_t vp0_zp, float32x4_t vp1_zp) ENGINE_CPU_LAMBDA_INLINE {
+		auto step = [&](unsigned int kk, float32x4_t vp0_cur, float32x4_t vp1_cur, float32x4_t vp0_zp, float32x4_t vp1_zp) ENGINE_CPU_LAMBDA_INLINE {
 			const float32x4_t i0c = vld1q_f32(I0 + kk);
 			const float32x4_t i1c = vld1q_f32(I1 + kk);
 			const float32x4_t i2c = vld1q_f32(I2 + kk);
@@ -1118,22 +1228,22 @@ static ENGINE_CPU_NOINLINE void UpdateVIFused(unsigned int fk0, unsigned int fk1
 				cv2 = vaddq_f32(vsubq_f32(vsubq_f32(i1c, imB), i0c), ip0);
 			}
 
-			const float32x4_t agv0 = UniformGf ? vav0 : vmulq_f32(vav0, vld1q_f32(gfv0 + kk));
-			const float32x4_t agv1 = UniformGf ? vav1 : vmulq_f32(vav1, vld1q_f32(gfv1 + kk));
-			const float32x4_t agv2 = UniformGf ? vav2 : vmulq_f32(vav2, vld1q_f32(gfv2 + kk));
+			const float32x4_t agcv0 = UniformGf ? vmulq_laneq_f32(cv0, v_av, 0) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv0 + kk), v_av, 0), cv0);
+			const float32x4_t agcv1 = UniformGf ? vmulq_laneq_f32(cv1, v_av, 1) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv1 + kk), v_av, 1), cv1);
+			const float32x4_t agcv2 = UniformGf ? vmulq_laneq_f32(cv2, v_av, 2) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv2 + kk), v_av, 2), cv2);
 
 			float32x4_t rv0 = vld1q_f32(V0 + kk);
 			float32x4_t rv1 = vld1q_f32(V1 + kk);
 			float32x4_t rv2 = vld1q_f32(V2 + kk);
 			if constexpr (LossyV)
 			{
-				rv0 = vmulq_f32(vvvv0, rv0);
-				rv1 = vmulq_f32(vvvv1, rv1);
-				rv2 = vmulq_f32(vvvv2, rv2);
+				rv0 = vmulq_laneq_f32(rv0, v_vvv, 0);
+				rv1 = vmulq_laneq_f32(rv1, v_vvv, 1);
+				rv2 = vmulq_laneq_f32(rv2, v_vvv, 2);
 			}
-			const float32x4_t vn0 = vaddq_f32(rv0, vmulq_f32(agv0, cv0));
-			const float32x4_t vn1 = vaddq_f32(rv1, vmulq_f32(agv1, cv1));
-			const float32x4_t vn2 = vaddq_f32(rv2, vmulq_f32(agv2, cv2));
+			const float32x4_t vn0 = vaddq_f32(rv0, agcv0);
+			const float32x4_t vn1 = vaddq_f32(rv1, agcv1);
+			const float32x4_t vn2 = vaddq_f32(rv2, agcv2);
 			vst1q_f32(V0 + kk, vn0);
 			vst1q_f32(V1 + kk, vn1);
 			vst1q_f32(V2 + kk, vn2);
@@ -1145,44 +1255,265 @@ static ENGINE_CPU_NOINLINE void UpdateVIFused(unsigned int fk0, unsigned int fk1
 			float32x4_t ci0, ci1, ci2;
 			if constexpr (SIsC0)
 			{
-				ci0 = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vpmA), vp1c), vp1_zp);
-				ci1 = vaddq_f32(vsubq_f32(vsubq_f32(vp0c, vp0_zp), vp2c), vn2);
-				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1c, vn1), vp0c), vpmB);
+				ci0 = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vpmA), vp1_cur), vp1_zp);
+				ci1 = vaddq_f32(vsubq_f32(vsubq_f32(vp0_cur, vp0_zp), vp2c), vn2);
+				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1_cur, vn1), vp0_cur), vpmB);
 			}
 			else
 			{
-				ci0 = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vn2), vp1c), vp1_zp);
-				ci1 = vaddq_f32(vsubq_f32(vsubq_f32(vp0c, vp0_zp), vp2c), vpmA);
-				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1c, vpmB), vp0c), vn0);
+				ci0 = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vn2), vp1_cur), vp1_zp);
+				ci1 = vaddq_f32(vsubq_f32(vsubq_f32(vp0_cur, vp0_zp), vp2c), vpmA);
+				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1_cur, vpmB), vp0_cur), vn0);
 			}
 
-			const float32x4_t agi0 = UniformGf ? vai0 : vmulq_f32(vai0, vld1q_f32(gfi0 + kk));
-			const float32x4_t agi1 = UniformGf ? vai1 : vmulq_f32(vai1, vld1q_f32(gfi1 + kk));
-			const float32x4_t agi2 = UniformGf ? vai2 : vmulq_f32(vai2, vld1q_f32(gfi2 + kk));
+			const float32x4_t agci0 = UniformGf ? vmulq_laneq_f32(ci0, v_ai, 0) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi0 + kk), v_ai, 0), ci0);
+			const float32x4_t agci1 = UniformGf ? vmulq_laneq_f32(ci1, v_ai, 1) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi1 + kk), v_ai, 1), ci1);
+			const float32x4_t agci2 = UniformGf ? vmulq_laneq_f32(ci2, v_ai, 2) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi2 + kk), v_ai, 2), ci2);
 
 			float32x4_t ri0 = ip0, ri1 = ip1, ri2 = ip2;
 			if constexpr (LossyI)
 			{
-				ri0 = vmulq_f32(vvvi0, ri0);
-				ri1 = vmulq_f32(vvvi1, ri1);
-				ri2 = vmulq_f32(vvvi2, ri2);
+				ri0 = vmulq_laneq_f32(ri0, v_vvi, 0);
+				ri1 = vmulq_laneq_f32(ri1, v_vvi, 1);
+				ri2 = vmulq_laneq_f32(ri2, v_vvi, 2);
 			}
-			vst1q_f32(Ip0 + kk, vaddq_f32(ri0, vmulq_f32(agi0, ci0)));
-			vst1q_f32(Ip1 + kk, vaddq_f32(ri1, vmulq_f32(agi1, ci1)));
-			vst1q_f32(Ip2 + kk, vaddq_f32(ri2, vmulq_f32(agi2, ci2)));
+			vst1q_f32(Ip0 + kk, vaddq_f32(ri0, agci0));
+			vst1q_f32(Ip1 + kk, vaddq_f32(ri1, agci1));
+			vst1q_f32(Ip2 + kk, vaddq_f32(ri2, agci2));
+		};
+
+		for (; k + 12 <= fk1; k += 8)
+		{
+			const float32x4_t vp0m = vld1q_f32(Vp0 + k + 4);
+			const float32x4_t vp1m = vld1q_f32(Vp1 + k + 4);
+			step(k, vp0c, vp1c, vextq_f32(vp0c, vp0m, 1), vextq_f32(vp1c, vp1m, 1));
+			const float32x4_t vp0n = vld1q_f32(Vp0 + k + 8);
+			const float32x4_t vp1n = vld1q_f32(Vp1 + k + 8);
+			step(k + 4, vp0m, vp1m, vextq_f32(vp0m, vp0n, 1), vextq_f32(vp1m, vp1n, 1));
+			vp0c = vp0n;
+			vp1c = vp1n;
+		}
+		for (; k + 8 <= fk1; k += 4)
+		{
+			const float32x4_t vp0n = vld1q_f32(Vp0 + k + 4);
+			const float32x4_t vp1n = vld1q_f32(Vp1 + k + 4);
+			step(k, vp0c, vp1c, vextq_f32(vp0c, vp0n, 1), vextq_f32(vp1c, vp1n, 1));
+			vp0c = vp0n;
+			vp1c = vp1n;
+		}
+		if (k + 4 <= fk1)
+		{
+			step(k, vp0c, vp1c, vld1q_f32(Vp0 + k + 1), vld1q_f32(Vp1 + k + 1));
+			k += 4;
+		}
+	}
+#endif
+	for (; k < fk1; ++k)
+		scalarOne(k, I0[k - 1], I1[k - 1]);
+}
+
+//! Fused 6-component V(s, m) + I(s-1, m) kernel for 3-flux UPML slabs (maskV == maskI == 7)
+template <bool SIsC0, bool UniformGf>
+static ENGINE_CPU_NOINLINE void UpdateVIUpml3Fused(unsigned int fk0, unsigned int fk1,
+                                                   const VILineCtx& ctx,
+                                                   const Engine_CPU_Kernel::FastSeg& sv, const Engine_CPU_Kernel::FastSeg& si,
+                                                   const Engine_CPU_Kernel::FastUpml& upv, const Engine_CPU_Kernel::FastUpml& upi,
+                                                   float* __restrict const Fv[3], float* __restrict const Fi[3])
+{
+	float* __restrict V0 = ctx.V0; float* __restrict V1 = ctx.V1; float* __restrict V2 = ctx.V2;
+	const float* __restrict I0 = ctx.I0; const float* __restrict I1 = ctx.I1; const float* __restrict I2 = ctx.I2;
+	const float* __restrict Vp0 = ctx.Vp0; const float* __restrict Vp1 = ctx.Vp1; const float* __restrict Vp2 = ctx.Vp2;
+	float* __restrict Ip0 = ctx.Ip0; float* __restrict Ip1 = ctx.Ip1; float* __restrict Ip2 = ctx.Ip2;
+	const float* __restrict I_mA = ctx.I_mA; const float* __restrict I_mB = ctx.I_mB;
+	const float* __restrict Vp_mA = ctx.Vp_mA; const float* __restrict Vp_mB = ctx.Vp_mB;
+	const float* __restrict gfv0 = ctx.gfv0; const float* __restrict gfv1 = ctx.gfv1; const float* __restrict gfv2 = ctx.gfv2;
+	const float* __restrict gfi0 = ctx.gfi0; const float* __restrict gfi1 = ctx.gfi1; const float* __restrict gfi2 = ctx.gfi2;
+	float* __restrict Fv0 = Fv[0]; float* __restrict Fv1 = Fv[1]; float* __restrict Fv2 = Fv[2];
+	float* __restrict Fi0 = Fi[0]; float* __restrict Fi1 = Fi[1]; float* __restrict Fi2 = Fi[2];
+
+	unsigned int k = fk0;
+	auto scalarOne = [&](unsigned int kk, float i0s, float i1s) ENGINE_CPU_LAMBDA_INLINE {
+		const float i0c = I0[kk], i1c = I1[kk], i2c = I2[kk];
+		const float ip0 = Ip0[kk], ip1 = Ip1[kk], ip2 = Ip2[kk];
+		float cv0, cv1, cv2;
+		if constexpr (SIsC0)
+		{
+			cv0 = ((i2c - I_mA[kk]) - i1c) + i1s;
+			cv1 = ((i0c - i0s) - i2c) + ip2;
+			cv2 = ((i1c - ip1) - i0c) + I_mB[kk];
+		}
+		else
+		{
+			cv0 = ((i2c - ip2) - i1c) + i1s;
+			cv1 = ((i0c - i0s) - i2c) + I_mA[kk];
+			cv2 = ((i1c - I_mB[kk]) - i0c) + ip0;
+		}
+		const float agv0 = UniformGf ? sv.a[0] : (sv.a[0] * gfv0[kk]);
+		const float agv1 = UniformGf ? sv.a[1] : (sv.a[1] * gfv1[kk]);
+		const float agv2 = UniformGf ? sv.a[2] : (sv.a[2] * gfv2[kk]);
+		const float fnv0 = sv.vv[0] * Fv0[kk] + agv0 * cv0;
+		const float vn0 = upv.uvv[0] * V0[kk] - upv.ufo[0] * Fv0[kk] + upv.ufn[0] * fnv0;
+		Fv0[kk] = fnv0; V0[kk] = vn0;
+		const float fnv1 = sv.vv[1] * Fv1[kk] + agv1 * cv1;
+		const float vn1 = upv.uvv[1] * V1[kk] - upv.ufo[1] * Fv1[kk] + upv.ufn[1] * fnv1;
+		Fv1[kk] = fnv1; V1[kk] = vn1;
+		const float fnv2 = sv.vv[2] * Fv2[kk] + agv2 * cv2;
+		const float vn2 = upv.uvv[2] * V2[kk] - upv.ufo[2] * Fv2[kk] + upv.ufn[2] * fnv2;
+		Fv2[kk] = fnv2; V2[kk] = vn2;
+
+		const float vp0 = Vp0[kk], vp1 = Vp1[kk], vp2 = Vp2[kk];
+		float ci0, ci1, ci2;
+		if constexpr (SIsC0)
+		{
+			ci0 = ((vp2 - Vp_mA[kk]) - vp1) + Vp1[kk + 1];
+			ci1 = ((vp0 - Vp0[kk + 1]) - vp2) + vn2;
+			ci2 = ((vp1 - vn1) - vp0) + Vp_mB[kk];
+		}
+		else
+		{
+			ci0 = ((vp2 - vn2) - vp1) + Vp1[kk + 1];
+			ci1 = ((vp0 - Vp0[kk + 1]) - vp2) + Vp_mA[kk];
+			ci2 = ((vp1 - Vp_mB[kk]) - vp0) + vn0;
+		}
+		const float agi0 = UniformGf ? si.a[0] : (si.a[0] * gfi0[kk]);
+		const float agi1 = UniformGf ? si.a[1] : (si.a[1] * gfi1[kk]);
+		const float agi2 = UniformGf ? si.a[2] : (si.a[2] * gfi2[kk]);
+		const float fni0 = si.vv[0] * Fi0[kk] + agi0 * ci0;
+		Ip0[kk] = upi.uvv[0] * ip0 - upi.ufo[0] * Fi0[kk] + upi.ufn[0] * fni0;
+		Fi0[kk] = fni0;
+		const float fni1 = si.vv[1] * Fi1[kk] + agi1 * ci1;
+		Ip1[kk] = upi.uvv[1] * ip1 - upi.ufo[1] * Fi1[kk] + upi.ufn[1] * fni1;
+		Fi1[kk] = fni1;
+		const float fni2 = si.vv[2] * Fi2[kk] + agi2 * ci2;
+		Ip2[kk] = upi.uvv[2] * ip2 - upi.ufo[2] * Fi2[kk] + upi.ufn[2] * fni2;
+		Fi2[kk] = fni2;
+	};
+	if (k == 0 && k < fk1 && !FirstInVector(fk1))
+	{
+		scalarOne(0, I0[0], I1[0]);
+		k = 1;
+	}
+#if defined(OPENEMS_CPU_HAS_NEON)
+	if (k + 4 <= fk1)
+	{
+		// Direct 128-bit vector loads from padded 4-float arrays -> 10 NEON regs, zero prologue spills
+		const float32x4_t v_av   = vld1q_f32(sv.a);
+		const float32x4_t v_vvv  = vld1q_f32(sv.vv);
+		const float32x4_t v_uvvv = vld1q_f32(upv.uvv);
+		const float32x4_t v_ufov = vld1q_f32(upv.ufo);
+		const float32x4_t v_ufnv = vld1q_f32(upv.ufn);
+
+		const float32x4_t v_ai   = vld1q_f32(si.a);
+		const float32x4_t v_vvi  = vld1q_f32(si.vv);
+		const float32x4_t v_uvvi = vld1q_f32(upi.uvv);
+		const float32x4_t v_ufoi = vld1q_f32(upi.ufo);
+		const float32x4_t v_ufni = vld1q_f32(upi.ufn);
+
+		float32x4_t i0_prev = vdupq_n_f32(I0[k > 0 ? k - 1 : 0]);
+		float32x4_t i1_prev = vdupq_n_f32(I1[k > 0 ? k - 1 : 0]);
+		float32x4_t vp0c = vld1q_f32(Vp0 + k);
+		float32x4_t vp1c = vld1q_f32(Vp1 + k);
+
+		auto step = [&](unsigned int kk, float32x4_t vp0_cur, float32x4_t vp1_cur, float32x4_t vp0_zp, float32x4_t vp1_zp) ENGINE_CPU_LAMBDA_INLINE {
+			const float32x4_t i0c = vld1q_f32(I0 + kk);
+			const float32x4_t i1c = vld1q_f32(I1 + kk);
+			const float32x4_t i2c = vld1q_f32(I2 + kk);
+			const float32x4_t i0_zm = vextq_f32(i0_prev, i0c, 3);
+			const float32x4_t i1_zm = vextq_f32(i1_prev, i1c, 3);
+			i0_prev = i0c;
+			i1_prev = i1c;
+
+			const float32x4_t imA = vld1q_f32(I_mA + kk);
+			const float32x4_t imB = vld1q_f32(I_mB + kk);
+			const float32x4_t ip0 = vld1q_f32(Ip0 + kk);
+			const float32x4_t ip1 = vld1q_f32(Ip1 + kk);
+			const float32x4_t ip2 = vld1q_f32(Ip2 + kk);
+
+			float32x4_t cv0, cv1, cv2;
+			if constexpr (SIsC0)
+			{
+				cv0 = vaddq_f32(vsubq_f32(vsubq_f32(i2c, imA), i1c), i1_zm);
+				cv1 = vaddq_f32(vsubq_f32(vsubq_f32(i0c, i0_zm), i2c), ip2);
+				cv2 = vaddq_f32(vsubq_f32(vsubq_f32(i1c, ip1), i0c), imB);
+			}
+			else
+			{
+				cv0 = vaddq_f32(vsubq_f32(vsubq_f32(i2c, ip2), i1c), i1_zm);
+				cv1 = vaddq_f32(vsubq_f32(vsubq_f32(i0c, i0_zm), i2c), imA);
+				cv2 = vaddq_f32(vsubq_f32(vsubq_f32(i1c, imB), i0c), ip0);
+			}
+
+			const float32x4_t agcv0 = UniformGf ? vmulq_laneq_f32(cv0, v_av, 0) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv0 + kk), v_av, 0), cv0);
+			const float32x4_t agcv1 = UniformGf ? vmulq_laneq_f32(cv1, v_av, 1) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv1 + kk), v_av, 1), cv1);
+			const float32x4_t agcv2 = UniformGf ? vmulq_laneq_f32(cv2, v_av, 2) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv2 + kk), v_av, 2), cv2);
+
+			const float32x4_t fv0 = vld1q_f32(Fv0 + kk);
+			const float32x4_t fnv0 = vaddq_f32(vmulq_laneq_f32(fv0, v_vvv, 0), agcv0);
+			const float32x4_t vn0 = vaddq_f32(vsubq_f32(vmulq_laneq_f32(vld1q_f32(V0 + kk), v_uvvv, 0), vmulq_laneq_f32(fv0, v_ufov, 0)), vmulq_laneq_f32(fnv0, v_ufnv, 0));
+			vst1q_f32(V0 + kk, vn0);
+			vst1q_f32(Fv0 + kk, fnv0);
+
+			const float32x4_t fv1 = vld1q_f32(Fv1 + kk);
+			const float32x4_t fnv1 = vaddq_f32(vmulq_laneq_f32(fv1, v_vvv, 1), agcv1);
+			const float32x4_t vn1 = vaddq_f32(vsubq_f32(vmulq_laneq_f32(vld1q_f32(V1 + kk), v_uvvv, 1), vmulq_laneq_f32(fv1, v_ufov, 1)), vmulq_laneq_f32(fnv1, v_ufnv, 1));
+			vst1q_f32(V1 + kk, vn1);
+			vst1q_f32(Fv1 + kk, fnv1);
+
+			const float32x4_t fv2 = vld1q_f32(Fv2 + kk);
+			const float32x4_t fnv2 = vaddq_f32(vmulq_laneq_f32(fv2, v_vvv, 2), agcv2);
+			const float32x4_t vn2 = vaddq_f32(vsubq_f32(vmulq_laneq_f32(vld1q_f32(V2 + kk), v_uvvv, 2), vmulq_laneq_f32(fv2, v_ufov, 2)), vmulq_laneq_f32(fnv2, v_ufnv, 2));
+			vst1q_f32(V2 + kk, vn2);
+			vst1q_f32(Fv2 + kk, fnv2);
+
+			const float32x4_t vp2c = vld1q_f32(Vp2 + kk);
+			const float32x4_t vpmA = vld1q_f32(Vp_mA + kk);
+			const float32x4_t vpmB = vld1q_f32(Vp_mB + kk);
+
+			float32x4_t ci0, ci1, ci2;
+			if constexpr (SIsC0)
+			{
+				ci0 = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vpmA), vp1_cur), vp1_zp);
+				ci1 = vaddq_f32(vsubq_f32(vsubq_f32(vp0_cur, vp0_zp), vp2c), vn2);
+				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1_cur, vn1), vp0_cur), vpmB);
+			}
+			else
+			{
+				ci0 = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vn2), vp1_cur), vp1_zp);
+				ci1 = vaddq_f32(vsubq_f32(vsubq_f32(vp0_cur, vp0_zp), vp2c), vpmA);
+				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1_cur, vpmB), vp0_cur), vn0);
+			}
+
+			const float32x4_t agci0 = UniformGf ? vmulq_laneq_f32(ci0, v_ai, 0) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi0 + kk), v_ai, 0), ci0);
+			const float32x4_t agci1 = UniformGf ? vmulq_laneq_f32(ci1, v_ai, 1) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi1 + kk), v_ai, 1), ci1);
+			const float32x4_t agci2 = UniformGf ? vmulq_laneq_f32(ci2, v_ai, 2) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi2 + kk), v_ai, 2), ci2);
+
+			const float32x4_t fi0 = vld1q_f32(Fi0 + kk);
+			const float32x4_t fni0 = vaddq_f32(vmulq_laneq_f32(fi0, v_vvi, 0), agci0);
+			vst1q_f32(Ip0 + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(ip0, v_uvvi, 0), vmulq_laneq_f32(fi0, v_ufoi, 0)), vmulq_laneq_f32(fni0, v_ufni, 0)));
+			vst1q_f32(Fi0 + kk, fni0);
+
+			const float32x4_t fi1 = vld1q_f32(Fi1 + kk);
+			const float32x4_t fni1 = vaddq_f32(vmulq_laneq_f32(fi1, v_vvi, 1), agci1);
+			vst1q_f32(Ip1 + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(ip1, v_uvvi, 1), vmulq_laneq_f32(fi1, v_ufoi, 1)), vmulq_laneq_f32(fni1, v_ufni, 1)));
+			vst1q_f32(Fi1 + kk, fni1);
+
+			const float32x4_t fi2 = vld1q_f32(Fi2 + kk);
+			const float32x4_t fni2 = vaddq_f32(vmulq_laneq_f32(fi2, v_vvi, 2), agci2);
+			vst1q_f32(Ip2 + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(ip2, v_uvvi, 2), vmulq_laneq_f32(fi2, v_ufoi, 2)), vmulq_laneq_f32(fni2, v_ufni, 2)));
+			vst1q_f32(Fi2 + kk, fni2);
 		};
 
 		for (; k + 8 <= fk1; k += 4)
 		{
 			const float32x4_t vp0n = vld1q_f32(Vp0 + k + 4);
 			const float32x4_t vp1n = vld1q_f32(Vp1 + k + 4);
-			step(k, vextq_f32(vp0c, vp0n, 1), vextq_f32(vp1c, vp1n, 1));
+			step(k, vp0c, vp1c, vextq_f32(vp0c, vp0n, 1), vextq_f32(vp1c, vp1n, 1));
 			vp0c = vp0n;
 			vp1c = vp1n;
 		}
 		if (k + 4 <= fk1)
 		{
-			step(k, vld1q_f32(Vp0 + k + 1), vld1q_f32(Vp1 + k + 1));
+			step(k, vp0c, vp1c, vld1q_f32(Vp0 + k + 1), vld1q_f32(Vp1 + k + 1));
 			k += 4;
 		}
 	}
@@ -1194,28 +1525,26 @@ static ENGINE_CPU_NOINLINE void UpdateVIFused(unsigned int fk0, unsigned int fk1
 //! Fused 6-component V(s, m) + I(s-1, m) kernel for single-flux UPML slabs (maskV == maskI == (1<<FluxComp))
 template <int FluxComp, bool SIsC0, bool UniformGf>
 static ENGINE_CPU_NOINLINE void UpdateVIUpml1Fused(unsigned int fk0, unsigned int fk1,
-                                                   float* __restrict V0, float* __restrict V1, float* __restrict V2,
-                                                   const float* __restrict I0, const float* __restrict I1, const float* __restrict I2,
-                                                   const float* __restrict Vp0, const float* __restrict Vp1, const float* __restrict Vp2,
-                                                   float* __restrict Ip0, float* __restrict Ip1, float* __restrict Ip2,
-                                                   ptrdiff_t dMv, ptrdiff_t dMi,
+                                                   const VILineCtx& ctx,
                                                    const Engine_CPU_Kernel::FastSeg& sv, const Engine_CPU_Kernel::FastSeg& si,
                                                    const Engine_CPU_Kernel::FastUpml& upv, const Engine_CPU_Kernel::FastUpml& upi,
-                                                   float* __restrict Fv, float* __restrict Fi,
-                                                   const float* __restrict gfv0, const float* __restrict gfv1, const float* __restrict gfv2,
-                                                   const float* __restrict gfi0, const float* __restrict gfi1, const float* __restrict gfi2)
+                                                   float* __restrict Fv, float* __restrict Fi)
 {
+	float* __restrict V0 = ctx.V0; float* __restrict V1 = ctx.V1; float* __restrict V2 = ctx.V2;
+	const float* __restrict I0 = ctx.I0; const float* __restrict I1 = ctx.I1; const float* __restrict I2 = ctx.I2;
+	const float* __restrict Vp0 = ctx.Vp0; const float* __restrict Vp1 = ctx.Vp1; const float* __restrict Vp2 = ctx.Vp2;
+	float* __restrict Ip0 = ctx.Ip0; float* __restrict Ip1 = ctx.Ip1; float* __restrict Ip2 = ctx.Ip2;
+	const float* __restrict I_mA = ctx.I_mA; const float* __restrict I_mB = ctx.I_mB;
+	const float* __restrict Vp_mA = ctx.Vp_mA; const float* __restrict Vp_mB = ctx.Vp_mB;
+	const float* __restrict gfv0 = ctx.gfv0; const float* __restrict gfv1 = ctx.gfv1; const float* __restrict gfv2 = ctx.gfv2;
+	const float* __restrict gfi0 = ctx.gfi0; const float* __restrict gfi1 = ctx.gfi1; const float* __restrict gfi2 = ctx.gfi2;
+
 	const float av0 = sv.a[0], av1 = sv.a[1], av2 = sv.a[2];
 	const float vvv0 = sv.vv[0], vvv1 = sv.vv[1], vvv2 = sv.vv[2];
 	const float uvv_v = upv.uvv[FluxComp], ufo_v = upv.ufo[FluxComp], ufn_v = upv.ufn[FluxComp];
 	const float ai0 = si.a[0], ai1 = si.a[1], ai2 = si.a[2];
 	const float vvi0 = si.vv[0], vvi1 = si.vv[1], vvi2 = si.vv[2];
 	const float uvv_i = upi.uvv[FluxComp], ufo_i = upi.ufo[FluxComp], ufn_i = upi.ufn[FluxComp];
-
-	const float* __restrict I_mA = I2 + dMv;
-	const float* __restrict I_mB = (SIsC0 ? I0 : I1) + dMv;
-	const float* __restrict Vp_mA = Vp2 + dMi;
-	const float* __restrict Vp_mB = (SIsC0 ? Vp0 : Vp1) + dMi;
 
 	unsigned int k = fk0;
 	auto scalarOne = [&](unsigned int kk, float i0s, float i1s) ENGINE_CPU_LAMBDA_INLINE {
@@ -1278,12 +1607,12 @@ static ENGINE_CPU_NOINLINE void UpdateVIUpml1Fused(unsigned int fk0, unsigned in
 #if defined(OPENEMS_CPU_HAS_NEON)
 	if (k + 4 <= fk1)
 	{
-		const float32x4_t vav0 = vdupq_n_f32(av0), vav1 = vdupq_n_f32(av1), vav2 = vdupq_n_f32(av2);
-		const float32x4_t vvvv0 = vdupq_n_f32(vvv0), vvvv1 = vdupq_n_f32(vvv1), vvvv2 = vdupq_n_f32(vvv2);
-		const float32x4_t vuvv_v = vdupq_n_f32(uvv_v), vufo_v = vdupq_n_f32(ufo_v), vufn_v = vdupq_n_f32(ufn_v);
-		const float32x4_t vai0 = vdupq_n_f32(ai0), vai1 = vdupq_n_f32(ai1), vai2 = vdupq_n_f32(ai2);
-		const float32x4_t vvvi0 = vdupq_n_f32(vvi0), vvvi1 = vdupq_n_f32(vvi1), vvvi2 = vdupq_n_f32(vvi2);
-		const float32x4_t vuvv_i = vdupq_n_f32(uvv_i), vufo_i = vdupq_n_f32(ufo_i), vufn_i = vdupq_n_f32(ufn_i);
+		const float32x4_t v_av = {av0, av1, av2, 0.0f};
+		const float32x4_t v_vvv = {vvv0, vvv1, vvv2, 0.0f};
+		const float32x4_t v_ai = {ai0, ai1, ai2, 0.0f};
+		const float32x4_t v_vvi = {vvi0, vvi1, vvi2, 0.0f};
+		const float32x4_t v_uv = {uvv_v, ufo_v, ufn_v, 0.0f};
+		const float32x4_t v_ui = {uvv_i, ufo_i, ufn_i, 0.0f};
 
 		float32x4_t i0_prev = vdupq_n_f32(I0[k > 0 ? k - 1 : 0]);
 		float32x4_t i1_prev = vdupq_n_f32(I1[k > 0 ? k - 1 : 0]);
@@ -1319,9 +1648,9 @@ static ENGINE_CPU_NOINLINE void UpdateVIUpml1Fused(unsigned int fk0, unsigned in
 				cv2 = vaddq_f32(vsubq_f32(vsubq_f32(i1c, imB), i0c), ip0);
 			}
 
-			const float32x4_t agv0 = UniformGf ? vav0 : vmulq_f32(vav0, vld1q_f32(gfv0 + kk));
-			const float32x4_t agv1 = UniformGf ? vav1 : vmulq_f32(vav1, vld1q_f32(gfv1 + kk));
-			const float32x4_t agv2 = UniformGf ? vav2 : vmulq_f32(vav2, vld1q_f32(gfv2 + kk));
+			const float32x4_t agcv0 = UniformGf ? vmulq_laneq_f32(cv0, v_av, 0) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv0 + kk), v_av, 0), cv0);
+			const float32x4_t agcv1 = UniformGf ? vmulq_laneq_f32(cv1, v_av, 1) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv1 + kk), v_av, 1), cv1);
+			const float32x4_t agcv2 = UniformGf ? vmulq_laneq_f32(cv2, v_av, 2) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv2 + kk), v_av, 2), cv2);
 
 			const float32x4_t rv0 = vld1q_f32(V0 + kk);
 			const float32x4_t rv1 = vld1q_f32(V1 + kk);
@@ -1330,32 +1659,32 @@ static ENGINE_CPU_NOINLINE void UpdateVIUpml1Fused(unsigned int fk0, unsigned in
 			if constexpr (FluxComp == 0)
 			{
 				const float32x4_t fv = vld1q_f32(Fv + kk);
-				const float32x4_t fn = vaddq_f32(vmulq_f32(vvvv0, fv), vmulq_f32(agv0, cv0));
-				vn0 = vaddq_f32(vsubq_f32(vmulq_f32(vuvv_v, rv0), vmulq_f32(vufo_v, fv)), vmulq_f32(vufn_v, fn));
+				const float32x4_t fn = vaddq_f32(vmulq_laneq_f32(fv, v_vvv, 0), agcv0);
+				vn0 = vaddq_f32(vsubq_f32(vmulq_laneq_f32(rv0, v_uv, 0), vmulq_laneq_f32(fv, v_uv, 1)), vmulq_laneq_f32(fn, v_uv, 2));
 				vst1q_f32(Fv + kk, fn);
 			}
 			else
-				vn0 = vaddq_f32(vmulq_f32(vvvv0, rv0), vmulq_f32(agv0, cv0));
+				vn0 = vaddq_f32(vmulq_laneq_f32(rv0, v_vvv, 0), agcv0);
 
 			if constexpr (FluxComp == 1)
 			{
 				const float32x4_t fv = vld1q_f32(Fv + kk);
-				const float32x4_t fn = vaddq_f32(vmulq_f32(vvvv1, fv), vmulq_f32(agv1, cv1));
-				vn1 = vaddq_f32(vsubq_f32(vmulq_f32(vuvv_v, rv1), vmulq_f32(vufo_v, fv)), vmulq_f32(vufn_v, fn));
+				const float32x4_t fn = vaddq_f32(vmulq_laneq_f32(fv, v_vvv, 1), agcv1);
+				vn1 = vaddq_f32(vsubq_f32(vmulq_laneq_f32(rv1, v_uv, 0), vmulq_laneq_f32(fv, v_uv, 1)), vmulq_laneq_f32(fn, v_uv, 2));
 				vst1q_f32(Fv + kk, fn);
 			}
 			else
-				vn1 = vaddq_f32(vmulq_f32(vvvv1, rv1), vmulq_f32(agv1, cv1));
+				vn1 = vaddq_f32(vmulq_laneq_f32(rv1, v_vvv, 1), agcv1);
 
 			if constexpr (FluxComp == 2)
 			{
 				const float32x4_t fv = vld1q_f32(Fv + kk);
-				const float32x4_t fn = vaddq_f32(vmulq_f32(vvvv2, fv), vmulq_f32(agv2, cv2));
-				vn2 = vaddq_f32(vsubq_f32(vmulq_f32(vuvv_v, rv2), vmulq_f32(vufo_v, fv)), vmulq_f32(vufn_v, fn));
+				const float32x4_t fn = vaddq_f32(vmulq_laneq_f32(fv, v_vvv, 2), agcv2);
+				vn2 = vaddq_f32(vsubq_f32(vmulq_laneq_f32(rv2, v_uv, 0), vmulq_laneq_f32(fv, v_uv, 1)), vmulq_laneq_f32(fn, v_uv, 2));
 				vst1q_f32(Fv + kk, fn);
 			}
 			else
-				vn2 = vaddq_f32(vmulq_f32(vvvv2, rv2), vmulq_f32(agv2, cv2));
+				vn2 = vaddq_f32(vmulq_laneq_f32(rv2, v_vvv, 2), agcv2);
 
 			vst1q_f32(V0 + kk, vn0);
 			vst1q_f32(V1 + kk, vn1);
@@ -1379,39 +1708,39 @@ static ENGINE_CPU_NOINLINE void UpdateVIUpml1Fused(unsigned int fk0, unsigned in
 				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1c, vpmB), vp0c), vn0);
 			}
 
-			const float32x4_t agi0 = UniformGf ? vai0 : vmulq_f32(vai0, vld1q_f32(gfi0 + kk));
-			const float32x4_t agi1 = UniformGf ? vai1 : vmulq_f32(vai1, vld1q_f32(gfi1 + kk));
-			const float32x4_t agi2 = UniformGf ? vai2 : vmulq_f32(vai2, vld1q_f32(gfi2 + kk));
+			const float32x4_t agci0 = UniformGf ? vmulq_laneq_f32(ci0, v_ai, 0) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi0 + kk), v_ai, 0), ci0);
+			const float32x4_t agci1 = UniformGf ? vmulq_laneq_f32(ci1, v_ai, 1) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi1 + kk), v_ai, 1), ci1);
+			const float32x4_t agci2 = UniformGf ? vmulq_laneq_f32(ci2, v_ai, 2) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi2 + kk), v_ai, 2), ci2);
 
 			if constexpr (FluxComp == 0)
 			{
 				const float32x4_t fi = vld1q_f32(Fi + kk);
-				const float32x4_t fn = vaddq_f32(vmulq_f32(vvvi0, fi), vmulq_f32(agi0, ci0));
-				vst1q_f32(Ip0 + kk, vaddq_f32(vsubq_f32(vmulq_f32(vuvv_i, ip0), vmulq_f32(vufo_i, fi)), vmulq_f32(vufn_i, fn)));
+				const float32x4_t fn = vaddq_f32(vmulq_laneq_f32(fi, v_vvi, 0), agci0);
+				vst1q_f32(Ip0 + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(ip0, v_ui, 0), vmulq_laneq_f32(fi, v_ui, 1)), vmulq_laneq_f32(fn, v_ui, 2)));
 				vst1q_f32(Fi + kk, fn);
 			}
 			else
-				vst1q_f32(Ip0 + kk, vaddq_f32(vmulq_f32(vvvi0, ip0), vmulq_f32(agi0, ci0)));
+				vst1q_f32(Ip0 + kk, vaddq_f32(vmulq_laneq_f32(ip0, v_vvi, 0), agci0));
 
 			if constexpr (FluxComp == 1)
 			{
 				const float32x4_t fi = vld1q_f32(Fi + kk);
-				const float32x4_t fn = vaddq_f32(vmulq_f32(vvvi1, fi), vmulq_f32(agi1, ci1));
-				vst1q_f32(Ip1 + kk, vaddq_f32(vsubq_f32(vmulq_f32(vuvv_i, ip1), vmulq_f32(vufo_i, fi)), vmulq_f32(vufn_i, fn)));
+				const float32x4_t fn = vaddq_f32(vmulq_laneq_f32(fi, v_vvi, 1), agci1);
+				vst1q_f32(Ip1 + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(ip1, v_ui, 0), vmulq_laneq_f32(fi, v_ui, 1)), vmulq_laneq_f32(fn, v_ui, 2)));
 				vst1q_f32(Fi + kk, fn);
 			}
 			else
-				vst1q_f32(Ip1 + kk, vaddq_f32(vmulq_f32(vvvi1, ip1), vmulq_f32(agi1, ci1)));
+				vst1q_f32(Ip1 + kk, vaddq_f32(vmulq_laneq_f32(ip1, v_vvi, 1), agci1));
 
 			if constexpr (FluxComp == 2)
 			{
 				const float32x4_t fi = vld1q_f32(Fi + kk);
-				const float32x4_t fn = vaddq_f32(vmulq_f32(vvvi2, fi), vmulq_f32(agi2, ci2));
-				vst1q_f32(Ip2 + kk, vaddq_f32(vsubq_f32(vmulq_f32(vuvv_i, ip2), vmulq_f32(vufo_i, fi)), vmulq_f32(vufn_i, fn)));
+				const float32x4_t fn = vaddq_f32(vmulq_laneq_f32(fi, v_vvi, 2), agci2);
+				vst1q_f32(Ip2 + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(ip2, v_ui, 0), vmulq_laneq_f32(fi, v_ui, 1)), vmulq_laneq_f32(fn, v_ui, 2)));
 				vst1q_f32(Fi + kk, fn);
 			}
 			else
-				vst1q_f32(Ip2 + kk, vaddq_f32(vmulq_f32(vvvi2, ip2), vmulq_f32(agi2, ci2)));
+				vst1q_f32(Ip2 + kk, vaddq_f32(vmulq_laneq_f32(ip2, v_vvi, 2), agci2));
 		};
 
 		for (; k + 8 <= fk1; k += 4)
@@ -1433,35 +1762,979 @@ static ENGINE_CPU_NOINLINE void UpdateVIUpml1Fused(unsigned int fk0, unsigned in
 		scalarOne(k, I0[k - 1], I1[k - 1]);
 }
 
+//! Unified single-field chunked 3-flux UPML kernel (handles all-3-prof UPML_PROFILE and 4+ packed UPML cells)
+template <bool IsCurr>
+static ENGINE_CPU_NOINLINE void UpdateUpmlVec(unsigned int fk0, unsigned int fk1, unsigned int segK0,
+                                              const Engine_CPU_Kernel::UpmlChunk* __restrict chunks,
+                                              float* __restrict X0, float* __restrict X1, float* __restrict X2,
+                                              const float* __restrict Y0, const float* __restrict Y1, const float* __restrict Y2,
+                                              ptrdiff_t d0, ptrdiff_t d1,
+                                              float* __restrict F0, float* __restrict F1, float* __restrict F2)
+{
+	const float* __restrict Y0_d1 = Y0 + d1;
+	const float* __restrict Y2_d1 = Y2 + d1;
+	const float* __restrict Y1_d0 = Y1 + d0;
+	const float* __restrict Y2_d0 = Y2 + d0;
+	unsigned int k = fk0;
+	auto scalarOne = [&](unsigned int kk, float y0s, float y1s) ENGINE_CPU_LAMBDA_INLINE {
+		const unsigned int off = kk - segK0;
+		const Engine_CPU_Kernel::UpmlChunk& ch = chunks[off >> 2];
+		const unsigned int lane = off & 3u;
+		const float y0c = Y0[kk], y1c = Y1[kk], y2c = Y2[kk];
+		const float c0 = ((y2c - Y2_d1[kk]) - y1c) + y1s;
+		const float c1 = ((y0c - y0s) - y2c) + Y2_d0[kk];
+		const float c2 = ((y1c - Y1_d0[kk]) - y0c) + Y0_d1[kk];
+		{
+			const float f = F0[kk];
+			const float fn = ch.vv[0][lane] * f + ch.ag[0][lane] * c0;
+			X0[kk] = ch.uvv[0][lane] * X0[kk] - ch.ufo[0][lane] * f + ch.ufn[0][lane] * fn;
+			F0[kk] = fn;
+		}
+		{
+			const float f = F1[kk];
+			const float fn = ch.vv[1][lane] * f + ch.ag[1][lane] * c1;
+			X1[kk] = ch.uvv[1][lane] * X1[kk] - ch.ufo[1][lane] * f + ch.ufn[1][lane] * fn;
+			F1[kk] = fn;
+		}
+		{
+			const float f = F2[kk];
+			const float fn = ch.vv[2][lane] * f + ch.ag[2][lane] * c2;
+			X2[kk] = ch.uvv[2][lane] * X2[kk] - ch.ufo[2][lane] * f + ch.ufn[2][lane] * fn;
+			F2[kk] = fn;
+		}
+	};
+#if defined(OPENEMS_CPU_HAS_NEON)
+	if (((k - segK0) & 3u) == 0 && k + 4 <= fk1)
+	{
+		const Engine_CPU_Kernel::UpmlChunk* ch = chunks + ((k - segK0) >> 2);
+		auto body = [&](unsigned int kk, const Engine_CPU_Kernel::UpmlChunk& c,
+		                float32x4_t y0c, float32x4_t y1c, float32x4_t y0_s, float32x4_t y1_s) ENGINE_CPU_LAMBDA_INLINE {
+			const float32x4_t y2c = vld1q_f32(Y2 + kk);
+			const float32x4_t c0 = vaddq_f32(vsubq_f32(vsubq_f32(y2c, vld1q_f32(Y2_d1 + kk)), y1c), y1_s);
+			const float32x4_t c1 = vaddq_f32(vsubq_f32(vsubq_f32(y0c, y0_s), y2c), vld1q_f32(Y2_d0 + kk));
+			const float32x4_t c2 = vaddq_f32(vsubq_f32(vsubq_f32(y1c, vld1q_f32(Y1_d0 + kk)), y0c), vld1q_f32(Y0_d1 + kk));
+			{
+				const float32x4_t f = vld1q_f32(F0 + kk);
+				const float32x4_t fn = vaddq_f32(vmulq_f32(vld1q_f32(c.vv[0]), f), vmulq_f32(vld1q_f32(c.ag[0]), c0));
+				const float32x4_t xf = vsubq_f32(vmulq_f32(vld1q_f32(c.uvv[0]), vld1q_f32(X0 + kk)), vmulq_f32(vld1q_f32(c.ufo[0]), f));
+				vst1q_f32(X0 + kk, vaddq_f32(xf, vmulq_f32(vld1q_f32(c.ufn[0]), fn)));
+				vst1q_f32(F0 + kk, fn);
+			}
+			{
+				const float32x4_t f = vld1q_f32(F1 + kk);
+				const float32x4_t fn = vaddq_f32(vmulq_f32(vld1q_f32(c.vv[1]), f), vmulq_f32(vld1q_f32(c.ag[1]), c1));
+				const float32x4_t xf = vsubq_f32(vmulq_f32(vld1q_f32(c.uvv[1]), vld1q_f32(X1 + kk)), vmulq_f32(vld1q_f32(c.ufo[1]), f));
+				vst1q_f32(X1 + kk, vaddq_f32(xf, vmulq_f32(vld1q_f32(c.ufn[1]), fn)));
+				vst1q_f32(F1 + kk, fn);
+			}
+			{
+				const float32x4_t f = vld1q_f32(F2 + kk);
+				const float32x4_t fn = vaddq_f32(vmulq_f32(vld1q_f32(c.vv[2]), f), vmulq_f32(vld1q_f32(c.ag[2]), c2));
+				const float32x4_t xf = vsubq_f32(vmulq_f32(vld1q_f32(c.uvv[2]), vld1q_f32(X2 + kk)), vmulq_f32(vld1q_f32(c.ufo[2]), f));
+				vst1q_f32(X2 + kk, vaddq_f32(xf, vmulq_f32(vld1q_f32(c.ufn[2]), fn)));
+				vst1q_f32(F2 + kk, fn);
+			}
+		};
+		if constexpr (!IsCurr)
+		{
+			float32x4_t y0_prev = vdupq_n_f32(Y0[k > 0 ? k - 1 : 0]);
+			float32x4_t y1_prev = vdupq_n_f32(Y1[k > 0 ? k - 1 : 0]);
+			for (; k + 4 <= fk1; k += 4, ++ch)
+			{
+				const float32x4_t y0c = vld1q_f32(Y0 + k);
+				const float32x4_t y1c = vld1q_f32(Y1 + k);
+				const float32x4_t y0_s = vextq_f32(y0_prev, y0c, 3);
+				const float32x4_t y1_s = vextq_f32(y1_prev, y1c, 3);
+				y0_prev = y0c;
+				y1_prev = y1c;
+				body(k, *ch, y0c, y1c, y0_s, y1_s);
+			}
+		}
+		else
+		{
+			float32x4_t y0c = vld1q_f32(Y0 + k);
+			float32x4_t y1c = vld1q_f32(Y1 + k);
+			for (; k + 8 <= fk1; k += 4, ++ch)
+			{
+				const float32x4_t y0n = vld1q_f32(Y0 + k + 4);
+				const float32x4_t y1n = vld1q_f32(Y1 + k + 4);
+				body(k, *ch, y0c, y1c, vextq_f32(y0c, y0n, 1), vextq_f32(y1c, y1n, 1));
+				y0c = y0n;
+				y1c = y1n;
+			}
+			if (k + 4 <= fk1)
+			{
+				body(k, *ch, y0c, y1c, vld1q_f32(Y0 + k + 1), vld1q_f32(Y1 + k + 1));
+				k += 4;
+			}
+		}
+	}
+#endif
+	for (; k < fk1; ++k)
+	{
+		const float y0s = IsCurr ? Y0[k + 1] : Y0[k > 0 ? k - 1 : 0];
+		const float y1s = IsCurr ? Y1[k + 1] : Y1[k > 0 ? k - 1 : 0];
+		scalarOne(k, y0s, y1s);
+	}
+}
+
+//! Fused 6-component V(s, m) + I(s-1, m) chunked UPML kernel (handles paired UPML_PROFILE & UPML4 in registers)
+template <bool SIsC0>
+static ENGINE_CPU_NOINLINE void UpdateVIUpmlVec(unsigned int fk0, unsigned int fk1,
+                                                const VILineCtx& ctx,
+                                                unsigned int svK0, unsigned int siK0,
+                                                const Engine_CPU_Kernel::UpmlChunk* __restrict chunksV,
+                                                const Engine_CPU_Kernel::UpmlChunk* __restrict chunksI,
+                                                float* __restrict const Fv[3], float* __restrict const Fi[3])
+{
+	float* __restrict V0 = ctx.V0; float* __restrict V1 = ctx.V1; float* __restrict V2 = ctx.V2;
+	const float* __restrict I0 = ctx.I0; const float* __restrict I1 = ctx.I1; const float* __restrict I2 = ctx.I2;
+	const float* __restrict Vp0 = ctx.Vp0; const float* __restrict Vp1 = ctx.Vp1; const float* __restrict Vp2 = ctx.Vp2;
+	float* __restrict Ip0 = ctx.Ip0; float* __restrict Ip1 = ctx.Ip1; float* __restrict Ip2 = ctx.Ip2;
+	const float* __restrict I_mA = ctx.I_mA; const float* __restrict I_mB = ctx.I_mB;
+	const float* __restrict Vp_mA = ctx.Vp_mA; const float* __restrict Vp_mB = ctx.Vp_mB;
+	float* __restrict Fv0 = Fv[0]; float* __restrict Fv1 = Fv[1]; float* __restrict Fv2 = Fv[2];
+	float* __restrict Fi0 = Fi[0]; float* __restrict Fi1 = Fi[1]; float* __restrict Fi2 = Fi[2];
+
+	unsigned int k = fk0;
+	auto scalarOne = [&](unsigned int kk, float i0s, float i1s) ENGINE_CPU_LAMBDA_INLINE {
+		const unsigned int oV = kk - svK0, oI = kk - siK0;
+		const Engine_CPU_Kernel::UpmlChunk& cV = chunksV[oV >> 2];
+		const Engine_CPU_Kernel::UpmlChunk& cI = chunksI[oI >> 2];
+		const unsigned int lV = oV & 3u, lI = oI & 3u;
+		const float i0c = I0[kk], i1c = I1[kk], i2c = I2[kk];
+		const float ip0 = Ip0[kk], ip1 = Ip1[kk], ip2 = Ip2[kk];
+		float cv0, cv1, cv2;
+		if constexpr (SIsC0)
+		{
+			cv0 = ((i2c - I_mA[kk]) - i1c) + i1s;
+			cv1 = ((i0c - i0s) - i2c) + ip2;
+			cv2 = ((i1c - ip1) - i0c) + I_mB[kk];
+		}
+		else
+		{
+			cv0 = ((i2c - ip2) - i1c) + i1s;
+			cv1 = ((i0c - i0s) - i2c) + I_mA[kk];
+			cv2 = ((i1c - I_mB[kk]) - i0c) + ip0;
+		}
+		const float fv0 = Fv0[kk], fnv0 = cV.vv[0][lV] * fv0 + cV.ag[0][lV] * cv0;
+		const float vn0 = cV.uvv[0][lV] * V0[kk] - cV.ufo[0][lV] * fv0 + cV.ufn[0][lV] * fnv0;
+		V0[kk] = vn0; Fv0[kk] = fnv0;
+		const float fv1 = Fv1[kk], fnv1 = cV.vv[1][lV] * fv1 + cV.ag[1][lV] * cv1;
+		const float vn1 = cV.uvv[1][lV] * V1[kk] - cV.ufo[1][lV] * fv1 + cV.ufn[1][lV] * fnv1;
+		V1[kk] = vn1; Fv1[kk] = fnv1;
+		const float fv2 = Fv2[kk], fnv2 = cV.vv[2][lV] * fv2 + cV.ag[2][lV] * cv2;
+		const float vn2 = cV.uvv[2][lV] * V2[kk] - cV.ufo[2][lV] * fv2 + cV.ufn[2][lV] * fnv2;
+		V2[kk] = vn2; Fv2[kk] = fnv2;
+
+		const float vp0 = Vp0[kk], vp1 = Vp1[kk], vp2 = Vp2[kk];
+		float ci0, ci1, ci2;
+		if constexpr (SIsC0)
+		{
+			ci0 = ((vp2 - Vp_mA[kk]) - vp1) + Vp1[kk + 1];
+			ci1 = ((vp0 - Vp0[kk + 1]) - vp2) + vn2;
+			ci2 = ((vp1 - vn1) - vp0) + Vp_mB[kk];
+		}
+		else
+		{
+			ci0 = ((vp2 - vn2) - vp1) + Vp1[kk + 1];
+			ci1 = ((vp0 - Vp0[kk + 1]) - vp2) + Vp_mA[kk];
+			ci2 = ((vp1 - Vp_mB[kk]) - vp0) + vn0;
+		}
+		const float fi0 = Fi0[kk], fni0 = cI.vv[0][lI] * fi0 + cI.ag[0][lI] * ci0;
+		Ip0[kk] = cI.uvv[0][lI] * ip0 - cI.ufo[0][lI] * fi0 + cI.ufn[0][lI] * fni0;
+		Fi0[kk] = fni0;
+		const float fi1 = Fi1[kk], fni1 = cI.vv[1][lI] * fi1 + cI.ag[1][lI] * ci1;
+		Ip1[kk] = cI.uvv[1][lI] * ip1 - cI.ufo[1][lI] * fi1 + cI.ufn[1][lI] * fni1;
+		Fi1[kk] = fni1;
+		const float fi2 = Fi2[kk], fni2 = cI.vv[2][lI] * fi2 + cI.ag[2][lI] * ci2;
+		Ip2[kk] = cI.uvv[2][lI] * ip2 - cI.ufo[2][lI] * fi2 + cI.ufn[2][lI] * fni2;
+		Fi2[kk] = fni2;
+	};
+#if defined(OPENEMS_CPU_HAS_NEON)
+	if (((k - svK0) & 3u) == 0 && ((k - siK0) & 3u) == 0 && k + 4 <= fk1)
+	{
+		const Engine_CPU_Kernel::UpmlChunk* chV = chunksV + ((k - svK0) >> 2);
+		const Engine_CPU_Kernel::UpmlChunk* chI = chunksI + ((k - siK0) >> 2);
+		float32x4_t i0_prev = vdupq_n_f32(I0[k > 0 ? k - 1 : 0]);
+		float32x4_t i1_prev = vdupq_n_f32(I1[k > 0 ? k - 1 : 0]);
+		float32x4_t vp0c = vld1q_f32(Vp0 + k);
+		float32x4_t vp1c = vld1q_f32(Vp1 + k);
+
+		auto step = [&](unsigned int kk, const Engine_CPU_Kernel::UpmlChunk& cV, const Engine_CPU_Kernel::UpmlChunk& cI,
+		                float32x4_t vp0_cur, float32x4_t vp1_cur, float32x4_t vp0_zp, float32x4_t vp1_zp) ENGINE_CPU_LAMBDA_INLINE {
+			const float32x4_t i0c = vld1q_f32(I0 + kk);
+			const float32x4_t i1c = vld1q_f32(I1 + kk);
+			const float32x4_t i2c = vld1q_f32(I2 + kk);
+			const float32x4_t i0_zm = vextq_f32(i0_prev, i0c, 3);
+			const float32x4_t i1_zm = vextq_f32(i1_prev, i1c, 3);
+			i0_prev = i0c;
+			i1_prev = i1c;
+
+			const float32x4_t imA = vld1q_f32(I_mA + kk);
+			const float32x4_t imB = vld1q_f32(I_mB + kk);
+			const float32x4_t ip0 = vld1q_f32(Ip0 + kk);
+			const float32x4_t ip1 = vld1q_f32(Ip1 + kk);
+			const float32x4_t ip2 = vld1q_f32(Ip2 + kk);
+
+			float32x4_t cv0, cv1, cv2;
+			if constexpr (SIsC0)
+			{
+				cv0 = vaddq_f32(vsubq_f32(vsubq_f32(i2c, imA), i1c), i1_zm);
+				cv1 = vaddq_f32(vsubq_f32(vsubq_f32(i0c, i0_zm), i2c), ip2);
+				cv2 = vaddq_f32(vsubq_f32(vsubq_f32(i1c, ip1), i0c), imB);
+			}
+			else
+			{
+				cv0 = vaddq_f32(vsubq_f32(vsubq_f32(i2c, ip2), i1c), i1_zm);
+				cv1 = vaddq_f32(vsubq_f32(vsubq_f32(i0c, i0_zm), i2c), imA);
+				cv2 = vaddq_f32(vsubq_f32(vsubq_f32(i1c, imB), i0c), ip0);
+			}
+
+			const float32x4_t fv0 = vld1q_f32(Fv0 + kk);
+			const float32x4_t fnv0 = vaddq_f32(vmulq_f32(vld1q_f32(cV.vv[0]), fv0), vmulq_f32(vld1q_f32(cV.ag[0]), cv0));
+			const float32x4_t vn0 = vaddq_f32(vsubq_f32(vmulq_f32(vld1q_f32(cV.uvv[0]), vld1q_f32(V0 + kk)), vmulq_f32(vld1q_f32(cV.ufo[0]), fv0)), vmulq_f32(vld1q_f32(cV.ufn[0]), fnv0));
+			vst1q_f32(V0 + kk, vn0);
+			vst1q_f32(Fv0 + kk, fnv0);
+
+			const float32x4_t fv1 = vld1q_f32(Fv1 + kk);
+			const float32x4_t fnv1 = vaddq_f32(vmulq_f32(vld1q_f32(cV.vv[1]), fv1), vmulq_f32(vld1q_f32(cV.ag[1]), cv1));
+			const float32x4_t vn1 = vaddq_f32(vsubq_f32(vmulq_f32(vld1q_f32(cV.uvv[1]), vld1q_f32(V1 + kk)), vmulq_f32(vld1q_f32(cV.ufo[1]), fv1)), vmulq_f32(vld1q_f32(cV.ufn[1]), fnv1));
+			vst1q_f32(V1 + kk, vn1);
+			vst1q_f32(Fv1 + kk, fnv1);
+
+			const float32x4_t fv2 = vld1q_f32(Fv2 + kk);
+			const float32x4_t fnv2 = vaddq_f32(vmulq_f32(vld1q_f32(cV.vv[2]), fv2), vmulq_f32(vld1q_f32(cV.ag[2]), cv2));
+			const float32x4_t vn2 = vaddq_f32(vsubq_f32(vmulq_f32(vld1q_f32(cV.uvv[2]), vld1q_f32(V2 + kk)), vmulq_f32(vld1q_f32(cV.ufo[2]), fv2)), vmulq_f32(vld1q_f32(cV.ufn[2]), fnv2));
+			vst1q_f32(V2 + kk, vn2);
+			vst1q_f32(Fv2 + kk, fnv2);
+
+			const float32x4_t vp2c = vld1q_f32(Vp2 + kk);
+			const float32x4_t vpmA = vld1q_f32(Vp_mA + kk);
+			const float32x4_t vpmB = vld1q_f32(Vp_mB + kk);
+
+			float32x4_t ci0, ci1, ci2;
+			if constexpr (SIsC0)
+			{
+				ci0 = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vpmA), vp1_cur), vp1_zp);
+				ci1 = vaddq_f32(vsubq_f32(vsubq_f32(vp0_cur, vp0_zp), vp2c), vn2);
+				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1_cur, vn1), vp0_cur), vpmB);
+			}
+			else
+			{
+				ci0 = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vn2), vp1_cur), vp1_zp);
+				ci1 = vaddq_f32(vsubq_f32(vsubq_f32(vp0_cur, vp0_zp), vp2c), vpmA);
+				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1_cur, vpmB), vp0_cur), vn0);
+			}
+
+			const float32x4_t fi0 = vld1q_f32(Fi0 + kk);
+			const float32x4_t fni0 = vaddq_f32(vmulq_f32(vld1q_f32(cI.vv[0]), fi0), vmulq_f32(vld1q_f32(cI.ag[0]), ci0));
+			vst1q_f32(Ip0 + kk, vaddq_f32(vsubq_f32(vmulq_f32(vld1q_f32(cI.uvv[0]), ip0), vmulq_f32(vld1q_f32(cI.ufo[0]), fi0)), vmulq_f32(vld1q_f32(cI.ufn[0]), fni0)));
+			vst1q_f32(Fi0 + kk, fni0);
+
+			const float32x4_t fi1 = vld1q_f32(Fi1 + kk);
+			const float32x4_t fni1 = vaddq_f32(vmulq_f32(vld1q_f32(cI.vv[1]), fi1), vmulq_f32(vld1q_f32(cI.ag[1]), ci1));
+			vst1q_f32(Ip1 + kk, vaddq_f32(vsubq_f32(vmulq_f32(vld1q_f32(cI.uvv[1]), ip1), vmulq_f32(vld1q_f32(cI.ufo[1]), fi1)), vmulq_f32(vld1q_f32(cI.ufn[1]), fni1)));
+			vst1q_f32(Fi1 + kk, fni1);
+
+			const float32x4_t fi2 = vld1q_f32(Fi2 + kk);
+			const float32x4_t fni2 = vaddq_f32(vmulq_f32(vld1q_f32(cI.vv[2]), fi2), vmulq_f32(vld1q_f32(cI.ag[2]), ci2));
+			vst1q_f32(Ip2 + kk, vaddq_f32(vsubq_f32(vmulq_f32(vld1q_f32(cI.uvv[2]), ip2), vmulq_f32(vld1q_f32(cI.ufo[2]), fi2)), vmulq_f32(vld1q_f32(cI.ufn[2]), fni2)));
+			vst1q_f32(Fi2 + kk, fni2);
+		};
+
+		for (; k + 8 <= fk1; k += 4, ++chV, ++chI)
+		{
+			const float32x4_t vp0n = vld1q_f32(Vp0 + k + 4);
+			const float32x4_t vp1n = vld1q_f32(Vp1 + k + 4);
+			step(k, *chV, *chI, vp0c, vp1c, vextq_f32(vp0c, vp0n, 1), vextq_f32(vp1c, vp1n, 1));
+			vp0c = vp0n;
+			vp1c = vp1n;
+		}
+		if (k + 4 <= fk1)
+		{
+			step(k, *chV, *chI, vp0c, vp1c, vld1q_f32(Vp0 + k + 1), vld1q_f32(Vp1 + k + 1));
+			k += 4;
+		}
+	}
+#endif
+	for (; k < fk1; ++k)
+		scalarOne(k, I0[k > 0 ? k - 1 : 0], I1[k > 0 ? k - 1 : 0]);
+}
+
+// ============================================================================
+// Specialized 1-axis UPML kernels (comp L is lossy with NO flux, C1=(L+1)%3
+// has vv==1 && uvv==1, C2=(L+2)%3 has vv==1 && ufo==ufn). Bit-exact FP32!
+// ============================================================================
+
+template <bool IsCurr, int L, bool UniformGf>
+static ENGINE_CPU_NOINLINE void UpdateUpml1Axis(unsigned int fk0, unsigned int fk1,
+                                                float* __restrict X0, float* __restrict X1, float* __restrict X2,
+                                                const float* __restrict Y0, const float* __restrict Y1, const float* __restrict Y2,
+                                                ptrdiff_t d0, ptrdiff_t d1,
+                                                const Engine_CPU_Kernel::FastSeg& seg, const Engine_CPU_Kernel::FastUpml& up,
+                                                float* __restrict F1, float* __restrict F2,
+                                                const float* __restrict gf0, const float* __restrict gf1, const float* __restrict gf2)
+{
+	constexpr int C1 = (L + 1) % 3;
+	constexpr int C2 = (L + 2) % 3;
+	const float* __restrict Y0_d1 = Y0 + d1;
+	const float* __restrict Y2_d1 = Y2 + d1;
+	const float* __restrict Y1_d0 = Y1 + d0;
+	const float* __restrict Y2_d0 = Y2 + d0;
+	unsigned int k = fk0;
+	auto scalarOne = [&](unsigned int kk, float y0s, float y1s) ENGINE_CPU_LAMBDA_INLINE {
+		const float y0c = Y0[kk], y1c = Y1[kk], y2c = Y2[kk];
+		const float c[3] = {
+			((y2c - Y2_d1[kk]) - y1c) + y1s,
+			((y0c - y0s) - y2c) + Y2_d0[kk],
+			((y1c - Y1_d0[kk]) - y0c) + Y0_d1[kk]
+		};
+		const float ag[3] = {
+			UniformGf ? seg.a[0] : (seg.a[0] * gf0[kk]),
+			UniformGf ? seg.a[1] : (seg.a[1] * gf1[kk]),
+			UniformGf ? seg.a[2] : (seg.a[2] * gf2[kk])
+		};
+		float* X[3] = {X0, X1, X2};
+		X[L][kk] = seg.vv[L] * X[L][kk] + ag[L] * c[L];
+		{
+			const float f = F1[kk];
+			const float fn = f + ag[C1] * c[C1];
+			X[C1][kk] = (X[C1][kk] - up.ufo[C1] * f) + up.ufn[C1] * fn;
+			F1[kk] = fn;
+		}
+		{
+			const float f = F2[kk];
+			const float fn = f + ag[C2] * c[C2];
+			X[C2][kk] = (up.uvv[C2] * X[C2][kk] - up.ufo[C2] * f) + up.ufo[C2] * fn;
+			F2[kk] = fn;
+		}
+	};
+	if constexpr (!IsCurr)
+	{
+		if (k == 0 && k < fk1 && !FirstInVector(fk1))
+		{
+			scalarOne(0, Y0[0], Y1[0]);
+			k = 1;
+		}
+	}
+#if defined(OPENEMS_CPU_HAS_NEON)
+	if (k + 4 <= fk1)
+	{
+		const float32x4_t v_a = {seg.a[0], seg.a[1], seg.a[2], up.ufo[C2]};
+		const float32x4_t v_c = {seg.vv[L], up.ufo[C1], up.ufn[C1], up.uvv[C2]};
+		auto body = [&](unsigned int kk, float32x4_t y0c, float32x4_t y1c, float32x4_t y0_s, float32x4_t y1_s) ENGINE_CPU_LAMBDA_INLINE {
+			const float32x4_t y2c = vld1q_f32(Y2 + kk);
+			const float32x4_t c0 = vaddq_f32(vsubq_f32(vsubq_f32(y2c, vld1q_f32(Y2_d1 + kk)), y1c), y1_s);
+			const float32x4_t c1 = vaddq_f32(vsubq_f32(vsubq_f32(y0c, y0_s), y2c), vld1q_f32(Y2_d0 + kk));
+			const float32x4_t c2 = vaddq_f32(vsubq_f32(vsubq_f32(y1c, vld1q_f32(Y1_d0 + kk)), y0c), vld1q_f32(Y0_d1 + kk));
+			const float32x4_t agc[3] = {
+				UniformGf ? vmulq_laneq_f32(c0, v_a, 0) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gf0 + kk), v_a, 0), c0),
+				UniformGf ? vmulq_laneq_f32(c1, v_a, 1) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gf1 + kk), v_a, 1), c1),
+				UniformGf ? vmulq_laneq_f32(c2, v_a, 2) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gf2 + kk), v_a, 2), c2)
+			};
+			float* X[3] = {X0, X1, X2};
+			vst1q_f32(X[L] + kk, vaddq_f32(vmulq_laneq_f32(vld1q_f32(X[L] + kk), v_c, 0), agc[L]));
+			{
+				const float32x4_t f = vld1q_f32(F1 + kk);
+				const float32x4_t fn = vaddq_f32(f, agc[C1]);
+				vst1q_f32(X[C1] + kk, vaddq_f32(vsubq_f32(vld1q_f32(X[C1] + kk), vmulq_laneq_f32(f, v_c, 1)), vmulq_laneq_f32(fn, v_c, 2)));
+				vst1q_f32(F1 + kk, fn);
+			}
+			{
+				const float32x4_t f = vld1q_f32(F2 + kk);
+				const float32x4_t fn = vaddq_f32(f, agc[C2]);
+				vst1q_f32(X[C2] + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(vld1q_f32(X[C2] + kk), v_c, 3), vmulq_laneq_f32(f, v_a, 3)), vmulq_laneq_f32(fn, v_a, 3)));
+				vst1q_f32(F2 + kk, fn);
+			}
+		};
+		if constexpr (!IsCurr)
+		{
+			float32x4_t y0_prev = vdupq_n_f32(Y0[k > 0 ? k - 1 : 0]);
+			float32x4_t y1_prev = vdupq_n_f32(Y1[k > 0 ? k - 1 : 0]);
+			for (; k + 4 <= fk1; k += 4)
+			{
+				const float32x4_t y0c = vld1q_f32(Y0 + k);
+				const float32x4_t y1c = vld1q_f32(Y1 + k);
+				const float32x4_t y0_s = vextq_f32(y0_prev, y0c, 3);
+				const float32x4_t y1_s = vextq_f32(y1_prev, y1c, 3);
+				y0_prev = y0c;
+				y1_prev = y1c;
+				body(k, y0c, y1c, y0_s, y1_s);
+			}
+		}
+		else
+		{
+			float32x4_t y0c = vld1q_f32(Y0 + k);
+			float32x4_t y1c = vld1q_f32(Y1 + k);
+			for (; k + 8 <= fk1; k += 4)
+			{
+				const float32x4_t y0n = vld1q_f32(Y0 + k + 4);
+				const float32x4_t y1n = vld1q_f32(Y1 + k + 4);
+				body(k, y0c, y1c, vextq_f32(y0c, y0n, 1), vextq_f32(y1c, y1n, 1));
+				y0c = y0n;
+				y1c = y1n;
+			}
+			if (k + 4 <= fk1)
+			{
+				body(k, y0c, y1c, vld1q_f32(Y0 + k + 1), vld1q_f32(Y1 + k + 1));
+				k += 4;
+			}
+		}
+	}
+#endif
+	for (; k < fk1; ++k)
+		scalarOne(k, IsCurr ? Y0[k + 1] : Y0[k - 1], IsCurr ? Y1[k + 1] : Y1[k - 1]);
+}
+
+//! Fused 6-component V(s, m) + I(s-1, m) kernel for 1-axis UPML slabs (4 fluxes total, 4 NEON coeff regs, zero spills)
+template <int L, bool SIsC0, bool UniformGf>
+static ENGINE_CPU_NOINLINE void UpdateVIUpml1Axis(unsigned int fk0, unsigned int fk1,
+                                                  const VILineCtx& ctx,
+                                                  const Engine_CPU_Kernel::FastSeg& sv, const Engine_CPU_Kernel::FastSeg& si,
+                                                  const Engine_CPU_Kernel::FastUpml& upv, const Engine_CPU_Kernel::FastUpml& upi,
+                                                  float* __restrict Fv1, float* __restrict Fv2,
+                                                  float* __restrict Fi1, float* __restrict Fi2)
+{
+	constexpr int C1 = (L + 1) % 3;
+	constexpr int C2 = (L + 2) % 3;
+	float* __restrict V0 = ctx.V0; float* __restrict V1 = ctx.V1; float* __restrict V2 = ctx.V2;
+	const float* __restrict I0 = ctx.I0; const float* __restrict I1 = ctx.I1; const float* __restrict I2 = ctx.I2;
+	const float* __restrict Vp0 = ctx.Vp0; const float* __restrict Vp1 = ctx.Vp1; const float* __restrict Vp2 = ctx.Vp2;
+	float* __restrict Ip0 = ctx.Ip0; float* __restrict Ip1 = ctx.Ip1; float* __restrict Ip2 = ctx.Ip2;
+	const float* __restrict I_mA = ctx.I_mA; const float* __restrict I_mB = ctx.I_mB;
+	const float* __restrict Vp_mA = ctx.Vp_mA; const float* __restrict Vp_mB = ctx.Vp_mB;
+	const float* __restrict gfv0 = ctx.gfv0; const float* __restrict gfv1 = ctx.gfv1; const float* __restrict gfv2 = ctx.gfv2;
+	const float* __restrict gfi0 = ctx.gfi0; const float* __restrict gfi1 = ctx.gfi1; const float* __restrict gfi2 = ctx.gfi2;
+
+	unsigned int k = fk0;
+	auto scalarOne = [&](unsigned int kk, float i0s, float i1s) ENGINE_CPU_LAMBDA_INLINE {
+		const float i0c = I0[kk], i1c = I1[kk], i2c = I2[kk];
+		const float ip[3] = {Ip0[kk], Ip1[kk], Ip2[kk]};
+		float cv[3];
+		if constexpr (SIsC0)
+		{
+			cv[0] = ((i2c - I_mA[kk]) - i1c) + i1s;
+			cv[1] = ((i0c - i0s) - i2c) + ip[2];
+			cv[2] = ((i1c - ip[1]) - i0c) + I_mB[kk];
+		}
+		else
+		{
+			cv[0] = ((i2c - ip[2]) - i1c) + i1s;
+			cv[1] = ((i0c - i0s) - i2c) + I_mA[kk];
+			cv[2] = ((i1c - I_mB[kk]) - i0c) + ip[0];
+		}
+		const float agv[3] = {
+			UniformGf ? sv.a[0] : (sv.a[0] * gfv0[kk]),
+			UniformGf ? sv.a[1] : (sv.a[1] * gfv1[kk]),
+			UniformGf ? sv.a[2] : (sv.a[2] * gfv2[kk])
+		};
+		float* V[3] = {V0, V1, V2};
+		float vn[3];
+		vn[L] = sv.vv[L] * V[L][kk] + agv[L] * cv[L];
+		V[L][kk] = vn[L];
+		{
+			const float f = Fv1[kk];
+			const float fn = f + agv[C1] * cv[C1];
+			vn[C1] = (V[C1][kk] - upv.ufo[C1] * f) + upv.ufn[C1] * fn;
+			V[C1][kk] = vn[C1]; Fv1[kk] = fn;
+		}
+		{
+			const float f = Fv2[kk];
+			const float fn = f + agv[C2] * cv[C2];
+			vn[C2] = (upv.uvv[C2] * V[C2][kk] - upv.ufo[C2] * f) + upv.ufo[C2] * fn;
+			V[C2][kk] = vn[C2]; Fv2[kk] = fn;
+		}
+
+		const float vp0 = Vp0[kk], vp1 = Vp1[kk], vp2 = Vp2[kk];
+		float ci[3];
+		if constexpr (SIsC0)
+		{
+			ci[0] = ((vp2 - Vp_mA[kk]) - vp1) + Vp1[kk + 1];
+			ci[1] = ((vp0 - Vp0[kk + 1]) - vp2) + vn[2];
+			ci[2] = ((vp1 - vn[1]) - vp0) + Vp_mB[kk];
+		}
+		else
+		{
+			ci[0] = ((vp2 - vn[2]) - vp1) + Vp1[kk + 1];
+			ci[1] = ((vp0 - Vp0[kk + 1]) - vp2) + Vp_mA[kk];
+			ci[2] = ((vp1 - Vp_mB[kk]) - vp0) + vn[0];
+		}
+		const float agi[3] = {
+			UniformGf ? si.a[0] : (si.a[0] * gfi0[kk]),
+			UniformGf ? si.a[1] : (si.a[1] * gfi1[kk]),
+			UniformGf ? si.a[2] : (si.a[2] * gfi2[kk])
+		};
+		float* Ip[3] = {Ip0, Ip1, Ip2};
+		Ip[L][kk] = si.vv[L] * ip[L] + agi[L] * ci[L];
+		{
+			const float f = Fi1[kk];
+			const float fn = f + agi[C1] * ci[C1];
+			Ip[C1][kk] = (ip[C1] - upi.ufo[C1] * f) + upi.ufn[C1] * fn;
+			Fi1[kk] = fn;
+		}
+		{
+			const float f = Fi2[kk];
+			const float fn = f + agi[C2] * ci[C2];
+			Ip[C2][kk] = (upi.uvv[C2] * ip[C2] - upi.ufo[C2] * f) + upi.ufo[C2] * fn;
+			Fi2[kk] = fn;
+		}
+	};
+	if (k == 0 && k < fk1 && !FirstInVector(fk1))
+	{
+		scalarOne(0, I0[0], I1[0]);
+		k = 1;
+	}
+#if defined(OPENEMS_CPU_HAS_NEON)
+	if (k + 4 <= fk1)
+	{
+		// All 16 constants for V + I packed into just 4 NEON registers!
+		const float32x4_t v_av = {sv.a[0], sv.a[1], sv.a[2], upv.ufo[C2]};
+		const float32x4_t v_cv = {sv.vv[L], upv.ufo[C1], upv.ufn[C1], upv.uvv[C2]};
+		const float32x4_t v_ai = {si.a[0], si.a[1], si.a[2], upi.ufo[C2]};
+		const float32x4_t v_ci = {si.vv[L], upi.ufo[C1], upi.ufn[C1], upi.uvv[C2]};
+
+		float32x4_t i0_prev = vdupq_n_f32(I0[k > 0 ? k - 1 : 0]);
+		float32x4_t i1_prev = vdupq_n_f32(I1[k > 0 ? k - 1 : 0]);
+		float32x4_t vp0c = vld1q_f32(Vp0 + k);
+		float32x4_t vp1c = vld1q_f32(Vp1 + k);
+
+		auto step = [&](unsigned int kk, float32x4_t vp0_cur, float32x4_t vp1_cur, float32x4_t vp0_zp, float32x4_t vp1_zp) ENGINE_CPU_LAMBDA_INLINE {
+			const float32x4_t i0c = vld1q_f32(I0 + kk);
+			const float32x4_t i1c = vld1q_f32(I1 + kk);
+			const float32x4_t i2c = vld1q_f32(I2 + kk);
+			const float32x4_t i0_zm = vextq_f32(i0_prev, i0c, 3);
+			const float32x4_t i1_zm = vextq_f32(i1_prev, i1c, 3);
+			i0_prev = i0c;
+			i1_prev = i1c;
+
+			const float32x4_t imA = vld1q_f32(I_mA + kk);
+			const float32x4_t imB = vld1q_f32(I_mB + kk);
+			const float32x4_t ip[3] = {vld1q_f32(Ip0 + kk), vld1q_f32(Ip1 + kk), vld1q_f32(Ip2 + kk)};
+
+			float32x4_t cv0, cv1, cv2;
+			if constexpr (SIsC0)
+			{
+				cv0 = vaddq_f32(vsubq_f32(vsubq_f32(i2c, imA), i1c), i1_zm);
+				cv1 = vaddq_f32(vsubq_f32(vsubq_f32(i0c, i0_zm), i2c), ip[2]);
+				cv2 = vaddq_f32(vsubq_f32(vsubq_f32(i1c, ip[1]), i0c), imB);
+			}
+			else
+			{
+				cv0 = vaddq_f32(vsubq_f32(vsubq_f32(i2c, ip[2]), i1c), i1_zm);
+				cv1 = vaddq_f32(vsubq_f32(vsubq_f32(i0c, i0_zm), i2c), imA);
+				cv2 = vaddq_f32(vsubq_f32(vsubq_f32(i1c, imB), i0c), ip[0]);
+			}
+			const float32x4_t agcv[3] = {
+				UniformGf ? vmulq_laneq_f32(cv0, v_av, 0) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv0 + kk), v_av, 0), cv0),
+				UniformGf ? vmulq_laneq_f32(cv1, v_av, 1) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv1 + kk), v_av, 1), cv1),
+				UniformGf ? vmulq_laneq_f32(cv2, v_av, 2) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfv2 + kk), v_av, 2), cv2)
+			};
+
+			float* V[3] = {V0, V1, V2};
+			float32x4_t vn[3];
+			vn[L] = vaddq_f32(vmulq_laneq_f32(vld1q_f32(V[L] + kk), v_cv, 0), agcv[L]);
+			vst1q_f32(V[L] + kk, vn[L]);
+			{
+				const float32x4_t f = vld1q_f32(Fv1 + kk);
+				const float32x4_t fn = vaddq_f32(f, agcv[C1]);
+				vn[C1] = vaddq_f32(vsubq_f32(vld1q_f32(V[C1] + kk), vmulq_laneq_f32(f, v_cv, 1)), vmulq_laneq_f32(fn, v_cv, 2));
+				vst1q_f32(V[C1] + kk, vn[C1]);
+				vst1q_f32(Fv1 + kk, fn);
+			}
+			{
+				const float32x4_t f = vld1q_f32(Fv2 + kk);
+				const float32x4_t fn = vaddq_f32(f, agcv[C2]);
+				vn[C2] = vaddq_f32(vsubq_f32(vmulq_laneq_f32(vld1q_f32(V[C2] + kk), v_cv, 3), vmulq_laneq_f32(f, v_av, 3)), vmulq_laneq_f32(fn, v_av, 3));
+				vst1q_f32(V[C2] + kk, vn[C2]);
+				vst1q_f32(Fv2 + kk, fn);
+			}
+
+			const float32x4_t vp2c = vld1q_f32(Vp2 + kk);
+			const float32x4_t vpmA = vld1q_f32(Vp_mA + kk);
+			const float32x4_t vpmB = vld1q_f32(Vp_mB + kk);
+
+			float32x4_t ci0, ci1, ci2;
+			if constexpr (SIsC0)
+			{
+				ci0 = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vpmA), vp1_cur), vp1_zp);
+				ci1 = vaddq_f32(vsubq_f32(vsubq_f32(vp0_cur, vp0_zp), vp2c), vn[2]);
+				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1_cur, vn[1]), vp0_cur), vpmB);
+			}
+			else
+			{
+				ci0 = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vn[2]), vp1_cur), vp1_zp);
+				ci1 = vaddq_f32(vsubq_f32(vsubq_f32(vp0_cur, vp0_zp), vp2c), vpmA);
+				ci2 = vaddq_f32(vsubq_f32(vsubq_f32(vp1_cur, vpmB), vp0_cur), vn[0]);
+			}
+			const float32x4_t agci[3] = {
+				UniformGf ? vmulq_laneq_f32(ci0, v_ai, 0) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi0 + kk), v_ai, 0), ci0),
+				UniformGf ? vmulq_laneq_f32(ci1, v_ai, 1) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi1 + kk), v_ai, 1), ci1),
+				UniformGf ? vmulq_laneq_f32(ci2, v_ai, 2) : vmulq_f32(vmulq_laneq_f32(vld1q_f32(gfi2 + kk), v_ai, 2), ci2)
+			};
+
+			float* Ip[3] = {Ip0, Ip1, Ip2};
+			vst1q_f32(Ip[L] + kk, vaddq_f32(vmulq_laneq_f32(ip[L], v_ci, 0), agci[L]));
+			{
+				const float32x4_t f = vld1q_f32(Fi1 + kk);
+				const float32x4_t fn = vaddq_f32(f, agci[C1]);
+				vst1q_f32(Ip[C1] + kk, vaddq_f32(vsubq_f32(ip[C1], vmulq_laneq_f32(f, v_ci, 1)), vmulq_laneq_f32(fn, v_ci, 2)));
+				vst1q_f32(Fi1 + kk, fn);
+			}
+			{
+				const float32x4_t f = vld1q_f32(Fi2 + kk);
+				const float32x4_t fn = vaddq_f32(f, agci[C2]);
+				vst1q_f32(Ip[C2] + kk, vaddq_f32(vsubq_f32(vmulq_laneq_f32(ip[C2], v_ci, 3), vmulq_laneq_f32(f, v_ai, 3)), vmulq_laneq_f32(fn, v_ai, 3)));
+				vst1q_f32(Fi2 + kk, fn);
+			}
+		};
+
+		for (; k + 12 <= fk1; k += 8)
+		{
+			const float32x4_t vp0m = vld1q_f32(Vp0 + k + 4);
+			const float32x4_t vp1m = vld1q_f32(Vp1 + k + 4);
+			step(k, vp0c, vp1c, vextq_f32(vp0c, vp0m, 1), vextq_f32(vp1c, vp1m, 1));
+			const float32x4_t vp0n = vld1q_f32(Vp0 + k + 8);
+			const float32x4_t vp1n = vld1q_f32(Vp1 + k + 8);
+			step(k + 4, vp0m, vp1m, vextq_f32(vp0m, vp0n, 1), vextq_f32(vp1m, vp1n, 1));
+			vp0c = vp0n;
+			vp1c = vp1n;
+		}
+		for (; k + 8 <= fk1; k += 4)
+		{
+			const float32x4_t vp0n = vld1q_f32(Vp0 + k + 4);
+			const float32x4_t vp1n = vld1q_f32(Vp1 + k + 4);
+			step(k, vp0c, vp1c, vextq_f32(vp0c, vp0n, 1), vextq_f32(vp1c, vp1n, 1));
+			vp0c = vp0n;
+			vp1c = vp1n;
+		}
+		if (k + 4 <= fk1)
+		{
+			step(k, vp0c, vp1c, vld1q_f32(Vp0 + k + 1), vld1q_f32(Vp1 + k + 1));
+			k += 4;
+		}
+	}
+#endif
+	for (; k < fk1; ++k)
+		scalarOne(k, I0[k - 1], I1[k - 1]);
+}
+
+//! Compact 1-axis single-field chunked UPML_VEC kernel (128-byte chunks, 2 fluxes)
+template <bool IsCurr, int L>
+static ENGINE_CPU_NOINLINE void UpdateUpmlVec1Axis(unsigned int fk0, unsigned int fk1, unsigned int segK0,
+                                                   const Engine_CPU_Kernel::Upml1AxisChunk* __restrict chunks,
+                                                   float* __restrict X0, float* __restrict X1, float* __restrict X2,
+                                                   const float* __restrict Y0, const float* __restrict Y1, const float* __restrict Y2,
+                                                   ptrdiff_t d0, ptrdiff_t d1,
+                                                   float* __restrict F1, float* __restrict F2)
+{
+	constexpr int C1 = (L + 1) % 3;
+	constexpr int C2 = (L + 2) % 3;
+	const float* __restrict Y0_d1 = Y0 + d1;
+	const float* __restrict Y2_d1 = Y2 + d1;
+	const float* __restrict Y1_d0 = Y1 + d0;
+	const float* __restrict Y2_d0 = Y2 + d0;
+	unsigned int k = fk0;
+	auto scalarOne = [&](unsigned int kk, float y0s, float y1s) ENGINE_CPU_LAMBDA_INLINE {
+		const unsigned int off = kk - segK0;
+		const Engine_CPU_Kernel::Upml1AxisChunk& ch = chunks[off >> 2];
+		const unsigned int lane = off & 3u;
+		const float y0c = Y0[kk], y1c = Y1[kk], y2c = Y2[kk];
+		const float c[3] = {
+			((y2c - Y2_d1[kk]) - y1c) + y1s,
+			((y0c - y0s) - y2c) + Y2_d0[kk],
+			((y1c - Y1_d0[kk]) - y0c) + Y0_d1[kk]
+		};
+		float* X[3] = {X0, X1, X2};
+		X[L][kk] = ch.vvL[lane] * X[L][kk] + ch.agL[lane] * c[L];
+		{
+			const float f = F1[kk];
+			const float fn = f + ch.ag1[lane] * c[C1];
+			X[C1][kk] = (X[C1][kk] - ch.ufo1[lane] * f) + ch.ufn1[lane] * fn;
+			F1[kk] = fn;
+		}
+		{
+			const float f = F2[kk];
+			const float fn = f + ch.ag2[lane] * c[C2];
+			const float ufo = ch.ufo2[lane];
+			X[C2][kk] = (ch.uvv2[lane] * X[C2][kk] - ufo * f) + ufo * fn;
+			F2[kk] = fn;
+		}
+	};
+#if defined(OPENEMS_CPU_HAS_NEON)
+	if (((k - segK0) & 3u) == 0 && k + 4 <= fk1)
+	{
+		const Engine_CPU_Kernel::Upml1AxisChunk* ch = chunks + ((k - segK0) >> 2);
+		auto body = [&](unsigned int kk, const Engine_CPU_Kernel::Upml1AxisChunk& c,
+		                float32x4_t y0c, float32x4_t y1c, float32x4_t y0_s, float32x4_t y1_s) ENGINE_CPU_LAMBDA_INLINE {
+			const float32x4_t y2c = vld1q_f32(Y2 + kk);
+			const float32x4_t cv[3] = {
+				vaddq_f32(vsubq_f32(vsubq_f32(y2c, vld1q_f32(Y2_d1 + kk)), y1c), y1_s),
+				vaddq_f32(vsubq_f32(vsubq_f32(y0c, y0_s), y2c), vld1q_f32(Y2_d0 + kk)),
+				vaddq_f32(vsubq_f32(vsubq_f32(y1c, vld1q_f32(Y1_d0 + kk)), y0c), vld1q_f32(Y0_d1 + kk))
+			};
+			float* X[3] = {X0, X1, X2};
+			vst1q_f32(X[L] + kk, vaddq_f32(vmulq_f32(vld1q_f32(c.vvL), vld1q_f32(X[L] + kk)), vmulq_f32(vld1q_f32(c.agL), cv[L])));
+			{
+				const float32x4_t f = vld1q_f32(F1 + kk);
+				const float32x4_t fn = vaddq_f32(f, vmulq_f32(vld1q_f32(c.ag1), cv[C1]));
+				vst1q_f32(X[C1] + kk, vaddq_f32(vsubq_f32(vld1q_f32(X[C1] + kk), vmulq_f32(vld1q_f32(c.ufo1), f)), vmulq_f32(vld1q_f32(c.ufn1), fn)));
+				vst1q_f32(F1 + kk, fn);
+			}
+			{
+				const float32x4_t f = vld1q_f32(F2 + kk);
+				const float32x4_t fn = vaddq_f32(f, vmulq_f32(vld1q_f32(c.ag2), cv[C2]));
+				const float32x4_t ufo = vld1q_f32(c.ufo2);
+				vst1q_f32(X[C2] + kk, vaddq_f32(vsubq_f32(vmulq_f32(vld1q_f32(c.uvv2), vld1q_f32(X[C2] + kk)), vmulq_f32(ufo, f)), vmulq_f32(ufo, fn)));
+				vst1q_f32(F2 + kk, fn);
+			}
+		};
+		if constexpr (!IsCurr)
+		{
+			float32x4_t y0_prev = vdupq_n_f32(Y0[k > 0 ? k - 1 : 0]);
+			float32x4_t y1_prev = vdupq_n_f32(Y1[k > 0 ? k - 1 : 0]);
+			for (; k + 4 <= fk1; k += 4, ++ch)
+			{
+				const float32x4_t y0c = vld1q_f32(Y0 + k);
+				const float32x4_t y1c = vld1q_f32(Y1 + k);
+				const float32x4_t y0_s = vextq_f32(y0_prev, y0c, 3);
+				const float32x4_t y1_s = vextq_f32(y1_prev, y1c, 3);
+				y0_prev = y0c;
+				y1_prev = y1c;
+				body(k, *ch, y0c, y1c, y0_s, y1_s);
+			}
+		}
+		else
+		{
+			float32x4_t y0c = vld1q_f32(Y0 + k);
+			float32x4_t y1c = vld1q_f32(Y1 + k);
+			for (; k + 8 <= fk1; k += 4, ++ch)
+			{
+				const float32x4_t y0n = vld1q_f32(Y0 + k + 4);
+				const float32x4_t y1n = vld1q_f32(Y1 + k + 4);
+				body(k, *ch, y0c, y1c, vextq_f32(y0c, y0n, 1), vextq_f32(y1c, y1n, 1));
+				y0c = y0n;
+				y1c = y1n;
+			}
+			if (k + 4 <= fk1)
+			{
+				body(k, *ch, y0c, y1c, vld1q_f32(Y0 + k + 1), vld1q_f32(Y1 + k + 1));
+				k += 4;
+			}
+		}
+	}
+#endif
+	for (; k < fk1; ++k)
+	{
+		const float y0s = IsCurr ? Y0[k + 1] : Y0[k > 0 ? k - 1 : 0];
+		const float y1s = IsCurr ? Y1[k + 1] : Y1[k > 0 ? k - 1 : 0];
+		scalarOne(k, y0s, y1s);
+	}
+}
+
+//! Fused 6-component V(s, m) + I(s-1, m) 1-axis chunked UPML_VEC kernel (128-byte chunks, 4 fluxes total)
+template <int L, bool SIsC0>
+static ENGINE_CPU_NOINLINE void UpdateVIUpmlVec1Axis(unsigned int fk0, unsigned int fk1,
+                                                     const VILineCtx& ctx,
+                                                     unsigned int svK0, unsigned int siK0,
+                                                     const Engine_CPU_Kernel::Upml1AxisChunk* __restrict chunksV,
+                                                     const Engine_CPU_Kernel::Upml1AxisChunk* __restrict chunksI,
+                                                     float* __restrict Fv1, float* __restrict Fv2,
+                                                     float* __restrict Fi1, float* __restrict Fi2)
+{
+	constexpr int C1 = (L + 1) % 3;
+	constexpr int C2 = (L + 2) % 3;
+	float* __restrict V0 = ctx.V0; float* __restrict V1 = ctx.V1; float* __restrict V2 = ctx.V2;
+	const float* __restrict I0 = ctx.I0; const float* __restrict I1 = ctx.I1; const float* __restrict I2 = ctx.I2;
+	const float* __restrict Vp0 = ctx.Vp0; const float* __restrict Vp1 = ctx.Vp1; const float* __restrict Vp2 = ctx.Vp2;
+	float* __restrict Ip0 = ctx.Ip0; float* __restrict Ip1 = ctx.Ip1; float* __restrict Ip2 = ctx.Ip2;
+	const float* __restrict I_mA = ctx.I_mA; const float* __restrict I_mB = ctx.I_mB;
+	const float* __restrict Vp_mA = ctx.Vp_mA; const float* __restrict Vp_mB = ctx.Vp_mB;
+
+	unsigned int k = fk0;
+	auto scalarOne = [&](unsigned int kk, float i0s, float i1s) ENGINE_CPU_LAMBDA_INLINE {
+		const unsigned int oV = kk - svK0, oI = kk - siK0;
+		const Engine_CPU_Kernel::Upml1AxisChunk& cV = chunksV[oV >> 2];
+		const Engine_CPU_Kernel::Upml1AxisChunk& cI = chunksI[oI >> 2];
+		const unsigned int lV = oV & 3u, lI = oI & 3u;
+		const float i0c = I0[kk], i1c = I1[kk], i2c = I2[kk];
+		const float ip[3] = {Ip0[kk], Ip1[kk], Ip2[kk]};
+		float cv[3];
+		if constexpr (SIsC0)
+		{
+			cv[0] = ((i2c - I_mA[kk]) - i1c) + i1s;
+			cv[1] = ((i0c - i0s) - i2c) + ip[2];
+			cv[2] = ((i1c - ip[1]) - i0c) + I_mB[kk];
+		}
+		else
+		{
+			cv[0] = ((i2c - ip[2]) - i1c) + i1s;
+			cv[1] = ((i0c - i0s) - i2c) + I_mA[kk];
+			cv[2] = ((i1c - I_mB[kk]) - i0c) + ip[0];
+		}
+		float* V[3] = {V0, V1, V2};
+		float vn[3];
+		vn[L] = cV.vvL[lV] * V[L][kk] + cV.agL[lV] * cv[L];
+		V[L][kk] = vn[L];
+		{
+			const float f = Fv1[kk];
+			const float fn = f + cV.ag1[lV] * cv[C1];
+			vn[C1] = (V[C1][kk] - cV.ufo1[lV] * f) + cV.ufn1[lV] * fn;
+			V[C1][kk] = vn[C1]; Fv1[kk] = fn;
+		}
+		{
+			const float f = Fv2[kk];
+			const float fn = f + cV.ag2[lV] * cv[C2];
+			const float ufo = cV.ufo2[lV];
+			vn[C2] = (cV.uvv2[lV] * V[C2][kk] - ufo * f) + ufo * fn;
+			V[C2][kk] = vn[C2]; Fv2[kk] = fn;
+		}
+
+		const float vp0 = Vp0[kk], vp1 = Vp1[kk], vp2 = Vp2[kk];
+		float ci[3];
+		if constexpr (SIsC0)
+		{
+			ci[0] = ((vp2 - Vp_mA[kk]) - vp1) + Vp1[kk + 1];
+			ci[1] = ((vp0 - Vp0[kk + 1]) - vp2) + vn[2];
+			ci[2] = ((vp1 - vn[1]) - vp0) + Vp_mB[kk];
+		}
+		else
+		{
+			ci[0] = ((vp2 - vn[2]) - vp1) + Vp1[kk + 1];
+			ci[1] = ((vp0 - Vp0[kk + 1]) - vp2) + Vp_mA[kk];
+			ci[2] = ((vp1 - Vp_mB[kk]) - vp0) + vn[0];
+		}
+		float* Ip[3] = {Ip0, Ip1, Ip2};
+		Ip[L][kk] = cI.vvL[lI] * ip[L] + cI.agL[lI] * ci[L];
+		{
+			const float f = Fi1[kk];
+			const float fn = f + cI.ag1[lI] * ci[C1];
+			Ip[C1][kk] = (ip[C1] - cI.ufo1[lI] * f) + cI.ufn1[lI] * fn;
+			Fi1[kk] = fn;
+		}
+		{
+			const float f = Fi2[kk];
+			const float fn = f + cI.ag2[lI] * ci[C2];
+			const float ufo = cI.ufo2[lI];
+			Ip[C2][kk] = (cI.uvv2[lI] * ip[C2] - ufo * f) + ufo * fn;
+			Fi2[kk] = fn;
+		}
+	};
+#if defined(OPENEMS_CPU_HAS_NEON)
+	if (((k - svK0) & 3u) == 0 && ((k - siK0) & 3u) == 0 && k + 4 <= fk1)
+	{
+		const Engine_CPU_Kernel::Upml1AxisChunk* chV = chunksV + ((k - svK0) >> 2);
+		const Engine_CPU_Kernel::Upml1AxisChunk* chI = chunksI + ((k - siK0) >> 2);
+		float32x4_t i0_prev = vdupq_n_f32(I0[k > 0 ? k - 1 : 0]);
+		float32x4_t i1_prev = vdupq_n_f32(I1[k > 0 ? k - 1 : 0]);
+		float32x4_t vp0c = vld1q_f32(Vp0 + k);
+		float32x4_t vp1c = vld1q_f32(Vp1 + k);
+
+		auto step = [&](unsigned int kk, const Engine_CPU_Kernel::Upml1AxisChunk& cV, const Engine_CPU_Kernel::Upml1AxisChunk& cI,
+		                float32x4_t vp0_cur, float32x4_t vp1_cur, float32x4_t vp0_zp, float32x4_t vp1_zp) ENGINE_CPU_LAMBDA_INLINE {
+			const float32x4_t i0c = vld1q_f32(I0 + kk);
+			const float32x4_t i1c = vld1q_f32(I1 + kk);
+			const float32x4_t i2c = vld1q_f32(I2 + kk);
+			const float32x4_t i0_zm = vextq_f32(i0_prev, i0c, 3);
+			const float32x4_t i1_zm = vextq_f32(i1_prev, i1c, 3);
+			i0_prev = i0c;
+			i1_prev = i1c;
+
+			const float32x4_t imA = vld1q_f32(I_mA + kk);
+			const float32x4_t imB = vld1q_f32(I_mB + kk);
+			const float32x4_t ip[3] = {vld1q_f32(Ip0 + kk), vld1q_f32(Ip1 + kk), vld1q_f32(Ip2 + kk)};
+
+			float32x4_t cv[3];
+			if constexpr (SIsC0)
+			{
+				cv[0] = vaddq_f32(vsubq_f32(vsubq_f32(i2c, imA), i1c), i1_zm);
+				cv[1] = vaddq_f32(vsubq_f32(vsubq_f32(i0c, i0_zm), i2c), ip[2]);
+				cv[2] = vaddq_f32(vsubq_f32(vsubq_f32(i1c, ip[1]), i0c), imB);
+			}
+			else
+			{
+				cv[0] = vaddq_f32(vsubq_f32(vsubq_f32(i2c, ip[2]), i1c), i1_zm);
+				cv[1] = vaddq_f32(vsubq_f32(vsubq_f32(i0c, i0_zm), i2c), imA);
+				cv[2] = vaddq_f32(vsubq_f32(vsubq_f32(i1c, imB), i0c), ip[0]);
+			}
+
+			float* V[3] = {V0, V1, V2};
+			float32x4_t vn[3];
+			vn[L] = vaddq_f32(vmulq_f32(vld1q_f32(cV.vvL), vld1q_f32(V[L] + kk)), vmulq_f32(vld1q_f32(cV.agL), cv[L]));
+			vst1q_f32(V[L] + kk, vn[L]);
+			{
+				const float32x4_t f = vld1q_f32(Fv1 + kk);
+				const float32x4_t fn = vaddq_f32(f, vmulq_f32(vld1q_f32(cV.ag1), cv[C1]));
+				vn[C1] = vaddq_f32(vsubq_f32(vld1q_f32(V[C1] + kk), vmulq_f32(vld1q_f32(cV.ufo1), f)), vmulq_f32(vld1q_f32(cV.ufn1), fn));
+				vst1q_f32(V[C1] + kk, vn[C1]);
+				vst1q_f32(Fv1 + kk, fn);
+			}
+			{
+				const float32x4_t f = vld1q_f32(Fv2 + kk);
+				const float32x4_t fn = vaddq_f32(f, vmulq_f32(vld1q_f32(cV.ag2), cv[C2]));
+				const float32x4_t ufo = vld1q_f32(cV.ufo2);
+				vn[C2] = vaddq_f32(vsubq_f32(vmulq_f32(vld1q_f32(cV.uvv2), vld1q_f32(V[C2] + kk)), vmulq_f32(ufo, f)), vmulq_f32(ufo, fn));
+				vst1q_f32(V[C2] + kk, vn[C2]);
+				vst1q_f32(Fv2 + kk, fn);
+			}
+
+			const float32x4_t vp2c = vld1q_f32(Vp2 + kk);
+			const float32x4_t vpmA = vld1q_f32(Vp_mA + kk);
+			const float32x4_t vpmB = vld1q_f32(Vp_mB + kk);
+
+			float32x4_t ci[3];
+			if constexpr (SIsC0)
+			{
+				ci[0] = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vpmA), vp1_cur), vp1_zp);
+				ci[1] = vaddq_f32(vsubq_f32(vsubq_f32(vp0_cur, vp0_zp), vp2c), vn[2]);
+				ci[2] = vaddq_f32(vsubq_f32(vsubq_f32(vp1_cur, vn[1]), vp0_cur), vpmB);
+			}
+			else
+			{
+				ci[0] = vaddq_f32(vsubq_f32(vsubq_f32(vp2c, vn[2]), vp1_cur), vp1_zp);
+				ci[1] = vaddq_f32(vsubq_f32(vsubq_f32(vp0_cur, vp0_zp), vp2c), vpmA);
+				ci[2] = vaddq_f32(vsubq_f32(vsubq_f32(vp1_cur, vpmB), vp0_cur), vn[0]);
+			}
+
+			float* Ip[3] = {Ip0, Ip1, Ip2};
+			vst1q_f32(Ip[L] + kk, vaddq_f32(vmulq_f32(vld1q_f32(cI.vvL), ip[L]), vmulq_f32(vld1q_f32(cI.agL), ci[L])));
+			{
+				const float32x4_t f = vld1q_f32(Fi1 + kk);
+				const float32x4_t fn = vaddq_f32(f, vmulq_f32(vld1q_f32(cI.ag1), ci[C1]));
+				vst1q_f32(Ip[C1] + kk, vaddq_f32(vsubq_f32(ip[C1], vmulq_f32(vld1q_f32(cI.ufo1), f)), vmulq_f32(vld1q_f32(cI.ufn1), fn)));
+				vst1q_f32(Fi1 + kk, fn);
+			}
+			{
+				const float32x4_t f = vld1q_f32(Fi2 + kk);
+				const float32x4_t fn = vaddq_f32(f, vmulq_f32(vld1q_f32(cI.ag2), ci[C2]));
+				const float32x4_t ufo = vld1q_f32(cI.ufo2);
+				vst1q_f32(Ip[C2] + kk, vaddq_f32(vsubq_f32(vmulq_f32(vld1q_f32(cI.uvv2), ip[C2]), vmulq_f32(ufo, f)), vmulq_f32(ufo, fn)));
+				vst1q_f32(Fi2 + kk, fn);
+			}
+		};
+
+		for (; k + 8 <= fk1; k += 4, ++chV, ++chI)
+		{
+			const float32x4_t vp0n = vld1q_f32(Vp0 + k + 4);
+			const float32x4_t vp1n = vld1q_f32(Vp1 + k + 4);
+			step(k, *chV, *chI, vp0c, vp1c, vextq_f32(vp0c, vp0n, 1), vextq_f32(vp1c, vp1n, 1));
+			vp0c = vp0n;
+			vp1c = vp1n;
+		}
+		if (k + 4 <= fk1)
+		{
+			step(k, *chV, *chI, vp0c, vp1c, vld1q_f32(Vp0 + k + 1), vld1q_f32(Vp1 + k + 1));
+			k += 4;
+		}
+	}
+#endif
+	for (; k < fk1; ++k)
+		scalarOne(k, I0[k > 0 ? k - 1 : 0], I1[k > 0 ? k - 1 : 0]);
+}
+
 // ============================================================================
 // Per-segment and per-line dispatchers (tiny stack, clean calls to leaf kernels)
 // ============================================================================
-
-#if defined(OPENEMS_CPU_HAS_NEON)
-template<bool IsCurr>
-static inline void UpdateUpml4(const Engine_CPU_Kernel::Upml4& pack, unsigned int k,
-                               float* X0, float* X1, float* X2, const float* Y0, const float* Y1, const float* Y2,
-                               ptrdiff_t d0, ptrdiff_t d1, float* F0, float* F1, float* F2)
-{
-	const float32x4_t y0 = vld1q_f32(Y0+k), y1 = vld1q_f32(Y1+k), y2 = vld1q_f32(Y2+k);
-	auto shifted = [&](const float* y, float32x4_t v) {
-		if constexpr (IsCurr)
-			return vld1q_f32(y+k+1);
-		return k ? vld1q_f32(y+k-1) : vextq_f32(vdupq_n_f32(y[0]), v, 3);
-	};
-	auto update = [&](int n, float* x, float* state, float32x4_t c) ENGINE_CPU_LAMBDA_INLINE {
-		float* flux = state + pack.state[n];
-		const float32x4_t f = vld1q_f32(flux);
-		const float32x4_t fn = vaddq_f32(vmulq_f32(vld1q_f32(pack.vv[n]), f), vmulq_f32(vld1q_f32(pack.ag[n]), c));
-		const float32x4_t xf = vsubq_f32(vmulq_f32(vld1q_f32(pack.uvv[n]), vld1q_f32(x+k)), vmulq_f32(vld1q_f32(pack.ufo[n]), f));
-		vst1q_f32(x+k, vaddq_f32(xf, vmulq_f32(vld1q_f32(pack.ufn[n]), fn)));
-		vst1q_f32(flux, fn);
-	};
-	update(0, X0, F0, vaddq_f32(vsubq_f32(vsubq_f32(y2, vld1q_f32(Y2+k+d1)), y1), shifted(Y1, y1)));
-	update(1, X1, F1, vaddq_f32(vsubq_f32(vsubq_f32(y0, shifted(Y0, y0)), y2), vld1q_f32(Y2+k+d0)));
-	update(2, X2, F2, vaddq_f32(vsubq_f32(vsubq_f32(y1, vld1q_f32(Y1+k+d0)), y0), vld1q_f32(Y0+k+d1)));
-}
-#endif
 
 static inline void ExecVoltageSeg(const Engine_CPU_Kernel& k, const unsigned int pos[3], size_t base, size_t line,
                                   int c0, int c1, int c2, ptrdiff_t d0, ptrdiff_t d1,
@@ -1491,14 +2764,52 @@ static inline void ExecVoltageSeg(const Engine_CPU_Kernel& k, const unsigned int
 		if (uniAll) UpdateVoltagesFused<true, true>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, cc0.gf, cc1.gf, cc2.gf);
 		else        UpdateVoltagesFused<true, false>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, cc0.gf, cc1.gf, cc2.gf);
 		break;
-#if defined(OPENEMS_CPU_HAS_NEON)
-	case Engine_CPU_Kernel::FastSeg::UPML4:
-		if (fk1 - fk0 == 4)
-			UpdateUpml4<false>(k.upml4[0][seg.aux], fk0, V0, V1, V2, I0, I1, I2, d0, d1, cc0.state, cc1.state, cc2.state);
+	case Engine_CPU_Kernel::FastSeg::UPML_1AXIS:
+	{
+		const Engine_CPU_Kernel::FastUpml& up = k.fastUpml[0][seg.aux];
+		const int cA = (seg.mask + 1) % 3, cB = (seg.mask + 2) % 3;
+		const Engine_CPU_Kernel::Component* cca[3] = {&cc0, &cc1, &cc2};
+		float* F1 = cca[cA]->state + (ptrdiff_t)up.stateOff[cA];
+		float* F2 = cca[cB]->state + (ptrdiff_t)up.stateOff[cB];
+		if (seg.mask == 0)
+		{
+			if (uniAll) UpdateUpml1Axis<false, 0, true>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+			else        UpdateUpml1Axis<false, 0, false>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+		}
+		else if (seg.mask == 1)
+		{
+			if (uniAll) UpdateUpml1Axis<false, 1, true>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+			else        UpdateUpml1Axis<false, 1, false>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+		}
 		else
-			UpdateVoltagesLineRange(k, pos, base, line, fk0, fk1);
+		{
+			if (uniAll) UpdateUpml1Axis<false, 2, true>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+			else        UpdateUpml1Axis<false, 2, false>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+		}
 		break;
-#endif
+	}
+	case Engine_CPU_Kernel::FastSeg::UPML_VEC_1AXIS:
+	{
+		const Engine_CPU_Kernel::FastUpmlVec& fv = k.fastUpmlVec1[0][seg.aux];
+		const int cA = (seg.mask + 1) % 3, cB = (seg.mask + 2) % 3;
+		const Engine_CPU_Kernel::Component* cca[3] = {&cc0, &cc1, &cc2};
+		float* F1 = cca[cA]->state + (ptrdiff_t)fv.stateOff[cA];
+		float* F2 = cca[cB]->state + (ptrdiff_t)fv.stateOff[cB];
+		if (seg.mask == 0)      UpdateUpmlVec1Axis<false, 0>(fk0, fk1, seg.k0, k.upml1AxisChunks[0] + fv.chunkOff, V0, V1, V2, I0, I1, I2, d0, d1, F1, F2);
+		else if (seg.mask == 1) UpdateUpmlVec1Axis<false, 1>(fk0, fk1, seg.k0, k.upml1AxisChunks[0] + fv.chunkOff, V0, V1, V2, I0, I1, I2, d0, d1, F1, F2);
+		else                    UpdateUpmlVec1Axis<false, 2>(fk0, fk1, seg.k0, k.upml1AxisChunks[0] + fv.chunkOff, V0, V1, V2, I0, I1, I2, d0, d1, F1, F2);
+		break;
+	}
+	case Engine_CPU_Kernel::FastSeg::UPML_VEC:
+	{
+		const Engine_CPU_Kernel::FastUpmlVec& fv = k.fastUpmlVec[0][seg.aux];
+		UpdateUpmlVec<false>(fk0, fk1, seg.k0, k.upmlChunks[0] + fv.chunkOff,
+		                     V0, V1, V2, I0, I1, I2, d0, d1,
+		                     cc0.state + (ptrdiff_t)fv.stateOff[0],
+		                     cc1.state + (ptrdiff_t)fv.stateOff[1],
+		                     cc2.state + (ptrdiff_t)fv.stateOff[2]);
+		break;
+	}
 	case Engine_CPU_Kernel::FastSeg::UPML:
 	{
 		const Engine_CPU_Kernel::FastUpml& up = k.fastUpml[0][seg.aux];
@@ -1558,14 +2869,52 @@ static inline void ExecCurrentSeg(const Engine_CPU_Kernel& k, const unsigned int
 		if (uniAll) UpdateCurrentsFused<true, true>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, cc0.gf, cc1.gf, cc2.gf);
 		else        UpdateCurrentsFused<true, false>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, cc0.gf, cc1.gf, cc2.gf);
 		break;
-#if defined(OPENEMS_CPU_HAS_NEON)
-	case Engine_CPU_Kernel::FastSeg::UPML4:
-		if (fk1 - fk0 == 4)
-			UpdateUpml4<true>(k.upml4[1][seg.aux], fk0, I0, I1, I2, V0, V1, V2, d0, d1, cc0.state, cc1.state, cc2.state);
+	case Engine_CPU_Kernel::FastSeg::UPML_1AXIS:
+	{
+		const Engine_CPU_Kernel::FastUpml& up = k.fastUpml[1][seg.aux];
+		const int cA = (seg.mask + 1) % 3, cB = (seg.mask + 2) % 3;
+		const Engine_CPU_Kernel::Component* cca[3] = {&cc0, &cc1, &cc2};
+		float* F1 = cca[cA]->state + (ptrdiff_t)up.stateOff[cA];
+		float* F2 = cca[cB]->state + (ptrdiff_t)up.stateOff[cB];
+		if (seg.mask == 0)
+		{
+			if (uniAll) UpdateUpml1Axis<true, 0, true>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+			else        UpdateUpml1Axis<true, 0, false>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+		}
+		else if (seg.mask == 1)
+		{
+			if (uniAll) UpdateUpml1Axis<true, 1, true>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+			else        UpdateUpml1Axis<true, 1, false>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+		}
 		else
-			UpdateCurrentsLineRange(k, pos, base, line, fk0, fk1);
+		{
+			if (uniAll) UpdateUpml1Axis<true, 2, true>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+			else        UpdateUpml1Axis<true, 2, false>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, up, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+		}
 		break;
-#endif
+	}
+	case Engine_CPU_Kernel::FastSeg::UPML_VEC_1AXIS:
+	{
+		const Engine_CPU_Kernel::FastUpmlVec& fv = k.fastUpmlVec1[1][seg.aux];
+		const int cA = (seg.mask + 1) % 3, cB = (seg.mask + 2) % 3;
+		const Engine_CPU_Kernel::Component* cca[3] = {&cc0, &cc1, &cc2};
+		float* F1 = cca[cA]->state + (ptrdiff_t)fv.stateOff[cA];
+		float* F2 = cca[cB]->state + (ptrdiff_t)fv.stateOff[cB];
+		if (seg.mask == 0)      UpdateUpmlVec1Axis<true, 0>(fk0, fk1, seg.k0, k.upml1AxisChunks[1] + fv.chunkOff, I0, I1, I2, V0, V1, V2, d0, d1, F1, F2);
+		else if (seg.mask == 1) UpdateUpmlVec1Axis<true, 1>(fk0, fk1, seg.k0, k.upml1AxisChunks[1] + fv.chunkOff, I0, I1, I2, V0, V1, V2, d0, d1, F1, F2);
+		else                    UpdateUpmlVec1Axis<true, 2>(fk0, fk1, seg.k0, k.upml1AxisChunks[1] + fv.chunkOff, I0, I1, I2, V0, V1, V2, d0, d1, F1, F2);
+		break;
+	}
+	case Engine_CPU_Kernel::FastSeg::UPML_VEC:
+	{
+		const Engine_CPU_Kernel::FastUpmlVec& fv = k.fastUpmlVec[1][seg.aux];
+		UpdateUpmlVec<true>(fk0, fk1, seg.k0, k.upmlChunks[1] + fv.chunkOff,
+		                    I0, I1, I2, V0, V1, V2, d0, d1,
+		                    cc0.state + (ptrdiff_t)fv.stateOff[0],
+		                    cc1.state + (ptrdiff_t)fv.stateOff[1],
+		                    cc2.state + (ptrdiff_t)fv.stateOff[2]);
+		break;
+	}
 	case Engine_CPU_Kernel::FastSeg::UPML:
 	{
 		const Engine_CPU_Kernel::FastUpml& up = k.fastUpml[1][seg.aux];
@@ -1660,111 +3009,186 @@ static inline void UpdateVILine(const Engine_CPU_Kernel& k, const unsigned int p
 	const ptrdiff_t dMv = SIsC0 ? d1V : d0V;
 	const ptrdiff_t dMi = SIsC0 ? d1I : d0I;
 
-	float* V0 = k.field[0] + c0*k.sN + baseV;
-	float* V1 = k.field[0] + c1*k.sN + baseV;
-	float* V2 = k.field[0] + c2*k.sN + baseV;
-	const float* I0 = k.field[1] + c0*k.sN + baseV;
-	const float* I1 = k.field[1] + c1*k.sN + baseV;
-	const float* I2 = k.field[1] + c2*k.sN + baseV;
-	const float* Vp0 = k.field[0] + c0*k.sN + baseI;
-	const float* Vp1 = k.field[0] + c1*k.sN + baseI;
-	const float* Vp2 = k.field[0] + c2*k.sN + baseI;
-	float* Ip0 = k.field[1] + c0*k.sN + baseI;
-	float* Ip1 = k.field[1] + c1*k.sN + baseI;
-	float* Ip2 = k.field[1] + c2*k.sN + baseI;
+	VILineCtx ctx;
+	ctx.V0 = k.field[0] + c0*k.sN + baseV;
+	ctx.V1 = k.field[0] + c1*k.sN + baseV;
+	ctx.V2 = k.field[0] + c2*k.sN + baseV;
+	ctx.I0 = k.field[1] + c0*k.sN + baseV;
+	ctx.I1 = k.field[1] + c1*k.sN + baseV;
+	ctx.I2 = k.field[1] + c2*k.sN + baseV;
+	ctx.Vp0 = k.field[0] + c0*k.sN + baseI;
+	ctx.Vp1 = k.field[0] + c1*k.sN + baseI;
+	ctx.Vp2 = k.field[0] + c2*k.sN + baseI;
+	ctx.Ip0 = k.field[1] + c0*k.sN + baseI;
+	ctx.Ip1 = k.field[1] + c1*k.sN + baseI;
+	ctx.Ip2 = k.field[1] + c2*k.sN + baseI;
+	ctx.I_mA = ctx.I2 + dMv;
+	ctx.I_mB = (SIsC0 ? ctx.I0 : ctx.I1) + dMv;
+	ctx.Vp_mA = ctx.Vp2 + dMi;
+	ctx.Vp_mB = (SIsC0 ? ctx.Vp0 : ctx.Vp1) + dMi;
+	ctx.gfv0 = k.comp[0][c0].gf; ctx.gfv1 = k.comp[0][c1].gf; ctx.gfv2 = k.comp[0][c2].gf;
+	ctx.gfi0 = k.comp[1][c0].gf; ctx.gfi1 = k.comp[1][c1].gf; ctx.gfi2 = k.comp[1][c2].gf;
 
-	const float* gfv0 = k.comp[0][c0].gf; const float* gfv1 = k.comp[0][c1].gf; const float* gfv2 = k.comp[0][c2].gf;
-	const float* gfi0 = k.comp[1][c0].gf; const float* gfi1 = k.comp[1][c1].gf; const float* gfi2 = k.comp[1][c2].gf;
-
-	uint64_t iv = k.fastFirst[0][lineV], ivEnd = k.fastFirst[0][lineV + 1];
-	uint64_t ii = k.fastFirst[1][lineI], iiEnd = k.fastFirst[1][lineI + 1];
-	unsigned int posK = cf0;
-	while (posK < cf1)
+	const uint64_t viBeg = k.viFirst[lineV];
+	const uint64_t viEnd = k.viFirst[lineV + 1];
+	for (uint64_t idx = viBeg; idx < viEnd; ++idx)
 	{
-		while (iv < ivEnd && k.fastSegs[0][iv].k1 <= posK) ++iv;
-		while (ii < iiEnd && k.fastSegs[1][ii].k1 <= posK) ++ii;
-		unsigned int nextK = cf1;
-		const Engine_CPU_Kernel::FastSeg* sv = nullptr;
-		const Engine_CPU_Kernel::FastSeg* si = nullptr;
-		if (iv < ivEnd)
+		const Engine_CPU_Kernel::VISeg& vs = k.viSegs[idx];
+		const unsigned int posK = Max(vs.k0, cf0);
+		const unsigned int nextK = Min(vs.k1, cf1);
+		if (posK >= nextK)
+			continue;
+		switch (vs.op)
 		{
-			if (k.fastSegs[0][iv].k0 > posK)
-				nextK = Min(nextK, k.fastSegs[0][iv].k0);
-			else
-			{
-				sv = &k.fastSegs[0][iv];
-				nextK = Min(nextK, sv->k1);
-			}
-		}
-		if (ii < iiEnd)
+		case Engine_CPU_Kernel::VISeg::LL_LL:
 		{
-			if (k.fastSegs[1][ii].k0 > posK)
-				nextK = Min(nextK, k.fastSegs[1][ii].k0);
-			else
-			{
-				si = &k.fastSegs[1][ii];
-				nextK = Min(nextK, si->k1);
-			}
-		}
-		if (nextK <= posK)
+			const Engine_CPU_Kernel::FastSeg& sv = k.fastSegs[0][vs.idxV];
+			const Engine_CPU_Kernel::FastSeg& si = k.fastSegs[1][vs.idxI];
+			if (uniV) UpdateVIFused<false, false, SIsC0, true>(posK, nextK, ctx, sv, si);
+			else      UpdateVIFused<false, false, SIsC0, false>(posK, nextK, ctx, sv, si);
 			break;
-
-		if (sv && si && (uniV == uniI) &&
-		    (sv->cls == Engine_CPU_Kernel::FastSeg::LOSSLESS || sv->cls == Engine_CPU_Kernel::FastSeg::LOSSY) &&
-		    (si->cls == Engine_CPU_Kernel::FastSeg::LOSSLESS || si->cls == Engine_CPU_Kernel::FastSeg::LOSSY))
+		}
+		case Engine_CPU_Kernel::VISeg::LY_LL:
 		{
-			const bool lossyV = (sv->cls == Engine_CPU_Kernel::FastSeg::LOSSY);
-			const bool lossyI = (si->cls == Engine_CPU_Kernel::FastSeg::LOSSY);
-			if (!lossyV && !lossyI)
+			const Engine_CPU_Kernel::FastSeg& sv = k.fastSegs[0][vs.idxV];
+			const Engine_CPU_Kernel::FastSeg& si = k.fastSegs[1][vs.idxI];
+			if (uniV) UpdateVIFused<true, false, SIsC0, true>(posK, nextK, ctx, sv, si);
+			else      UpdateVIFused<true, false, SIsC0, false>(posK, nextK, ctx, sv, si);
+			break;
+		}
+		case Engine_CPU_Kernel::VISeg::LY_LY:
+		{
+			const Engine_CPU_Kernel::FastSeg& sv = k.fastSegs[0][vs.idxV];
+			const Engine_CPU_Kernel::FastSeg& si = k.fastSegs[1][vs.idxI];
+			if (uniV) UpdateVIFused<true, true, SIsC0, true>(posK, nextK, ctx, sv, si);
+			else      UpdateVIFused<true, true, SIsC0, false>(posK, nextK, ctx, sv, si);
+			break;
+		}
+		case Engine_CPU_Kernel::VISeg::UPML1AXIS_UPML1AXIS:
+		{
+			const Engine_CPU_Kernel::FastSeg& sv = k.fastSegs[0][vs.idxV];
+			const Engine_CPU_Kernel::FastSeg& si = k.fastSegs[1][vs.idxI];
+			const Engine_CPU_Kernel::FastUpml& upv = k.fastUpml[0][sv.aux];
+			const Engine_CPU_Kernel::FastUpml& upi = k.fastUpml[1][si.aux];
+			const int cA = (vs.aux + 1) % 3, cB = (vs.aux + 2) % 3;
+			const int cmap[3] = {c0, c1, c2};
+			float* Fv1 = k.comp[0][cmap[cA]].state + (ptrdiff_t)upv.stateOff[cA];
+			float* Fv2 = k.comp[0][cmap[cB]].state + (ptrdiff_t)upv.stateOff[cB];
+			float* Fi1 = k.comp[1][cmap[cA]].state + (ptrdiff_t)upi.stateOff[cA];
+			float* Fi2 = k.comp[1][cmap[cB]].state + (ptrdiff_t)upi.stateOff[cB];
+			if (vs.aux == 0)
 			{
-				if (uniV) UpdateVIFused<false, false, SIsC0, true>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
-				else      UpdateVIFused<false, false, SIsC0, false>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
+				if (uniV) UpdateVIUpml1Axis<0, SIsC0, true>(posK, nextK, ctx, sv, si, upv, upi, Fv1, Fv2, Fi1, Fi2);
+				else      UpdateVIUpml1Axis<0, SIsC0, false>(posK, nextK, ctx, sv, si, upv, upi, Fv1, Fv2, Fi1, Fi2);
 			}
-			else if (lossyV && !lossyI)
+			else if (vs.aux == 1)
 			{
-				if (uniV) UpdateVIFused<true, false, SIsC0, true>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
-				else      UpdateVIFused<true, false, SIsC0, false>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
+				if (uniV) UpdateVIUpml1Axis<1, SIsC0, true>(posK, nextK, ctx, sv, si, upv, upi, Fv1, Fv2, Fi1, Fi2);
+				else      UpdateVIUpml1Axis<1, SIsC0, false>(posK, nextK, ctx, sv, si, upv, upi, Fv1, Fv2, Fi1, Fi2);
 			}
 			else
 			{
-				if (uniV) UpdateVIFused<true, true, SIsC0, true>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
-				else      UpdateVIFused<true, true, SIsC0, false>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
+				if (uniV) UpdateVIUpml1Axis<2, SIsC0, true>(posK, nextK, ctx, sv, si, upv, upi, Fv1, Fv2, Fi1, Fi2);
+				else      UpdateVIUpml1Axis<2, SIsC0, false>(posK, nextK, ctx, sv, si, upv, upi, Fv1, Fv2, Fi1, Fi2);
 			}
+			break;
 		}
-		else if (sv && si && (uniV == uniI) &&
-		         sv->cls == Engine_CPU_Kernel::FastSeg::UPML && si->cls == Engine_CPU_Kernel::FastSeg::UPML &&
-		         sv->mask == si->mask && (sv->mask == 1 || sv->mask == 2 || sv->mask == 4))
+		case Engine_CPU_Kernel::VISeg::UPMLVEC1_UPMLVEC1:
 		{
-			const Engine_CPU_Kernel::FastUpml& upv = k.fastUpml[0][sv->aux];
-			const Engine_CPU_Kernel::FastUpml& upi = k.fastUpml[1][si->aux];
-			if (sv->mask == 1)
+			const Engine_CPU_Kernel::FastSeg& sv = k.fastSegs[0][vs.idxV];
+			const Engine_CPU_Kernel::FastSeg& si = k.fastSegs[1][vs.idxI];
+			const Engine_CPU_Kernel::FastUpmlVec& fv = k.fastUpmlVec1[0][sv.aux];
+			const Engine_CPU_Kernel::FastUpmlVec& fi = k.fastUpmlVec1[1][si.aux];
+			const int cA = (vs.aux + 1) % 3, cB = (vs.aux + 2) % 3;
+			const int cmap[3] = {c0, c1, c2};
+			float* Fv1 = k.comp[0][cmap[cA]].state + (ptrdiff_t)fv.stateOff[cA];
+			float* Fv2 = k.comp[0][cmap[cB]].state + (ptrdiff_t)fv.stateOff[cB];
+			float* Fi1 = k.comp[1][cmap[cA]].state + (ptrdiff_t)fi.stateOff[cA];
+			float* Fi2 = k.comp[1][cmap[cB]].state + (ptrdiff_t)fi.stateOff[cB];
+			if (vs.aux == 0)
+				UpdateVIUpmlVec1Axis<0, SIsC0>(posK, nextK, ctx, sv.k0, si.k0, k.upml1AxisChunks[0] + fv.chunkOff, k.upml1AxisChunks[1] + fi.chunkOff, Fv1, Fv2, Fi1, Fi2);
+			else if (vs.aux == 1)
+				UpdateVIUpmlVec1Axis<1, SIsC0>(posK, nextK, ctx, sv.k0, si.k0, k.upml1AxisChunks[0] + fv.chunkOff, k.upml1AxisChunks[1] + fi.chunkOff, Fv1, Fv2, Fi1, Fi2);
+			else
+				UpdateVIUpmlVec1Axis<2, SIsC0>(posK, nextK, ctx, sv.k0, si.k0, k.upml1AxisChunks[0] + fv.chunkOff, k.upml1AxisChunks[1] + fi.chunkOff, Fv1, Fv2, Fi1, Fi2);
+			break;
+		}
+		case Engine_CPU_Kernel::VISeg::UPML3_UPML3:
+		{
+			const Engine_CPU_Kernel::FastSeg& sv = k.fastSegs[0][vs.idxV];
+			const Engine_CPU_Kernel::FastSeg& si = k.fastSegs[1][vs.idxI];
+			const Engine_CPU_Kernel::FastUpml& upv = k.fastUpml[0][sv.aux];
+			const Engine_CPU_Kernel::FastUpml& upi = k.fastUpml[1][si.aux];
+			float* Fv[3] = {
+				k.comp[0][c0].state + (ptrdiff_t)upv.stateOff[0],
+				k.comp[0][c1].state + (ptrdiff_t)upv.stateOff[1],
+				k.comp[0][c2].state + (ptrdiff_t)upv.stateOff[2]
+			};
+			float* Fi[3] = {
+				k.comp[1][c0].state + (ptrdiff_t)upi.stateOff[0],
+				k.comp[1][c1].state + (ptrdiff_t)upi.stateOff[1],
+				k.comp[1][c2].state + (ptrdiff_t)upi.stateOff[2]
+			};
+			if (uniV) UpdateVIUpml3Fused<SIsC0, true>(posK, nextK, ctx, sv, si, upv, upi, Fv, Fi);
+			else      UpdateVIUpml3Fused<SIsC0, false>(posK, nextK, ctx, sv, si, upv, upi, Fv, Fi);
+			break;
+		}
+		case Engine_CPU_Kernel::VISeg::UPMLVEC_UPMLVEC:
+		{
+			const Engine_CPU_Kernel::FastSeg& sv = k.fastSegs[0][vs.idxV];
+			const Engine_CPU_Kernel::FastSeg& si = k.fastSegs[1][vs.idxI];
+			const Engine_CPU_Kernel::FastUpmlVec& fv = k.fastUpmlVec[0][sv.aux];
+			const Engine_CPU_Kernel::FastUpmlVec& fi = k.fastUpmlVec[1][si.aux];
+			float* Fv[3] = {
+				k.comp[0][c0].state + (ptrdiff_t)fv.stateOff[0],
+				k.comp[0][c1].state + (ptrdiff_t)fv.stateOff[1],
+				k.comp[0][c2].state + (ptrdiff_t)fv.stateOff[2]
+			};
+			float* Fi[3] = {
+				k.comp[1][c0].state + (ptrdiff_t)fi.stateOff[0],
+				k.comp[1][c1].state + (ptrdiff_t)fi.stateOff[1],
+				k.comp[1][c2].state + (ptrdiff_t)fi.stateOff[2]
+			};
+			UpdateVIUpmlVec<SIsC0>(posK, nextK, ctx, sv.k0, si.k0,
+			                       k.upmlChunks[0] + fv.chunkOff, k.upmlChunks[1] + fi.chunkOff, Fv, Fi);
+			break;
+		}
+		case Engine_CPU_Kernel::VISeg::UPML1_UPML1:
+		{
+			const Engine_CPU_Kernel::FastSeg& sv = k.fastSegs[0][vs.idxV];
+			const Engine_CPU_Kernel::FastSeg& si = k.fastSegs[1][vs.idxI];
+			const Engine_CPU_Kernel::FastUpml& upv = k.fastUpml[0][sv.aux];
+			const Engine_CPU_Kernel::FastUpml& upi = k.fastUpml[1][si.aux];
+			if (vs.aux == 0)
 			{
 				float* Fv = k.comp[0][c0].state + (ptrdiff_t)upv.stateOff[0];
 				float* Fi = k.comp[1][c0].state + (ptrdiff_t)upi.stateOff[0];
-				if (uniV) UpdateVIUpml1Fused<0, SIsC0, true>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, upv, upi, Fv, Fi, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
-				else      UpdateVIUpml1Fused<0, SIsC0, false>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, upv, upi, Fv, Fi, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
+				if (uniV) UpdateVIUpml1Fused<0, SIsC0, true>(posK, nextK, ctx, sv, si, upv, upi, Fv, Fi);
+				else      UpdateVIUpml1Fused<0, SIsC0, false>(posK, nextK, ctx, sv, si, upv, upi, Fv, Fi);
 			}
-			else if (sv->mask == 2)
+			else if (vs.aux == 1)
 			{
 				float* Fv = k.comp[0][c1].state + (ptrdiff_t)upv.stateOff[1];
 				float* Fi = k.comp[1][c1].state + (ptrdiff_t)upi.stateOff[1];
-				if (uniV) UpdateVIUpml1Fused<1, SIsC0, true>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, upv, upi, Fv, Fi, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
-				else      UpdateVIUpml1Fused<1, SIsC0, false>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, upv, upi, Fv, Fi, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
+				if (uniV) UpdateVIUpml1Fused<1, SIsC0, true>(posK, nextK, ctx, sv, si, upv, upi, Fv, Fi);
+				else      UpdateVIUpml1Fused<1, SIsC0, false>(posK, nextK, ctx, sv, si, upv, upi, Fv, Fi);
 			}
 			else
 			{
 				float* Fv = k.comp[0][c2].state + (ptrdiff_t)upv.stateOff[2];
 				float* Fi = k.comp[1][c2].state + (ptrdiff_t)upi.stateOff[2];
-				if (uniV) UpdateVIUpml1Fused<2, SIsC0, true>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, upv, upi, Fv, Fi, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
-				else      UpdateVIUpml1Fused<2, SIsC0, false>(posK, nextK, V0, V1, V2, I0, I1, I2, Vp0, Vp1, Vp2, Ip0, Ip1, Ip2, dMv, dMi, *sv, *si, upv, upi, Fv, Fi, gfv0, gfv1, gfv2, gfi0, gfi1, gfi2);
+				if (uniV) UpdateVIUpml1Fused<2, SIsC0, true>(posK, nextK, ctx, sv, si, upv, upi, Fv, Fi);
+				else      UpdateVIUpml1Fused<2, SIsC0, false>(posK, nextK, ctx, sv, si, upv, upi, Fv, Fi);
 			}
+			break;
 		}
-		else
-		{
-			if (sv) ExecVoltageSeg(k, posV, baseV, lineV, c0, c1, c2, d0V, d1V, *sv, posK, nextK, uniV);
-			if (si) ExecCurrentSeg(k, posI, baseI, lineI, c0, c1, c2, d0I, d1I, *si, posK, nextK, uniI);
+		default:
+			if (vs.idxV != UINT32_MAX)
+				ExecVoltageSeg(k, posV, baseV, lineV, c0, c1, c2, d0V, d1V, k.fastSegs[0][vs.idxV], posK, nextK, uniV);
+			if (vs.idxI != UINT32_MAX)
+				ExecCurrentSeg(k, posI, baseI, lineI, c0, c1, c2, d0I, d1I, k.fastSegs[1][vs.idxI], posK, nextK, uniI);
+			break;
 		}
-		posK = nextK;
 	}
 
 	if (cf1 < vf1) UpdateVoltagesLine(k, posV, baseV, lineV, cf1, vf1, c0, c1, c2, uniV);

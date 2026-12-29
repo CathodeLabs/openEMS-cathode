@@ -23,6 +23,7 @@
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #ifdef OPENEMS_CPU_AVX2
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -133,8 +134,13 @@ void Engine_CPU::Reset()
 		m_FastFirst[f].clear();
 		m_FastUpml[f].clear();
 		m_FastProf[f].clear();
-		m_Upml4[f].clear();
+		m_UpmlChunks[f].clear();
+		m_Upml1AxisChunks[f].clear();
+		m_FastUpmlVec[f].clear();
+		m_FastUpmlVec1[f].clear();
 	}
+	m_VISegs.clear();
+	m_VIFirst.clear();
 }
 
 void Engine_CPU::ChooseLayout()
@@ -271,12 +277,92 @@ void Engine_CPU::InitKernels()
 		const size_t totalLines = nS * nM;
 		const uint32_t maxK = (f == 0) ? numLines[m_FastAxis] : (numLines[m_FastAxis] > 0 ? numLines[m_FastAxis] - 1 : 0);
 		const unsigned int nt = SetupThreads();
+		// Prepare extension box indices so TouchesBox() returns tight geometric bounds
+		for (size_t e = 0; e < m_Eng_exts.size(); ++e)
+			m_Eng_exts[e]->PrepareBoxes(numLines);
+		// Precompute which (s, m) lines are touched by any non-fused extension (e.g., Excitation, LumpedRLC)
+		// On untouched lines, a UPML component with uvv==1, ufo==1, ufn==1 satisfies X==F identically for all t>=0.
+		std::vector<uint8_t> lineTouched(totalLines, 0);
+		if (!m_Eng_exts.empty())
+		{
+			for (size_t s = 0; s < nS; ++s)
+				for (size_t m = 0; m < nM; ++m)
+				{
+					Engine_Box lb;
+					lb.start[m_SplitAxis] = (unsigned int)s; lb.stop[m_SplitAxis] = (unsigned int)(s + 1);
+					lb.start[m_MidAxis] = (unsigned int)m;   lb.stop[m_MidAxis] = (unsigned int)(m + 1);
+					lb.start[m_FastAxis] = 0;                lb.stop[m_FastAxis] = numLines[m_FastAxis];
+					for (size_t e = 0; e < m_Eng_exts.size(); ++e)
+						if (m_Eng_exts[e]->TouchesBox(lb))
+						{
+							lineTouched[s * nM + m] = 1;
+							break;
+						}
+				}
+		}
+		struct ChunkPool
+		{
+			std::vector<Engine_CPU_Kernel::UpmlChunk> chunks;
+			std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> buckets;
+
+			uint32_t Intern(const Engine_CPU_Kernel::UpmlChunk* ptr, uint32_t count)
+			{
+				const size_t nbytes = (size_t)count * sizeof(Engine_CPU_Kernel::UpmlChunk);
+				const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
+				uint64_t h = 14695981039346656037ull ^ (uint64_t)count;
+				for (size_t i = 0; i < nbytes; i += 8)
+				{
+					uint64_t v = 0;
+					std::memcpy(&v, p + i, std::min<size_t>(8, nbytes - i));
+					h ^= v;
+					h *= 1099511628211ull;
+				}
+				auto& vec = buckets[h];
+				for (const auto& entry : vec)
+					if (entry.second == count && std::memcmp(&chunks[entry.first], ptr, nbytes) == 0)
+						return entry.first;
+				const uint32_t off = (uint32_t)chunks.size();
+				chunks.insert(chunks.end(), ptr, ptr + count);
+				vec.push_back(std::make_pair(off, count));
+				return off;
+			}
+		};
+		struct ChunkPool1
+		{
+			std::vector<Engine_CPU_Kernel::Upml1AxisChunk> chunks;
+			std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> buckets;
+
+			uint32_t Intern(const Engine_CPU_Kernel::Upml1AxisChunk* ptr, uint32_t count)
+			{
+				const size_t nbytes = (size_t)count * sizeof(Engine_CPU_Kernel::Upml1AxisChunk);
+				const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
+				uint64_t h = 14695981039346656037ull ^ (uint64_t)count;
+				for (size_t i = 0; i < nbytes; i += 8)
+				{
+					uint64_t v = 0;
+					std::memcpy(&v, p + i, std::min<size_t>(8, nbytes - i));
+					h ^= v;
+					h *= 1099511628211ull;
+				}
+				auto& vec = buckets[h];
+				for (const auto& entry : vec)
+					if (entry.second == count && std::memcmp(&chunks[entry.first], ptr, nbytes) == 0)
+						return entry.first;
+				const uint32_t off = (uint32_t)chunks.size();
+				chunks.insert(chunks.end(), ptr, ptr + count);
+				vec.push_back(std::make_pair(off, count));
+				return off;
+			}
+		};
 		struct ThreadBuf
 		{
 			std::vector<Engine_CPU_Kernel::FastSeg> segs;
 			std::vector<Engine_CPU_Kernel::FastUpml> upml;
 			std::vector<Engine_CPU_Kernel::FastProf> prof;
-			std::vector<Engine_CPU_Kernel::Upml4> upml4;
+			std::vector<Engine_CPU_Kernel::FastUpmlVec> upmlVec;
+			std::vector<Engine_CPU_Kernel::FastUpmlVec> upmlVec1;
+			ChunkPool chunkPool;
+			ChunkPool1 chunkPool1;
 			std::vector<uint32_t> counts;
 			size_t s0 = 0, s1 = 0;
 		};
@@ -291,6 +377,8 @@ void Engine_CPU::InitKernels()
 			const Engine_CPU_Kernel::Component* cc[3] = {
 				&k.comp[f][compMap[0]], &k.comp[f][compMap[1]], &k.comp[f][compMap[2]]
 			};
+			std::vector<Engine_CPU_Kernel::UpmlChunk> tmpChunks;
+			std::vector<Engine_CPU_Kernel::Upml1AxisChunk> tmpChunks1;
 			auto emitFallback = [&](size_t lineStart, uint32_t p0, uint32_t p1) {
 				if (p0 >= p1)
 					return;
@@ -305,10 +393,8 @@ void Engine_CPU::InitKernels()
 				fs.cls = Engine_CPU_Kernel::FastSeg::FALLBACK;
 				tb.segs.push_back(fs);
 			};
-#if defined(__aarch64__) || defined(_M_ARM64)
-			// At the edges of a PML slab the coefficients can change every cell.
-			// Gather four consecutive singletons only when all three flux arrays
-			// are contiguous. Their four auxiliary records are the last ones.
+			// Gather four consecutive single-cell 3-flux UPML runs when all three flux arrays
+			// are contiguous, and merge with a preceding aligned UPML_VEC when state is contiguous.
 			auto packEdge = [&](size_t lineStart, uint32_t posK, const Engine_CPU_Kernel::FastUpml& fu) {
 				if (tb.segs.size()<lineStart+4 || posK<3)
 					return;
@@ -323,27 +409,54 @@ void Engine_CPU::InitKernels()
 						if (tb.upml[seg.aux].stateOff[j]!=fu.stateOff[j])
 							return;
 				}
-				Engine_CPU_Kernel::Upml4& pack = tb.upml4.emplace_back();
+				Engine_CPU_Kernel::UpmlChunk ch = {};
 				for (int j=0; j<3; ++j)
 				{
-					pack.state[j] = fu.stateOff[j] + group[0].k0;
 					for (int i=0; i<4; ++i)
 					{
 						const auto& up = tb.upml[group[i].aux];
-						pack.vv[j][i] = group[i].vv[j];
-						pack.ag[j][i] = uniAll ? group[i].a[j] : group[i].a[j]*cc[j]->gf[group[i].k0];
-						pack.uvv[j][i] = up.uvv[j];
-						pack.ufo[j][i] = up.ufo[j];
-						pack.ufn[j][i] = up.ufn[j];
+						ch.vv[j][i] = group[i].vv[j];
+						ch.ag[j][i] = uniAll ? group[i].a[j] : group[i].a[j]*cc[j]->gf[group[i].k0];
+						ch.uvv[j][i] = up.uvv[j];
+						ch.ufo[j][i] = up.ufo[j];
+						ch.ufn[j][i] = up.ufn[j];
 					}
 				}
+				// Check if we can extend an immediately preceding aligned UPML_VEC with contiguous state
+				if (tb.segs.size() >= lineStart + 5)
+				{
+					auto& prev = tb.segs[tb.segs.size() - 5];
+					if (prev.cls == Engine_CPU_Kernel::FastSeg::UPML_VEC && prev.k1 == group[0].k0 &&
+					    ((prev.k1 - prev.k0) & 3u) == 0)
+					{
+						auto& pvec = tb.upmlVec[prev.aux];
+						if (pvec.stateOff[0] == fu.stateOff[0] &&
+						    pvec.stateOff[1] == fu.stateOff[1] &&
+						    pvec.stateOff[2] == fu.stateOff[2])
+						{
+							const uint32_t oldN = (prev.k1 - prev.k0) >> 2;
+							tmpChunks.resize(oldN + 1);
+							std::memcpy(tmpChunks.data(), &tb.chunkPool.chunks[pvec.chunkOff], oldN * sizeof(Engine_CPU_Kernel::UpmlChunk));
+							tmpChunks[oldN] = ch;
+							pvec.chunkOff = tb.chunkPool.Intern(tmpChunks.data(), oldN + 1);
+							prev.k1 = posK + 1;
+							tb.upml.resize(tb.upml.size() - 4);
+							tb.segs.resize(tb.segs.size() - 4);
+							return;
+						}
+					}
+				}
+				Engine_CPU_Kernel::FastUpmlVec fv = {};
+				fv.chunkOff = tb.chunkPool.Intern(&ch, 1);
+				for (int j=0; j<3; ++j)
+					fv.stateOff[j] = fu.stateOff[j];
+				tb.upmlVec.push_back(fv);
 				group[0].k1 = posK+1;
-				group[0].cls = Engine_CPU_Kernel::FastSeg::UPML4;
-				group[0].aux = (uint32_t)(tb.upml4.size()-1);
+				group[0].cls = Engine_CPU_Kernel::FastSeg::UPML_VEC;
+				group[0].aux = (uint32_t)(tb.upmlVec.size()-1);
 				tb.upml.resize(tb.upml.size()-4);
 				tb.segs.resize(tb.segs.size()-3);
 			};
-#endif
 			for (size_t s = s0; s < s1; ++s)
 			{
 				const double gS[3] = { cc[0]->gS[s], cc[1]->gS[s], cc[2]->gS[s] };
@@ -399,6 +512,7 @@ void Engine_CPU::InitKernels()
 						bool allUpmlSet = (coveredCount == 3);
 						bool hasProf = false;
 						bool allProfOrSimple = (coveredCount == 3);
+						const bool untouched = (lineTouched[line] == 0);
 						for (int j = 0; j < 3; ++j)
 						{
 							if (!cov[j])
@@ -410,6 +524,20 @@ void Engine_CPU::InitKernels()
 							effCls[j] = ss[j]->cls;
 							effM[j] = ss[j]->m;
 							effVV[j] = (ss[j]->cls == CellModel_Set::LOSSLESS) ? 1.0f : ss[j]->vv;
+							if (effCls[j] == CellModel_Set::UPML)
+							{
+								// Disabled UPML (vv==0, ufo==0, ufn==1): F is dead -> X = uvv*X + ag*c
+								if (effVV[j] == 0.0f && ss[j]->ufo == 0.0f && ss[j]->ufn == 1.0f)
+								{
+									effVV[j] = ss[j]->uvv;
+									effCls[j] = (effVV[j] == 1.0f) ? CellModel_Set::LOSSLESS : CellModel_Set::LOSSY;
+								}
+								// Untouched 1-axis identity flux (uvv==1, ufo==1, ufn==1): X==F for all t>=0 -> X = vv*X + ag*c
+								else if (untouched && ss[j]->uvv == 1.0f && ss[j]->ufo == 1.0f && ss[j]->ufn == 1.0f)
+								{
+									effCls[j] = (effVV[j] == 1.0f) ? CellModel_Set::LOSSLESS : CellModel_Set::LOSSY;
+								}
+							}
 							const CellModel_Set::Class ec = effCls[j];
 							if (ec != CellModel_Set::LOSSLESS) allLossless = false;
 							if (ec != CellModel_Set::LOSSLESS && ec != CellModel_Set::LOSSY) allLosslessOrLossy = false;
@@ -471,39 +599,173 @@ void Engine_CPU::InitKernels()
 								}
 							}
 							fs.mask = umask;
+							// Detect 1-axis UPML slab: exactly 1 comp L is LOSSLESS/LOSSY, C1=(L+1)%3 has vv==1 && uvv==1,
+							// C2=(L+2)%3 has vv==1 && ufo==ufn.
+							int oneAxisL = -1;
+							if (umask == 6 || umask == 5 || umask == 3)
+							{
+								const int L = (umask == 6) ? 0 : (umask == 5 ? 1 : 2);
+								const int C1 = (L + 1) % 3, C2 = (L + 2) % 3;
+								if (fs.vv[C1] == 1.0f && fu.uvv[C1] == 1.0f &&
+								    fs.vv[C2] == 1.0f && fu.ufo[C2] == fu.ufn[C2])
+									oneAxisL = L;
+							}
+							if (oneAxisL >= 0)
+							{
+								fs.cls = Engine_CPU_Kernel::FastSeg::UPML_1AXIS;
+								fs.mask = (uint8_t)oneAxisL;
+							}
 							tb.upml.push_back(fu);
 							tb.segs.push_back(fs);
-#if defined(__aarch64__) || defined(_M_ARM64)
 							if (umask==7 && nextK==posK+1)
 								packEdge(lineStart, posK, fu);
-#endif
 						}
 						else if (hasProf && allProfOrSimple)
 						{
-							Engine_CPU_Kernel::FastSeg fs = {};
-							Engine_CPU_Kernel::FastProf fp = {};
-							fs.k0 = posK;
-							fs.k1 = nextK;
-							fs.cls = Engine_CPU_Kernel::FastSeg::UPML_PROFILE;
-							fs.aux = (uint32_t)tb.prof.size();
-							for (int j = 0; j < 3; ++j)
+							const bool allThreeProf = (effCls[0] == CellModel_Set::UPML_PROFILE &&
+							                           effCls[1] == CellModel_Set::UPML_PROFILE &&
+							                           effCls[2] == CellModel_Set::UPML_PROFILE);
+							if (allThreeProf)
 							{
-								if (effCls[j] == CellModel_Set::UPML_PROFILE)
+								const uint32_t len = nextK - posK;
+								const uint32_t nChunks = (len + 3u) >> 2;
+								// Check if all cells match the 1-axis UPML pattern (128-byte compact chunks, 2 fluxes instead of 3)
+								int oneAxisL = -1;
+								if (untouched)
 								{
-									fp.slow[j] = (float)slow[j];
-									fp.profOff[j] = (int64_t)ss[j]->offset - (int64_t)rr[j]->start;
-									fp.stateOff[j] = (int64_t)rr[j]->u - (int64_t)rr[j]->start;
+									const ptrdiff_t pOffs[3] = {
+										(ptrdiff_t)ss[0]->offset - (ptrdiff_t)rr[0]->start,
+										(ptrdiff_t)ss[1]->offset - (ptrdiff_t)rr[1]->start,
+										(ptrdiff_t)ss[2]->offset - (ptrdiff_t)rr[2]->start
+									};
+									for (int L = 0; L < 3; ++L)
+									{
+										const int C1 = (L + 1) % 3, C2 = (L + 2) % 3;
+										const float* uvvL = cc[L]->profile[2] + pOffs[L];
+										const float* ufoL = cc[L]->profile[3] + pOffs[L];
+										const float* ufnL = cc[L]->profile[4] + pOffs[L];
+										const float* vv1  = cc[C1]->profile[1] + pOffs[C1];
+										const float* uvv1 = cc[C1]->profile[2] + pOffs[C1];
+										const float* vv2  = cc[C2]->profile[1] + pOffs[C2];
+										const float* ufo2 = cc[C2]->profile[3] + pOffs[C2];
+										const float* ufn2 = cc[C2]->profile[4] + pOffs[C2];
+										bool ok = true;
+										for (uint32_t i = 0; i < len && ok; ++i)
+										{
+											const uint32_t kk = posK + i;
+											if (uvvL[kk] != 1.0f || ufoL[kk] != 1.0f || ufnL[kk] != 1.0f ||
+											    vv1[kk] != 1.0f || uvv1[kk] != 1.0f ||
+											    vv2[kk] != 1.0f || ufo2[kk] != ufn2[kk])
+												ok = false;
+										}
+										if (ok)
+										{
+											oneAxisL = L;
+											break;
+										}
+									}
+								}
+								if (oneAxisL >= 0)
+								{
+									const int L = oneAxisL, C1 = (L + 1) % 3, C2 = (L + 2) % 3;
+									tmpChunks1.assign(nChunks, Engine_CPU_Kernel::Upml1AxisChunk{});
+									Engine_CPU_Kernel::FastUpmlVec fv = {};
+									fv.stateOff[0] = (int64_t)rr[0]->u - (int64_t)rr[0]->start;
+									fv.stateOff[1] = (int64_t)rr[1]->u - (int64_t)rr[1]->start;
+									fv.stateOff[2] = (int64_t)rr[2]->u - (int64_t)rr[2]->start;
+									const ptrdiff_t pL = (ptrdiff_t)ss[L]->offset - (ptrdiff_t)rr[L]->start;
+									const ptrdiff_t p1 = (ptrdiff_t)ss[C1]->offset - (ptrdiff_t)rr[C1]->start;
+									const ptrdiff_t p2 = (ptrdiff_t)ss[C2]->offset - (ptrdiff_t)rr[C2]->start;
+									const float sL = (float)slow[L], s1 = (float)slow[C1], s2 = (float)slow[C2];
+									for (uint32_t i = 0; i < len; ++i)
+									{
+										const uint32_t kk = posK + i;
+										auto& ch = tmpChunks1[i >> 2];
+										const uint32_t lane = i & 3u;
+										ch.agL[lane]  = (sL * cc[L]->profile[0][pL + kk]) * (uniAll ? cc[L]->gfConst : cc[L]->gf[kk]);
+										ch.vvL[lane]  = cc[L]->profile[1][pL + kk];
+										ch.ag1[lane]  = (s1 * cc[C1]->profile[0][p1 + kk]) * (uniAll ? cc[C1]->gfConst : cc[C1]->gf[kk]);
+										ch.ufo1[lane] = cc[C1]->profile[3][p1 + kk];
+										ch.ufn1[lane] = cc[C1]->profile[4][p1 + kk];
+										ch.ag2[lane]  = (s2 * cc[C2]->profile[0][p2 + kk]) * (uniAll ? cc[C2]->gfConst : cc[C2]->gf[kk]);
+										ch.uvv2[lane] = cc[C2]->profile[2][p2 + kk];
+										ch.ufo2[lane] = cc[C2]->profile[3][p2 + kk];
+									}
+									fv.chunkOff = tb.chunkPool1.Intern(tmpChunks1.data(), nChunks);
+									Engine_CPU_Kernel::FastSeg fs = {};
+									fs.k0 = posK;
+									fs.k1 = nextK;
+									fs.cls = Engine_CPU_Kernel::FastSeg::UPML_VEC_1AXIS;
+									fs.mask = (uint8_t)L;
+									fs.aux = (uint32_t)tb.upmlVec1.size();
+									tb.upmlVec1.push_back(fv);
+									tb.segs.push_back(fs);
 								}
 								else
 								{
-									const float a = (float)(effM[j] * slow[j]);
-									fs.a[j] = uniAll ? (a * cc[j]->gfConst) : a;
-									fs.vv[j] = effVV[j];
-									fp.constant[j] = true;
+									tmpChunks.assign(nChunks, Engine_CPU_Kernel::UpmlChunk{});
+									Engine_CPU_Kernel::FastUpmlVec fv = {};
+									for (int j = 0; j < 3; ++j)
+									{
+										const float slowF = (float)slow[j];
+										const ptrdiff_t pOff = (ptrdiff_t)ss[j]->offset - (ptrdiff_t)rr[j]->start;
+										fv.stateOff[j] = (int64_t)rr[j]->u - (int64_t)rr[j]->start;
+										const float* pm = cc[j]->profile[0] + pOff;
+										const float* pvv = cc[j]->profile[1] + pOff;
+										const float* puvv = cc[j]->profile[2] + pOff;
+										const float* pufo = cc[j]->profile[3] + pOff;
+										const float* pufn = cc[j]->profile[4] + pOff;
+										const float gfc = cc[j]->gfConst;
+										const float* gf = cc[j]->gf;
+										for (uint32_t i = 0; i < len; ++i)
+										{
+											const uint32_t kk = posK + i;
+											auto& ch = tmpChunks[i >> 2];
+											const uint32_t lane = i & 3u;
+											ch.ag[j][lane] = (slowF * pm[kk]) * (uniAll ? gfc : gf[kk]);
+											ch.vv[j][lane] = pvv[kk];
+											ch.uvv[j][lane] = puvv[kk];
+											ch.ufo[j][lane] = pufo[kk];
+											ch.ufn[j][lane] = pufn[kk];
+										}
+									}
+									fv.chunkOff = tb.chunkPool.Intern(tmpChunks.data(), nChunks);
+									Engine_CPU_Kernel::FastSeg fs = {};
+									fs.k0 = posK;
+									fs.k1 = nextK;
+									fs.cls = Engine_CPU_Kernel::FastSeg::UPML_VEC;
+									fs.aux = (uint32_t)tb.upmlVec.size();
+									tb.upmlVec.push_back(fv);
+									tb.segs.push_back(fs);
 								}
 							}
-							tb.prof.push_back(fp);
-							tb.segs.push_back(fs);
+							else
+							{
+								Engine_CPU_Kernel::FastSeg fs = {};
+								Engine_CPU_Kernel::FastProf fp = {};
+								fs.k0 = posK;
+								fs.k1 = nextK;
+								fs.cls = Engine_CPU_Kernel::FastSeg::UPML_PROFILE;
+								fs.aux = (uint32_t)tb.prof.size();
+								for (int j = 0; j < 3; ++j)
+								{
+									if (effCls[j] == CellModel_Set::UPML_PROFILE)
+									{
+										fp.slow[j] = (float)slow[j];
+										fp.profOff[j] = (int64_t)ss[j]->offset - (int64_t)rr[j]->start;
+										fp.stateOff[j] = (int64_t)rr[j]->u - (int64_t)rr[j]->start;
+									}
+									else
+									{
+										const float a = (float)(effM[j] * slow[j]);
+										fs.a[j] = uniAll ? (a * cc[j]->gfConst) : a;
+										fs.vv[j] = effVV[j];
+										fp.constant[j] = true;
+									}
+								}
+								tb.prof.push_back(fp);
+								tb.segs.push_back(fs);
+							}
 						}
 						else if (allSimpleOrZeroOrInert)
 						{
@@ -549,36 +811,56 @@ void Engine_CPU::InitKernels()
 				}
 			}
 		});
-		size_t totalSegs = 0, totalUpml = 0, totalProf = 0, total4 = 0;
+		size_t totalSegs = 0, totalUpml = 0, totalProf = 0, totalVec = 0, totalVec1 = 0;
 		for (unsigned int tid = 0; tid < nt; ++tid)
 		{
 			totalSegs += bufs[tid].segs.size();
 			totalUpml += bufs[tid].upml.size();
 			totalProf += bufs[tid].prof.size();
-			total4 += bufs[tid].upml4.size();
+			totalVec += bufs[tid].upmlVec.size();
+			totalVec1 += bufs[tid].upmlVec1.size();
 		}
 		m_FastSegs[f].clear(); m_FastSegs[f].reserve(totalSegs);
 		m_FastUpml[f].clear(); m_FastUpml[f].reserve(totalUpml);
 		m_FastProf[f].clear(); m_FastProf[f].reserve(totalProf);
-		m_Upml4[f].clear(); m_Upml4[f].reserve(total4);
+		m_FastUpmlVec[f].clear(); m_FastUpmlVec[f].reserve(totalVec);
+		m_FastUpmlVec1[f].clear(); m_FastUpmlVec1[f].reserve(totalVec1);
+		m_UpmlChunks[f].clear();
+		m_Upml1AxisChunks[f].clear();
+		ChunkPool globalPool;
+		ChunkPool1 globalPool1;
 		m_FastFirst[f].assign(totalLines + 1, 0);
-		size_t segBase = 0, upmlBase = 0, profBase = 0;
+		size_t segBase = 0, upmlBase = 0, profBase = 0, vecBase = 0, vec1Base = 0;
 		for (unsigned int tid = 0; tid < nt; ++tid)
 		{
 			ThreadBuf& tb = bufs[tid];
+			// Remap thread-local chunk offsets into deduplicated globalPool / globalPool1
 			for (Engine_CPU_Kernel::FastSeg& fs : tb.segs)
 			{
-				if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML)
+				if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML || fs.cls == Engine_CPU_Kernel::FastSeg::UPML_1AXIS)
 					fs.aux += (uint32_t)upmlBase;
 				else if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML_PROFILE)
 					fs.aux += (uint32_t)profBase;
-				else if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML4)
-					fs.aux += (uint32_t)m_Upml4[f].size();
+				else if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML_VEC)
+				{
+					auto& fv = tb.upmlVec[fs.aux];
+					const uint32_t nChunks = (fs.k1 - fs.k0 + 3u) >> 2;
+					fv.chunkOff = globalPool.Intern(&tb.chunkPool.chunks[fv.chunkOff], nChunks);
+					fs.aux += (uint32_t)vecBase;
+				}
+				else if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML_VEC_1AXIS)
+				{
+					auto& fv = tb.upmlVec1[fs.aux];
+					const uint32_t nChunks = (fs.k1 - fs.k0 + 3u) >> 2;
+					fv.chunkOff = globalPool1.Intern(&tb.chunkPool1.chunks[fv.chunkOff], nChunks);
+					fs.aux += (uint32_t)vec1Base;
+				}
 			}
 			m_FastSegs[f].insert(m_FastSegs[f].end(), tb.segs.begin(), tb.segs.end());
 			m_FastUpml[f].insert(m_FastUpml[f].end(), tb.upml.begin(), tb.upml.end());
 			m_FastProf[f].insert(m_FastProf[f].end(), tb.prof.begin(), tb.prof.end());
-			m_Upml4[f].insert(m_Upml4[f].end(), tb.upml4.begin(), tb.upml4.end());
+			m_FastUpmlVec[f].insert(m_FastUpmlVec[f].end(), tb.upmlVec.begin(), tb.upmlVec.end());
+			m_FastUpmlVec1[f].insert(m_FastUpmlVec1[f].end(), tb.upmlVec1.begin(), tb.upmlVec1.end());
 			size_t cur = segBase;
 			for (size_t i = 0; i < tb.counts.size(); ++i)
 			{
@@ -589,13 +871,167 @@ void Engine_CPU::InitKernels()
 			segBase += tb.segs.size();
 			upmlBase += tb.upml.size();
 			profBase += tb.prof.size();
+			vecBase += tb.upmlVec.size();
+			vec1Base += tb.upmlVec1.size();
 		}
+		m_UpmlChunks[f] = std::move(globalPool.chunks);
+		m_Upml1AxisChunks[f] = std::move(globalPool1.chunks);
 		m_FastFirst[f][totalLines] = segBase;
 		k.fastSegs[f] = m_FastSegs[f].data();
 		k.fastFirst[f] = m_FastFirst[f].data();
 		k.fastUpml[f] = m_FastUpml[f].data();
 		k.fastProf[f] = m_FastProf[f].data();
-		k.upml4[f] = m_Upml4[f].data();
+		k.upmlChunks[f] = m_UpmlChunks[f].data();
+		k.upml1AxisChunks[f] = m_Upml1AxisChunks[f].data();
+		k.fastUpmlVec[f] = m_FastUpmlVec[f].data();
+		k.fastUpmlVec1[f] = m_FastUpmlVec1[f].data();
+	}
+
+	// Pre-merge per-line V(s,m) + I(s-1,m) paired segment tables so UpdateVILine runs zero merge at runtime
+	{
+		const size_t nS = numLines[m_SplitAxis], nM = numLines[m_MidAxis];
+		const size_t totalLines = nS * nM;
+		const uint32_t maxKI = (numLines[m_FastAxis] > 0) ? (numLines[m_FastAxis] - 1) : 0;
+		const bool sameUni = (k.gfUniformAll[0] == k.gfUniformAll[1]);
+		const unsigned int nt = SetupThreads();
+		struct VIBuf
+		{
+			std::vector<Engine_CPU_Kernel::VISeg> segs;
+			std::vector<uint32_t> counts;
+			size_t s0 = 0, s1 = 0;
+		};
+		std::vector<VIBuf> vbufs(nt);
+		ParallelFor(nS, nt, [&](unsigned int tid, size_t s0, size_t s1) {
+			VIBuf& vb = vbufs[tid];
+			vb.s0 = s0;
+			vb.s1 = s1;
+			vb.counts.assign((s1 - s0) * nM, 0);
+			vb.segs.reserve((s1 - s0) * nM * 4);
+			for (size_t s = s0; s < s1; ++s)
+			{
+				if (s == 0)
+					continue;
+				for (size_t m = 0; m < nM; ++m)
+				{
+					const size_t lineV = s * nM + m;
+					const size_t lineI = (s - 1) * nM + m;
+					const size_t lineStart = vb.segs.size();
+					uint64_t iv = m_FastFirst[0][lineV], ivEnd = m_FastFirst[0][lineV + 1];
+					uint64_t ii = m_FastFirst[1][lineI], iiEnd = m_FastFirst[1][lineI + 1];
+					uint32_t posK = 0;
+					while (posK < maxKI)
+					{
+						while (iv < ivEnd && m_FastSegs[0][iv].k1 <= posK) ++iv;
+						while (ii < iiEnd && m_FastSegs[1][ii].k1 <= posK) ++ii;
+						uint32_t nextK = maxKI;
+						uint32_t idxV = UINT32_MAX, idxI = UINT32_MAX;
+						const Engine_CPU_Kernel::FastSeg* sv = nullptr;
+						const Engine_CPU_Kernel::FastSeg* si = nullptr;
+						if (iv < ivEnd)
+						{
+							if (m_FastSegs[0][iv].k0 > posK)
+								nextK = std::min(nextK, m_FastSegs[0][iv].k0);
+							else
+							{
+								sv = &m_FastSegs[0][iv];
+								idxV = (uint32_t)iv;
+								nextK = std::min(nextK, sv->k1);
+							}
+						}
+						if (ii < iiEnd)
+						{
+							if (m_FastSegs[1][ii].k0 > posK)
+								nextK = std::min(nextK, m_FastSegs[1][ii].k0);
+							else
+							{
+								si = &m_FastSegs[1][ii];
+								idxI = (uint32_t)ii;
+								nextK = std::min(nextK, si->k1);
+							}
+						}
+						if (nextK <= posK)
+							break;
+						if (!sv && !si)
+						{
+							posK = nextK;
+							continue;
+						}
+						Engine_CPU_Kernel::VISeg vs = {};
+						vs.k0 = posK;
+						vs.k1 = nextK;
+						vs.idxV = idxV;
+						vs.idxI = idxI;
+						vs.op = Engine_CPU_Kernel::VISeg::SPLIT;
+						if (sv && si)
+						{
+							if (sv->cls == Engine_CPU_Kernel::FastSeg::UPML_VEC_1AXIS && si->cls == Engine_CPU_Kernel::FastSeg::UPML_VEC_1AXIS && sv->mask == si->mask)
+							{
+								vs.op = Engine_CPU_Kernel::VISeg::UPMLVEC1_UPMLVEC1;
+								vs.aux = sv->mask;
+							}
+							else if (sv->cls == Engine_CPU_Kernel::FastSeg::UPML_VEC && si->cls == Engine_CPU_Kernel::FastSeg::UPML_VEC)
+							{
+								vs.op = Engine_CPU_Kernel::VISeg::UPMLVEC_UPMLVEC;
+							}
+							else if (sameUni &&
+							         sv->cls == Engine_CPU_Kernel::FastSeg::UPML_1AXIS && si->cls == Engine_CPU_Kernel::FastSeg::UPML_1AXIS &&
+							         sv->mask == si->mask)
+							{
+								vs.op = Engine_CPU_Kernel::VISeg::UPML1AXIS_UPML1AXIS;
+								vs.aux = sv->mask;
+							}
+							else if (sameUni &&
+							         (sv->cls == Engine_CPU_Kernel::FastSeg::LOSSLESS || sv->cls == Engine_CPU_Kernel::FastSeg::LOSSY) &&
+							         (si->cls == Engine_CPU_Kernel::FastSeg::LOSSLESS || si->cls == Engine_CPU_Kernel::FastSeg::LOSSY))
+							{
+								const bool lv = (sv->cls == Engine_CPU_Kernel::FastSeg::LOSSY);
+								const bool li = (si->cls == Engine_CPU_Kernel::FastSeg::LOSSY);
+								vs.op = (!lv && !li) ? Engine_CPU_Kernel::VISeg::LL_LL :
+								        (lv && !li)  ? Engine_CPU_Kernel::VISeg::LY_LL :
+								                       Engine_CPU_Kernel::VISeg::LY_LY;
+							}
+							else if (sameUni &&
+							         sv->cls == Engine_CPU_Kernel::FastSeg::UPML && si->cls == Engine_CPU_Kernel::FastSeg::UPML &&
+							         sv->mask == si->mask)
+							{
+								if (sv->mask == 7)
+									vs.op = Engine_CPU_Kernel::VISeg::UPML3_UPML3;
+								else if (sv->mask == 1 || sv->mask == 2 || sv->mask == 4)
+								{
+									vs.op = Engine_CPU_Kernel::VISeg::UPML1_UPML1;
+									vs.aux = (sv->mask == 1) ? 0 : (sv->mask == 2 ? 1 : 2);
+								}
+							}
+						}
+						vb.segs.push_back(vs);
+						posK = nextK;
+					}
+					vb.counts[(s - s0) * nM + m] = (uint32_t)(vb.segs.size() - lineStart);
+				}
+			}
+		});
+		size_t totalVI = 0;
+		for (unsigned int tid = 0; tid < nt; ++tid)
+			totalVI += vbufs[tid].segs.size();
+		m_VISegs.clear(); m_VISegs.reserve(totalVI);
+		m_VIFirst.assign(totalLines + 1, 0);
+		size_t viBase = 0;
+		for (unsigned int tid = 0; tid < nt; ++tid)
+		{
+			VIBuf& vb = vbufs[tid];
+			m_VISegs.insert(m_VISegs.end(), vb.segs.begin(), vb.segs.end());
+			size_t cur = viBase;
+			for (size_t i = 0; i < vb.counts.size(); ++i)
+			{
+				const size_t line = vb.s0 * nM + i;
+				m_VIFirst[line] = cur;
+				cur += vb.counts[i];
+			}
+			viBase += vb.segs.size();
+		}
+		m_VIFirst[totalLines] = viBase;
+		k.viSegs = m_VISegs.data();
+		k.viFirst = m_VIFirst.data();
 	}
 
 	// the instruction set: AVX2 and FMA if the CPU has both (OPENEMS_CPU_ISA=generic overrides)
@@ -794,8 +1230,8 @@ bool Engine_CPU::BuildBlockedPlans(unsigned int numThreads, Engine_BlockedChoice
 {
 	std::vector< std::pair<unsigned int, unsigned int> > tiles;   // OPENEMS_CPU_TBLOCK=k:W,k:W,...
 	const bool explicitTile = Engine_TilesFromEnv("OPENEMS_CPU_TBLOCK", tiles);
-	// the seconds per trial: OPENEMS_CPU_TRIAL, default 0.5 with the automatic tiles, none with given ones
-	const double trialSeconds = Engine_NumberFromEnv("OPENEMS_CPU_TRIAL", explicitTile ? 0 : 0.5, true);
+	// the seconds per trial: OPENEMS_CPU_TRIAL, default 0.08 with the automatic tiles, none with given ones
+	const double trialSeconds = Engine_NumberFromEnv("OPENEMS_CPU_TRIAL", explicitTile ? 0 : 0.08, true);
 	std::string why;
 	unsigned int k = 0, W = 0;
 	if (explicitTile && tiles.empty())
@@ -907,12 +1343,16 @@ bool Engine_CPU::BuildBlockedPlans(unsigned int numThreads, Engine_BlockedChoice
 		std::vector<Engine_BlockedPlan> plans;
 		const unsigned int widthF = std::max(64u, 2*kmax+1);
 		const bool use3D = !explicitTile && enable3D && (numLines[m_FastAxis] >= 2*widthF);
+		const unsigned int tS = Engine_BlockedPlan::TileCount(numLines[m_SplitAxis], width);
+		const unsigned int tM = Engine_BlockedPlan::TileCount(numLines[m_MidAxis], width);
+		const unsigned int wS = explicitTile ? width : std::max(width, numLines[m_SplitAxis] / tS);
+		const unsigned int wM = explicitTile ? width : std::max(width, numLines[m_MidAxis] / tM);
 		for (unsigned int kk=kmax; kk>=2; --kk)
 		{
 			if (use3D)
-				plans.push_back(Engine_BlockedPlan::Tiles3D(numLines, numThreads, m_SplitAxis, m_MidAxis, m_FastAxis, width, width, widthF, kk));
+				plans.push_back(Engine_BlockedPlan::Tiles3D(numLines, numThreads, m_SplitAxis, m_MidAxis, m_FastAxis, wS, wM, widthF, kk));
 			else
-				plans.push_back(Engine_BlockedPlan::Tiles(numLines, numThreads, m_SplitAxis, m_MidAxis, width, width, kk));
+				plans.push_back(Engine_BlockedPlan::Tiles(numLines, numThreads, m_SplitAxis, m_MidAxis, wS, wM, kk));
 		}
 		choice.candidates.push_back(plans);
 	};
