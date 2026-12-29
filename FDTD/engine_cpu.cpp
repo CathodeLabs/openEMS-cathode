@@ -126,11 +126,11 @@ void Engine_CPU::Reset()
 	Engine::Reset();
 	m_Model.reset();
 	for (int f=0; f<2; ++f)
-		for (int n=0; n<3; ++n)
-		{
-			m_State[f][n].clear();
-			m_Gf[f][n].clear();
-		}
+	{
+		m_State[f][0].clear(); m_State[f][1].clear(); m_State[f][2].clear();
+		m_Gf[f][0].clear(); m_Gf[f][1].clear(); m_Gf[f][2].clear();
+		m_FastLines[f].clear();
+	}
 }
 
 void Engine_CPU::ChooseLayout()
@@ -234,6 +234,8 @@ void Engine_CPU::InitKernels()
 	k.field[0] = volt_ptr->data();
 	k.field[1] = curr_ptr->data();
 	for (int f=0; f<2; ++f)
+	{
+		bool uniAll = true;
 		for (int n=0; n<3; ++n)
 		{
 			Engine_CPU_Kernel::Component& c = k.comp[f][n];
@@ -248,7 +250,94 @@ void Engine_CPU::InitKernels()
 			c.gf = m_Gf[f][n].data();
 			c.gS = m_Model->G(f, n, m_SplitAxis).data();
 			c.gM = m_Model->G(f, n, m_MidAxis).data();
+			bool uni = !m_Gf[f][n].empty();
+			const float g0 = uni ? m_Gf[f][n][0] : 1.0f;
+			for (size_t i=1; i<m_Gf[f][n].size() && uni; ++i)
+				if (m_Gf[f][n][i] != g0)
+					uni = false;
+			c.gfUniform = uni;
+			c.gfConst = g0;
+			uniAll = uniAll && uni;
 		}
+		k.gfUniformAll[f] = uniAll;
+		// Precompute per-line fused 3-component fast-path descriptors in parallel
+		const size_t nS = numLines[m_SplitAxis], nM = numLines[m_MidAxis];
+		const size_t totalLines = nS * nM;
+		m_FastLines[f].assign(totalLines, Engine_CPU_Kernel::FastLine{{0,0,0}, {1,1,1}, 0, 0, 0, {0,0,0}});
+		const unsigned int nt = SetupThreads();
+		ParallelFor(nS, nt, [&](unsigned int, size_t s0, size_t s1) {
+			for (size_t s = s0; s < s1; ++s)
+			{
+				for (size_t m = 0; m < nM; ++m)
+				{
+					const size_t line = s * nM + m;
+					// Find longest LOSSLESS/LOSSY run in component 0, then intersect with matching runs in 1 and 2
+					const Engine_CPU_Kernel::Component& c0 = k.comp[f][0];
+					const CellModel_Run* bestR0 = nullptr;
+					uint32_t bestLen0 = 0;
+					for (uint64_t i = c0.first[line]; i < c0.first[line+1]; ++i)
+					{
+						const CellModel_Run& r = c0.runs[i];
+						const CellModel_Set::Class cls = c0.sets[r.set].cls;
+						if ((cls == CellModel_Set::LOSSLESS || cls == CellModel_Set::LOSSY) && (r.stop - r.start > bestLen0))
+						{
+							bestR0 = &r;
+							bestLen0 = r.stop - r.start;
+						}
+					}
+					if (!bestR0 || bestLen0 < 16)
+						continue;
+					uint32_t k0 = bestR0->start, k1 = bestR0->stop;
+					if (f == 0 && k0 == 0) k0 = 1; // keep k=0 boundary exact in run fallback
+					const CellModel_Set* sets[3] = { &c0.sets[bestR0->set], nullptr, nullptr };
+					bool ok = (k1 > k0 + 15);
+					for (int n = 1; n < 3 && ok; ++n)
+					{
+						const Engine_CPU_Kernel::Component& cn = k.comp[f][n];
+						const CellModel_Run* bestRn = nullptr;
+						uint32_t bestOv = 0;
+						for (uint64_t i = cn.first[line]; i < cn.first[line+1]; ++i)
+						{
+							const CellModel_Run& r = cn.runs[i];
+							const CellModel_Set::Class cls = cn.sets[r.set].cls;
+							if (cls != CellModel_Set::LOSSLESS && cls != CellModel_Set::LOSSY)
+								continue;
+							const uint32_t o0 = std::max(k0, r.start);
+							const uint32_t o1 = std::min(k1, r.stop);
+							if (o1 > o0 && (o1 - o0) > bestOv)
+							{
+								bestOv = o1 - o0;
+								bestRn = &r;
+							}
+						}
+						if (!bestRn || bestOv < 16) { ok = false; break; }
+						k0 = std::max(k0, bestRn->start);
+						k1 = std::min(k1, bestRn->stop);
+						sets[n] = &cn.sets[bestRn->set];
+					}
+					if (!ok || k1 < k0 + 16)
+						continue;
+					Engine_CPU_Kernel::FastLine fl;
+					fl.k0 = k0; fl.k1 = k1;
+					bool allLossless = true;
+					for (int n = 0; n < 3; ++n)
+					{
+						const Engine_CPU_Kernel::Component& cn = k.comp[f][n];
+						const double slow = cn.gS[s] * cn.gM[m];
+						const float a = (float)(sets[n]->m * slow);
+						fl.a[n] = cn.gfUniform ? (a * cn.gfConst) : a;
+						fl.vv[n] = (sets[n]->cls == CellModel_Set::LOSSLESS) ? 1.0f : sets[n]->vv;
+						if (sets[n]->cls != CellModel_Set::LOSSLESS)
+							allLossless = false;
+					}
+					fl.cls = allLossless ? 1 : 2;
+					fl.pad[0] = fl.pad[1] = fl.pad[2] = 0;
+					m_FastLines[f][line] = fl;
+				}
+			}
+		});
+		k.fastLines[f] = m_FastLines[f].data();
+	}
 
 	// the instruction set: AVX2 and FMA if the CPU has both (OPENEMS_CPU_ISA=generic overrides)
 	m_ISA = "generic";

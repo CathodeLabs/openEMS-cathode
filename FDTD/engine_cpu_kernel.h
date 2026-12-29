@@ -48,7 +48,20 @@ struct Engine_CPU_Kernel
 		const float* gf;         //!< the geometry factor along the fast axis
 		const double* gS;        //!< the geometry factors along the slow axes
 		const double* gM;
+		bool gfUniform;          //!< true when gf[k] == gfConst for all k along F
+		float gfConst;
 	} comp[2][3];                //!< [voltages, currents][component]
+	//! Compact per-line fast-path descriptor for the common interior [k0, k1) where all 3 components are LOSSLESS/LOSSY
+	struct FastLine
+	{
+		float a[3];              //!< pre-multiplied (float)(set.m * slow) * (gfUniform ? gfConst : 1.0f)
+		float vv[3];             //!< vv[n] (1.0f for LOSSLESS)
+		uint32_t k0, k1;         //!< common fast-axis interior range [k0, k1), k0 >= 1 for V
+		uint8_t cls;             //!< 0 = none, 1 = all 3 LOSSLESS, 2 = LOSSLESS/LOSSY mix
+		uint8_t pad[3];
+	};
+	const FastLine* fastLines[2]; //!< [voltages, currents], indexed by pos[S]*numLines[M] + pos[M]
+	bool gfUniformAll[2];         //!< true if gfUniform for all 3 components of field f
 };
 
 //! A voltage or current update of the box [start, stop) (mesh lines)

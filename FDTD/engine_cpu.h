@@ -132,6 +132,8 @@ protected:
 	std::vector<float> m_State[2][3];
 	//! [field][component] the fast geometry factor as float, for the kernels
 	std::vector<float> m_Gf[2][3];
+	//! [field] precomputed per-line fused 3-component fast-path descriptors
+	std::vector<Engine_CPU_Kernel::FastLine> m_FastLines[2];
 
 	int m_FastAxis;
 	int m_SplitAxis;     //!< the slowest axis
