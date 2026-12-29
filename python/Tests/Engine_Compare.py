@@ -142,6 +142,30 @@ def case_dispersive_pml():
     return FDTD, CSX
 
 
+def case_mixed_tile_factors():
+    """ Mixed stateful and ordinary tiles must round mesh factors in the same order. """
+    FDTD = openEMS(NrTS=180, EndCriteria=0)
+    FDTD.SetGaussExcite(9e9, 7e9)
+    FDTD.SetBoundaryCond(['PEC']*6)
+    CSX = ContinuousStructure()
+    FDTD.SetCSX(CSX)
+    mesh = CSX.GetGrid()
+    mesh.SetDeltaUnit(unit)
+    # Non-binary spacings expose a difference between rounding gx*gy once
+    # and multiplying separately rounded axis factors on stateless tiles.
+    for axis, width in zip('xyz', [1.1, 1.3, 0.9]):
+        mesh.AddLine(axis, width * np.arange(-12, 13))
+    debye = CSPropDebyeMaterial(CSX.GetParameterSet(), order=1, epsilon=3)
+    debye.SetName('debye')
+    debye.SetDispersiveMaterialProperty(0, eps_delta=2, eps_relax=6e-11)
+    CSX.AddProperty(debye)
+    debye.AddBox([7, 7, -5], [11, 12, 5], priority=10)
+    CSX.AddExcitation('exc', exc_type=0, exc_val=[0, 0, 1]).AddBox([0, 0, 0], [0, 0, 0.9])
+    CSX.AddProbe('field', p_type=2).AddPoint([-2.2, -2.6, 0.9])
+    CSX.AddDump('Et', file_type=1).AddBox([-11, -13, 0], [11, 13, 0])
+    return FDTD, CSX
+
+
 def case_3d_mixed():
     FDTD = openEMS(NrTS=800, EndCriteria=0)
     FDTD.SetGaussExcite(5.5e9, 4.5e9)
@@ -756,6 +780,7 @@ cases = [('excitation',             case_excitation),
          ('multigrid_wedge',        case_multigrid_wedge),
          ('multigrid_snapshot',     case_multigrid_snapshot),
          ('dispersive_pml',         case_dispersive_pml),
+         ('mixed_tile_factors',     case_mixed_tile_factors),
          ('3d_mixed',               case_3d_mixed),
          ('steady_state',           case_steady_state),
          ('dumps',                  case_dumps),

@@ -116,6 +116,9 @@ to what a user notices, in a few lines; the details belong in the commit.
 
 ### Fixed
 
+- Metal simulations with dispersive materials could give slightly different
+  field values depending on which tile size the solver selected.
+
 - Adjusting the system clock no longer distorts the reported simulation
   speed or the schedule for checking energy decay.
 - Repeated Metal simulations release their field buffers after each run,
