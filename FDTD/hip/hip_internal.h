@@ -92,6 +92,23 @@ struct HIP_Context
 	~HIP_Context();
 };
 
+#ifdef OPENEMS_HIP_AS_CUDA
+//! What the kernels of one field read for the nodes whose components are all LOSSLESS or all UPML, nearly all of most models: a
+//! few aligned loads in place of CM_Combo and the slot of each node (see PackModel() in hip_cell_model.hip)
+struct CM_Packed
+{
+	const float4* head;      //!< per combination m[0..2] and the flags (as bits): CM_LOSSLESS3, CMP_UPML3, CMP_PROFILE<<n
+	const int4* base;        //!< per combination the entry in coef and coef_m of each UPML component (of z = 0 with a profile)
+	const float4* coef;      //!< vv, uvv, ufo, ufn: the profiles, then the constant ones
+	const float* coef_m;     //!< the factor of m: the profiles, then 1
+	const float4* gxy;       //!< CM_Field::gxy, interleaved
+	const float4* gz;        //!< CM_Field::gz, interleaved
+	const uint4* line;       //!< per (x, y): the state slot of z=0, the first z after the gap, the nodes without state in it
+	bool general;            //!< other nodes with state run cm_update_voltages() and cm_update_currents()
+};
+enum {CMP_UPML3 = 4, CMP_PROFILE = 8};
+#endif
+
 //! State of one grid
 struct GPU_Backend_HIP::Impl
 {
@@ -117,6 +134,10 @@ struct GPU_Backend_HIP::Impl
 	void* cm_index[2] = {NULL, NULL};
 	CM_Field cm_field[2];
 	size_t cm_state_size[2] = {0, 0};   //!< floats of cm_field[f].state
+#ifdef OPENEMS_HIP_AS_CUDA
+	CM_Packed cm_packed[2];
+	bool cm_use_packed = false;         //!< the main updates run on cm_packed
+#endif
 	//! The fused step (see GPU_Backend_HIP::PrepareFused(), hip_cell_model.hip): blocks of TZ x TY threads, through XC lines along x
 	struct Fused
 	{
@@ -168,9 +189,9 @@ struct GPU_Backend_HIP::Impl
 
 	hipStream_t Stream() const {return ctx->stream;}
 
-	//! Device buffer of \a count elements, initialized with \a host or zero; freed with this Impl
+	//! As Alloc(), but \a host must stay valid until the next Flush(): one wait for many buffers
 	template <typename T>
-	T* Alloc(size_t count, const T* host=NULL)
+	T* AllocAsync(size_t count, const T* host=NULL)
 	{
 		T* ptr = NULL;
 		HIP_Check(hipMalloc(&ptr, std::max(count, (size_t)1)*sizeof(T)), "hipMalloc");
@@ -180,6 +201,14 @@ struct GPU_Backend_HIP::Impl
 			HIP_Check(hipMemcpyAsync(ptr, host, count*sizeof(T), hipMemcpyHostToDevice, Stream()), "hipMemcpy");
 		else
 			HIP_Check(hipMemsetAsync(ptr, 0, std::max(count, (size_t)1)*sizeof(T), Stream()), "hipMemset");
+		return ptr;
+	}
+
+	//! Device buffer of \a count elements, initialized with \a host or zero; freed with this Impl
+	template <typename T>
+	T* Alloc(size_t count, const T* host=NULL)
+	{
+		T* ptr = AllocAsync(count, host);
 		Flush();
 		return ptr;
 	}

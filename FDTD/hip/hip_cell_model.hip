@@ -28,6 +28,25 @@
 #include "tools/global.h"
 #include "FDTD/engine_plan.h"
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <future>
+#include <map>
+#include <thread>
+#include <tuple>
+
+//! Run \a work(begin, end) for the parts of [0, n) on a few threads
+template <typename Work>
+static void HIP_Parallel(size_t n, Work work)
+{
+	const size_t threads = (n<(1u<<18)) ? 1 : std::min(std::max(std::thread::hardware_concurrency(), 1u), 8u);
+	std::vector<std::future<void>> workers;
+	for (size_t t=1; t<threads; ++t)
+		workers.push_back(std::async(std::launch::async, [=]() {work(n*t/threads, n*(t+1)/threads);}));
+	work(0, n/threads);
+	for (std::future<void>& w : workers)
+		w.get();
+}
 
 template <typename Index, typename A>
 __global__ void cm_voltages(float* __restrict__ V, const float* __restrict__ I, const Index* __restrict__ index, CM_Field F, HIP_GridDim N, CM_Box b)
@@ -56,6 +75,212 @@ __global__ void cm_currents(float* __restrict__ I, const float* __restrict__ V, 
 		return;
 	cm_update_currents<Index, A>(I, V, index, F, N.nx, N.ny, N.nz, x, y, z);
 }
+
+#ifdef OPENEMS_HIP_AS_CUDA
+// The main updates on CM_Packed: the operations of cm_apply_component() in the same order, so bit-identical results
+
+__device__ __forceinline__ float cmp_upml(const float4& c, float a, float gf, float curl, float x, float* __restrict__ state)
+{
+	const float fl = *state;
+	const float Fn = c.x*fl + a*gf*curl;
+	*state = Fn;
+	return c.y*x - c.z*fl + c.w*Fn;
+}
+
+__device__ __forceinline__ float cmp_stateless(uint8_t cls, float vv, float x, float a, float gf, float curl)
+{
+	if (cls==CM_SKIP)
+		return x;
+	if (cls==CM_ZERO)
+		return 0;
+	return (cls==CM_LOSSLESS) ? x + a*gf*curl : vv*x + a*gf*curl;
+}
+
+//! Update node \a i (line z) of field \a X from its curls, \a line the index of its (x, y)
+template <typename A>
+__device__ __forceinline__ void cmp_update(float* __restrict__ X, const float4& head, uint32_t flags, const CM_Packed& P, const CM_Field& F, unsigned int idx,
+                                           A i, A sN, A line, unsigned int z, float c0, float c1, float c2)
+{
+	const float4 gxy = P.gxy[line], gz = P.gz[z];
+	const float a0 = head.x*gxy.x, a1 = head.y*gxy.y, a2 = head.z*gxy.z;
+	if (flags & CM_LOSSLESS3)
+	{
+		X[i]      += a0*gz.x*c0;
+		X[sN+i]   += a1*gz.y*c1;
+		X[2*sN+i] += a2*gz.z*c2;
+		return;
+	}
+	if (!(flags & CMP_UPML3))
+	{
+		const CM_Combo& cb = F.combos[idx];
+		X[i]      = cmp_stateless(cb.cls[0], cb.vv[0], X[i],      a0, gz.x, c0);
+		X[sN+i]   = cmp_stateless(cb.cls[1], cb.vv[1], X[sN+i],   a1, gz.y, c1);
+		X[2*sN+i] = cmp_stateless(cb.cls[2], cb.vv[2], X[2*sN+i], a2, gz.z, c2);
+		return;
+	}
+	const uint4 ln = P.line[line];
+	const A slot = (A)(ln.x + z - ((z>=ln.y) ? ln.z : 0)), ns = (A)F.numSlots;
+	const int4 base = P.base[idx];
+	const int p0 = base.x + ((flags & CMP_PROFILE) ? (int)z : 0);
+	const int p1 = base.y + ((flags & (CMP_PROFILE<<1)) ? (int)z : 0);
+	const int p2 = base.z + ((flags & (CMP_PROFILE<<2)) ? (int)z : 0);
+	const float4 k0 = P.coef[p0], k1 = P.coef[p1], k2 = P.coef[p2];
+	const float m0 = P.coef_m[p0], m1 = P.coef_m[p1], m2 = P.coef_m[p2];
+	const float x0 = X[i], x1 = X[sN+i], x2 = X[2*sN+i];
+	X[i]      = cmp_upml(k0, a0*m0, gz.x, c0, x0, F.state + slot);
+	X[sN+i]   = cmp_upml(k1, a1*m1, gz.y, c1, x1, F.state + ns + slot);
+	X[2*sN+i] = cmp_upml(k2, a2*m2, gz.z, c2, x2, F.state + 2*ns + slot);
+}
+
+//! As cm_voltages(); \a General: CM_Packed::general
+template <typename Index, typename A, bool General>
+__global__ void cmp_voltages(float* __restrict__ V, const float* __restrict__ I, const Index* __restrict__ index, CM_Field F, CM_Packed P, HIP_GridDim N, CM_Box b)
+{
+	const unsigned int z = b.z0 + blockIdx.x*blockDim.x + threadIdx.x;
+	const unsigned int y = b.y0 + blockIdx.y*blockDim.y + threadIdx.y;
+	const unsigned int x = b.x0 + blockIdx.z;
+	if ((z>=b.z1) || (y>=b.y1))
+		return;
+	const A sy = N.nz, sx = (A)N.ny*N.nz, sN = (A)N.nx*sx, line = (A)x*N.ny + y, i = line*N.nz + z;
+	const unsigned int idx = index[i];
+	const float4 head = P.head[idx];
+	const uint32_t flags = __float_as_uint(head.w);
+	if (General && !(flags & (CM_LOSSLESS3 | CMP_UPML3)))
+	{
+		cm_update_voltages<Index, A>(V, I, index, F, N.nx, N.ny, N.nz, x, y, z);
+		return;
+	}
+	const A dx = (x>0) ? sx : 0, dy = (y>0) ? sy : 0, dz = (z>0) ? 1 : 0;
+	const float *Ix = I, *Iy = I + sN, *Iz = I + 2*sN;
+	const float c0 = Iz[i] - Iz[i-dy] - Iy[i] + Iy[i-dz];
+	const float c1 = Ix[i] - Ix[i-dz] - Iz[i] + Iz[i-dx];
+	const float c2 = Iy[i] - Iy[i-dx] - Ix[i] + Ix[i-dy];
+	cmp_update<A>(V, head, flags, P, F, idx, i, sN, line, z, c0, c1, c2);
+}
+
+template <typename Index, typename A, bool General>
+__global__ void cmp_currents(float* __restrict__ I, const float* __restrict__ V, const Index* __restrict__ index, CM_Field F, CM_Packed P, HIP_GridDim N, CM_Box b)
+{
+	const unsigned int z = b.z0 + blockIdx.x*blockDim.x + threadIdx.x;
+	const unsigned int y = b.y0 + blockIdx.y*blockDim.y + threadIdx.y;
+	const unsigned int x = (b.x0==0 && b.x1==N.nx) ? b.x1-1-blockIdx.z : b.x0 + blockIdx.z;   // as cm_currents()
+	if ((z>=b.z1) || (y>=b.y1))
+		return;
+	const A sy = N.nz, sx = (A)N.ny*N.nz, sN = (A)N.nx*sx, line = (A)x*N.ny + y, i = line*N.nz + z;
+	const unsigned int idx = index[i];
+	const float4 head = P.head[idx];
+	const uint32_t flags = __float_as_uint(head.w);
+	if (General && !(flags & (CM_LOSSLESS3 | CMP_UPML3)))
+	{
+		cm_update_currents<Index, A>(I, V, index, F, N.nx, N.ny, N.nz, x, y, z);
+		return;
+	}
+	if ((x+1==N.nx) || (y+1==N.ny) || (z+1==N.nz))
+		return;   // CM_SKIP: no neighbour to read
+	const float *Vx = V, *Vy = V + sN, *Vz = V + 2*sN;
+	const float c0 = Vz[i] - Vz[i+sy] - Vy[i] + Vy[i+1];
+	const float c1 = Vx[i] - Vx[i+1] - Vz[i] + Vz[i+sx];
+	const float c2 = Vy[i] - Vy[i+sx] - Vx[i] + Vx[i+sy];
+	cmp_update<A>(I, head, flags, P, F, idx, i, sN, line, z, c0, c1, c2);
+}
+
+//! The state slots of each line along z for CM_Packed::line; false: a line with more than one gap between its nodes with state
+static bool PackSlots(const GPU_CellModel::Field& src, unsigned int nz, std::vector<uint4>& line)
+{
+	std::atomic<bool> good(true);
+	HIP_Parallel(line.size(), [&](size_t begin, size_t end) {
+		for (size_t l=begin; l<end && good; ++l)
+		{
+			const uint32_t* slot = src.slot.data() + l*nz;
+			uint4 ln = make_uint4(0, nz, 0, 0);
+			bool first = true;
+			for (unsigned int z=0; z<nz; ++z)
+			{
+				if (slot[z]==UINT32_MAX)
+					continue;
+				if (first)
+					ln.x = slot[z] - z;   // modulo 2^32
+				first = false;
+				if ((slot[z]!=ln.x + z - ln.z) && (ln.z==0))
+				{
+					ln.y = z;
+					ln.z = ln.x + z - slot[z];
+				}
+				if (slot[z]!=ln.x + z - ln.z)
+					good = false;
+			}
+			line[l] = ln;
+		}
+	});
+	return good;
+}
+
+//! Fill CM_Packed of field \a f; false: the model does not fit it
+static bool PackModel(GPU_Backend_HIP::Impl* d, int f, const GPU_CellModel::Field& src)
+{
+	const unsigned int nz = d->dim.nz;
+	const size_t lines = (size_t)d->dim.nx*d->dim.ny;
+	std::vector<uint4> line(lines, make_uint4(0, nz, 0, 0));
+	if ((src.numSlots>0) && !PackSlots(src, nz, line))
+		return false;
+	std::vector<float4> coef(src.profile[1].size());
+	std::vector<float> coef_m(src.profile[0]);
+	for (size_t p=0; p<coef.size(); ++p)
+		coef[p] = make_float4(src.profile[1][p], src.profile[2][p], src.profile[3][p], src.profile[4][p]);
+	CM_Packed& P = d->cm_packed[f];
+	P.general = false;
+	std::map<std::tuple<float, float, float, float>, int> constants;
+	std::vector<float4> head;
+	std::vector<int4> base;
+	for (const CM_Combo& cb : src.combos)
+	{
+		uint32_t flags = cb.state & CM_LOSSLESS3;
+		bool upml = true;
+		for (int n=0; n<3; ++n)
+			upml = upml && ((cb.cls[n]==CM_UPML) || (cb.cls[n]==CM_UPML_PROFILE)) && (cb.c[n].state==n);
+		int b[3] = {0, 0, 0};
+		for (int n=0; n<3 && upml; ++n)
+		{
+			flags |= CMP_UPML3;
+			if (cb.cls[n]==CM_UPML_PROFILE)
+			{
+				b[n] = cb.c[n].p0;
+				flags |= CMP_PROFILE<<n;
+				continue;
+			}
+			const auto it = constants.emplace(std::make_tuple(cb.vv[n], cb.c[n].uvv, cb.c[n].ufo, cb.c[n].ufn), (int)coef.size());
+			b[n] = it.first->second;
+			if (it.second)
+			{
+				coef.push_back(make_float4(cb.vv[n], cb.c[n].uvv, cb.c[n].ufo, cb.c[n].ufn));
+				coef_m.push_back(1);
+			}
+		}
+		if (!upml && (cb.state & CM_STATE))
+			P.general = true;
+		float bits;
+		memcpy(&bits, &flags, sizeof(bits));
+		head.push_back(make_float4(cb.m[0], cb.m[1], cb.m[2], bits));
+		base.push_back(make_int4(b[0], b[1], b[2], 0));
+	}
+	if (coef.size()>INT32_MAX)
+		return false;
+	std::vector<float4> gxy(lines), gz(nz);
+	for (size_t l=0; l<lines; ++l)
+		gxy[l] = make_float4(src.gxy[0][l], src.gxy[1][l], src.gxy[2][l], 0);
+	for (unsigned int z=0; z<nz; ++z)
+		gz[z] = make_float4(src.gz[0][z], src.gz[1][z], src.gz[2][z], 0);
+	P.head = d->AllocAsync<float4>(head.size(), head.data());
+	P.base = d->AllocAsync<int4>(base.size(), base.data());
+	P.coef = d->AllocAsync<float4>(coef.size(), coef.data());
+	P.coef_m = d->AllocAsync<float>(coef_m.size(), coef_m.data());
+	P.gxy = d->AllocAsync<float4>(gxy.size(), gxy.data());
+	P.gz = d->AllocAsync<float4>(gz.size(), gz.data());
+	P.line = d->AllocAsync<uint4>(line.size(), line.data());
+	d->Flush();   // the host arrays end here
+	return true;
+}
+#endif
 
 // The fused step (GPU_Backend::PrepareFused()): the voltages and currents of a timestep in one pass, from the fields
 // into the second buffers, swapped after it (the step reads only old values, so the tiles need no order). A block of
@@ -178,49 +403,49 @@ bool GPU_Backend_HIP::Init(const Operator* op, const GPU_CellModel& m)
 		return false;
 	d->cm_index16 = m.Index16();
 	size_t bytes = 0;
+	std::unique_ptr<uint16_t[]> index16[2];   // until the uploads are done
 	for (int f=0; f<2; ++f)
 	{
 		const GPU_CellModel::Field& src = m.field[f];
 		CM_Field& F = d->cm_field[f];
 		if (d->cm_index16)
 		{
-			// converted in chunks, no host copy of the whole index
 			const size_t n = src.index.size();
-			uint16_t* dev = d->Alloc<uint16_t>(n);
-			const size_t chunk = (size_t)1<<22;
-			std::vector<uint16_t> part(std::min(n, chunk));
-			for (size_t i=0; i<n; i+=chunk)
-			{
-				const size_t m = std::min(chunk, n-i);
-				std::copy(src.index.begin()+i, src.index.begin()+i+m, part.begin());
-				HIP_Check(hipMemcpy(dev+i, part.data(), m*sizeof(uint16_t), hipMemcpyHostToDevice), "hipMemcpy");
-			}
-			d->cm_index[f] = dev;
+			index16[f].reset(new uint16_t[n]);
+			uint16_t* to = index16[f].get();
+			const uint32_t* from = src.index.data();
+			HIP_Parallel(n, [=](size_t begin, size_t end) {std::copy(from+begin, from+end, to+begin);});
+			d->cm_index[f] = d->AllocAsync<uint16_t>(n, to);
 			bytes += n*2;
 		}
 		else
 		{
-			d->cm_index[f] = d->Alloc<uint32_t>(src.index.size(), src.index.data());
+			d->cm_index[f] = d->AllocAsync<uint32_t>(src.index.size(), src.index.data());
 			bytes += src.index.size()*4;
 		}
-		F.combos = d->Alloc<CM_Combo>(src.combos.size(), src.combos.data());
-		F.slot = d->Alloc<uint32_t>(src.slot.size(), src.slot.data());
+		F.combos = d->AllocAsync<CM_Combo>(src.combos.size(), src.combos.data());
+		F.slot = d->AllocAsync<uint32_t>(src.slot.size(), src.slot.data());
 		F.numSlots = src.numSlots;
-		F.state = d->Alloc<float>(src.numSlots*src.slotFloats);   // zero
+		F.state = d->AllocAsync<float>(src.numSlots*src.slotFloats);   // zero
 		d->cm_state_size[f] = src.numSlots*src.slotFloats;
-		F.poles = d->Alloc<CM_Pole>(src.poles.size(), src.poles.data());
+		F.poles = d->AllocAsync<CM_Pole>(src.poles.size(), src.poles.data());
 		for (int q=0; q<5; ++q)
-			F.profile[q] = d->Alloc<float>(src.profile[q].size(), src.profile[q].data());
+			F.profile[q] = d->AllocAsync<float>(src.profile[q].size(), src.profile[q].data());
 		for (int n=0; n<3; ++n)
 		{
-			F.gxy[n] = d->Alloc<float>(src.gxy[n].size(), src.gxy[n].data());
-			F.gz[n] = d->Alloc<float>(src.gz[n].size(), src.gz[n].data());
+			F.gxy[n] = d->AllocAsync<float>(src.gxy[n].size(), src.gxy[n].data());
+			F.gz[n] = d->AllocAsync<float>(src.gz[n].size(), src.gz[n].data());
 		}
 		bytes += src.combos.size()*sizeof(CM_Combo) + src.slot.size()*4 + src.numSlots*src.slotFloats*4;
 		if (g_settings.GetVerboseLevel()>0)
 			std::cout << "GPU_Backend_HIP: cell model, " << (f ? "currents" : "voltages") << ": " << src.combos.size() << " combinations, "
 			          << src.numSlots << " state slots of " << src.slotFloats << " floats, " << src.poles.size() << " poles" << std::endl;
 	}
+	d->Flush();
+#ifdef OPENEMS_HIP_AS_CUDA
+	const char* env = getenv("OPENEMS_HIP_PACKED");   // 0: the general kernels
+	d->cm_use_packed = !(env && (std::string(env)=="0")) && PackModel(d, 0, m.field[0]) && PackModel(d, 1, m.field[1]);
+#endif
 	if (g_settings.GetVerboseLevel()>0)
 		std::cout << "GPU_Backend_HIP: cell model on the device, " << bytes/1048576 << " MiB, " << (d->cm_index16 ? 16 : 32) << " bit node index" << std::endl;
 	return true;
@@ -242,6 +467,19 @@ static void HIP_LaunchUpdate(GPU_Backend_HIP::Impl* d, bool voltages, const Engi
 		CM_Box b = all;
 		b.x0 = xa;
 		b.x1 = xa+n;
+#ifdef OPENEMS_HIP_AS_CUDA
+		if (d->cm_use_packed)
+		{
+			const CM_Packed& P = d->cm_packed[voltages ? 0 : 1];
+			if (voltages)
+				HIP_Launch(d, "cmp_voltages", P.general ? cmp_voltages<Index, A, true> : cmp_voltages<Index, A, false>, nz, ny, n,
+				           d->volt, (const float*)d->curr, (const Index*)d->cm_index[0], d->cm_field[0], P, N, b);
+			else
+				HIP_Launch(d, "cmp_currents", P.general ? cmp_currents<Index, A, true> : cmp_currents<Index, A, false>, nz, ny, n,
+				           d->curr, (const float*)d->volt, (const Index*)d->cm_index[1], d->cm_field[1], P, N, b);
+			continue;
+		}
+#endif
 		if (voltages)
 			HIP_Launch(d, "cm_voltages", cm_voltages<Index, A>, nz, ny, n, d->volt, (const float*)d->curr, (const Index*)d->cm_index[0], d->cm_field[0], N, b);
 		else

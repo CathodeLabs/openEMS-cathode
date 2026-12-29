@@ -521,8 +521,8 @@ bool GPU_Backend_HIP::InitFields(const Operator* op)
 	if (prop.maxGridSize[2]>0)
 		d->max_grid_z = (unsigned int)prop.maxGridSize[2];
 
-	d->volt = d->Alloc<float>(3*d->numCells);
-	d->curr = d->Alloc<float>(3*d->numCells);
+	d->volt = d->AllocAsync<float>(3*d->numCells);
+	d->curr = d->AllocAsync<float>(3*d->numCells);
 	return true;
 }
 
