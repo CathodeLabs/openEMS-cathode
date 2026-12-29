@@ -175,6 +175,67 @@ void Engine::UpdateVoltages(unsigned int startX, unsigned int numX)
 	ArrayLib::ArrayNIJK<FDTD_FLOAT>& vv = *coeffs.vv;
 	ArrayLib::ArrayNIJK<FDTD_FLOAT>& vi = *coeffs.vi;
 
+	const unsigned int ny = numLines[1], nz = numLines[2];
+	if (volt.stride(3)==1 && curr.stride(3)==1 && vv.stride(3)==1 && vi.stride(3)==1 && nz>0)
+	{
+		const size_t vsN = volt.stride(0), vsX = volt.stride(1), vsY = volt.stride(2);
+		const size_t csN = curr.stride(0), csX = curr.stride(1), csY = curr.stride(2);
+		const size_t ksN = vv.stride(0),   ksX = vv.stride(1),   ksY = vv.stride(2);
+		FDTD_FLOAT* const vBase = volt.data();
+		const FDTD_FLOAT* const cBase = curr.data();
+		const FDTD_FLOAT* const vvBase = vv.data();
+		const FDTD_FLOAT* const viBase = vi.data();
+
+		for (unsigned int posX=0; posX<numX; ++posX)
+		{
+			const unsigned int x = startX + posX;
+			const size_t cDx = (x>0) ? csX : 0;
+			for (unsigned int y=0; y<ny; ++y)
+			{
+				const size_t cDy = (y>0) ? csY : 0;
+				const size_t vOff = x*vsX + y*vsY;
+				const size_t cOff = x*csX + y*csY;
+				const size_t kOff = x*ksX + y*ksY;
+				FDTD_FLOAT* __restrict v0 = vBase + vOff;
+				FDTD_FLOAT* __restrict v1 = v0 + vsN;
+				FDTD_FLOAT* __restrict v2 = v1 + vsN;
+				const FDTD_FLOAT* __restrict c0 = cBase + cOff;
+				const FDTD_FLOAT* __restrict c1 = c0 + csN;
+				const FDTD_FLOAT* __restrict c2 = c1 + csN;
+				const FDTD_FLOAT* __restrict c0_ym = c0 - cDy;
+				const FDTD_FLOAT* __restrict c2_ym = c2 - cDy;
+				const FDTD_FLOAT* __restrict c1_xm = c1 - cDx;
+				const FDTD_FLOAT* __restrict c2_xm = c2 - cDx;
+				const FDTD_FLOAT* __restrict vv0 = vvBase + kOff;
+				const FDTD_FLOAT* __restrict vv1 = vv0 + ksN;
+				const FDTD_FLOAT* __restrict vv2 = vv1 + ksN;
+				const FDTD_FLOAT* __restrict vi0 = viBase + kOff;
+				const FDTD_FLOAT* __restrict vi1 = vi0 + ksN;
+				const FDTD_FLOAT* __restrict vi2 = vi1 + ksN;
+
+				// z = 0 (no z-1 neighbour)
+				v0[0] *= vv0[0];
+				v0[0] += vi0[0] * (c2[0] - c2_ym[0] - c1[0] + c1[0]);
+				v1[0] *= vv1[0];
+				v1[0] += vi1[0] * (c0[0] - c0[0] - c2[0] + c2_xm[0]);
+				v2[0] *= vv2[0];
+				v2[0] += vi2[0] * (c1[0] - c1_xm[0] - c0[0] + c0_ym[0]);
+
+				// z = 1 .. nz-1 (contiguous auto-vectorizable loop)
+				for (unsigned int z=1; z<nz; ++z)
+				{
+					v0[z] *= vv0[z];
+					v0[z] += vi0[z] * (c2[z] - c2_ym[z] - c1[z] + c1[z-1]);
+					v1[z] *= vv1[z];
+					v1[z] += vi1[z] * (c0[z] - c0[z-1] - c2[z] + c2_xm[z]);
+					v2[z] *= vv2[z];
+					v2[z] += vi2[z] * (c1[z] - c1_xm[z] - c0[z] + c0_ym[z]);
+				}
+			}
+		}
+		return;
+	}
+
 	unsigned int pos[3];
 	bool shift[3];
 
@@ -278,6 +339,56 @@ void Engine::UpdateCurrents(unsigned int startX, unsigned int numX)
 	const Coeffs_Basic& coeffs = Op->GetCoeffsAs<Coeffs_Basic>();
 	ArrayLib::ArrayNIJK<FDTD_FLOAT>& ii = *coeffs.ii;
 	ArrayLib::ArrayNIJK<FDTD_FLOAT>& iv = *coeffs.iv;
+
+	const unsigned int ny = numLines[1], nz = numLines[2];
+	if (curr.stride(3)==1 && volt.stride(3)==1 && ii.stride(3)==1 && iv.stride(3)==1 && ny>1 && nz>1)
+	{
+		const size_t csN = curr.stride(0), csX = curr.stride(1), csY = curr.stride(2);
+		const size_t vsN = volt.stride(0), vsX = volt.stride(1), vsY = volt.stride(2);
+		const size_t ksN = ii.stride(0),   ksX = ii.stride(1),   ksY = ii.stride(2);
+		FDTD_FLOAT* const cBase = curr.data();
+		const FDTD_FLOAT* const vBase = volt.data();
+		const FDTD_FLOAT* const iiBase = ii.data();
+		const FDTD_FLOAT* const ivBase = iv.data();
+
+		for (unsigned int posX=0; posX<numX; ++posX)
+		{
+			const unsigned int x = startX + posX;
+			for (unsigned int y=0; y<ny-1; ++y)
+			{
+				const size_t cOff = x*csX + y*csY;
+				const size_t vOff = x*vsX + y*vsY;
+				const size_t kOff = x*ksX + y*ksY;
+				FDTD_FLOAT* __restrict c0 = cBase + cOff;
+				FDTD_FLOAT* __restrict c1 = c0 + csN;
+				FDTD_FLOAT* __restrict c2 = c1 + csN;
+				const FDTD_FLOAT* __restrict v0 = vBase + vOff;
+				const FDTD_FLOAT* __restrict v1 = v0 + vsN;
+				const FDTD_FLOAT* __restrict v2 = v1 + vsN;
+				const FDTD_FLOAT* __restrict v0_yp = v0 + vsY;
+				const FDTD_FLOAT* __restrict v2_yp = v2 + vsY;
+				const FDTD_FLOAT* __restrict v1_xp = v1 + vsX;
+				const FDTD_FLOAT* __restrict v2_xp = v2 + vsX;
+				const FDTD_FLOAT* __restrict ii0 = iiBase + kOff;
+				const FDTD_FLOAT* __restrict ii1 = ii0 + ksN;
+				const FDTD_FLOAT* __restrict ii2 = ii1 + ksN;
+				const FDTD_FLOAT* __restrict iv0 = ivBase + kOff;
+				const FDTD_FLOAT* __restrict iv1 = iv0 + ksN;
+				const FDTD_FLOAT* __restrict iv2 = iv1 + ksN;
+
+				for (unsigned int z=0; z<nz-1; ++z)
+				{
+					c0[z] *= ii0[z];
+					c0[z] += iv0[z] * (v2[z] - v2_yp[z] - v1[z] + v1[z+1]);
+					c1[z] *= ii1[z];
+					c1[z] += iv1[z] * (v0[z] - v0[z+1] - v2[z] + v2_xp[z]);
+					c2[z] *= ii2[z];
+					c2[z] += iv2[z] * (v1[z] - v1_xp[z] - v0[z] + v0_yp[z]);
+				}
+			}
+		}
+		return;
+	}
 
 	unsigned int pos[3];
 	pos[0] = startX;
