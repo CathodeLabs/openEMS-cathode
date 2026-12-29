@@ -949,6 +949,179 @@ void CellModel::Build(int F, int S, int M)
 	}
 }
 
+std::string CellModel::NoDirectBuild(bool graded) const
+{
+	if (Op->GetMeshType()!=CARTESIAN)
+		return "not a Cartesian mesh";
+	if (Op->GetDebugFlags()!=Operator::None)
+		return "operator debugging";
+	for (size_t n=0; n<Op->GetNumberOfExtentions(); ++n)
+		if (dynamic_cast<const Operator_Ext_Dispersive*>(Op->GetExtension(n)))
+			return "a dispersive material";
+	if (!m_UPML.empty() && m_UPMLMask[0].empty())
+		return "more than 64 UPML regions";
+	for (const Operator_Ext_UPML* u : m_UPML)
+		for (const ArrayLib::ArrayNIJK<FDTD_FLOAT>* a : {&u->vv, &u->vvfo, &u->vvfn, &u->ii, &u->iifo, &u->iifn})
+			if (a->layout()!="NIJK")
+				return "the memory layout of the UPML";
+	for (int a=0; a<3 && !graded; ++a)
+	{
+		const double d = Op->GetDiscLine(a, 1) - Op->GetDiscLine(a, 0);
+		for (unsigned int i=1; i+1<numLines[a]; ++i)
+			if (std::fabs(Op->GetDiscLine(a, i+1) - Op->GetDiscLine(a, i) - d) > 1e-6*std::fabs(d))
+				return "a graded mesh";
+	}
+	return "";
+}
+
+static inline uint32_t FloatWord(float x)
+{
+	x += 0.0f;   // -0 is 0, as the comparison of two keys has it
+	uint32_t w;
+	std::memcpy(&w, &x, sizeof(w));
+	return w;
+}
+
+static inline float WordFloat(uint32_t w)
+{
+	float x;
+	std::memcpy(&x, &w, sizeof(x));
+	return x;
+}
+
+// the sign and QuantiseM(), which has 31 bits, in one word
+static inline uint32_t PackM(double m)
+{
+	uint64_t b;
+	std::memcpy(&b, &m, sizeof(b));
+	const uint64_t q = ((b & ~(1ull<<63)) + (1ull<<(M_DROP_BITS-1))) >> M_DROP_BITS;
+	return (m!=0) ? ((uint32_t)q | ((m>0) ? 0u : (1u<<31))) : 0u;
+}
+
+CellModel_Set CellModel::DirectSet(const uint32_t* key, size_t stride)
+{
+	CellModel_Set set = CellModel_Set();
+	set.cls = (CellModel_Set::Class)key[DIRECT_CLASS*stride];
+	const uint32_t m = key[DIRECT_M*stride];
+	set.m = (m & (1u<<31)) ? -DequantiseM(m & ~(1u<<31)) : DequantiseM(m);
+	set.vv = WordFloat(key[DIRECT_VV*stride]);
+	set.uvv = WordFloat(key[DIRECT_UVV*stride]);
+	set.ufo = WordFloat(key[DIRECT_UFO*stride]);
+	set.ufn = WordFloat(key[DIRECT_UFN*stride]);
+	return set;
+}
+
+bool CellModel::GetDirectKeys(int f, unsigned int x0, unsigned int x1, unsigned int y, uint32_t* keys,
+                              std::vector<uint8_t>& zeroVolt, std::vector<float>& scratch, size_t count[6]) const
+{
+	const size_t nz = numLines[2], sy = nz, sx = nz*numLines[1];
+	const unsigned int last = (f==0) ? 0 : 1;   // the currents are updated on [0, numLines-1) per axis
+	const unsigned int nx = x1-x0;
+	const unsigned int xe = (y+last<numLines[1]) ? std::min(x1, numLines[0]-last) : x0;
+	const size_t ze = nz-last;
+	bool valid = true;
+
+	// the coefficients of all lines, x inside z: the order of the UPML nodes in Coeffs_EC
+	scratch.resize(6*nx*nz);
+	float* co = scratch.data();   // [x-x0][n][self, curl][z]
+	unsigned int pos[3];
+	pos[1] = y;
+	for (pos[2]=0; pos[2]<ze; ++pos[2])
+		for (pos[0]=x0; pos[0]<xe; ++pos[0])
+			for (int n=0; n<3; ++n)
+			{
+				float* c = co + ((pos[0]-x0)*6 + 2*n)*nz + pos[2];
+				Op->GetCoeffPair(f, n, pos, c[0], c[nz]);
+			}
+
+	for (unsigned int x=x0; x<x1; ++x)
+		for (int n=0; n<3; ++n)
+		{
+			uint32_t* k = keys + ((size_t)(x-x0)*3 + n)*DIRECT_WORDS*nz;
+			uint32_t *cls = k + DIRECT_CLASS*nz, *km = k + DIRECT_M*nz, *kvv = k + DIRECT_VV*nz;
+			std::fill(k, k + DIRECT_WORDS*nz, 0u);
+			const size_t stop = (x<xe) ? ze : 0;
+			std::fill(cls + stop, cls + nz, DIRECT_SKIP);
+			if (stop==0)
+				continue;
+			const float *self = co + ((size_t)(x-x0)*6 + 2*n)*nz, *curl = self + nz;
+			// as GetCellKey(), in the same order of operations
+			const double gxy = m_G[f][n][0][x] * m_G[f][n][1][y];
+			const double* gz = m_G[f][n][2].data();
+			unsigned int nan = 0;
+			for (size_t z=0; z<stop; ++z)
+			{
+				km[z] = PackM(curl[z]/(gxy*gz[z]));
+				kvv[z] = FloatWord(self[z]);
+				cls[z] = ((self[z]==0) && (curl[z]==0)) ? (uint32_t)CellModel_Set::ZERO
+				       : ((self[z]==1.0f) ? (uint32_t)CellModel_Set::LOSSLESS : (uint32_t)CellModel_Set::LOSSY);
+				nan |= (self[z]!=self[z]) | (curl[z]!=curl[z]);
+			}
+			const uint64_t mxy = m_UPML.empty() ? 0 : (m_UPMLMask[0][x] & m_UPMLMask[1][y]);
+			for (size_t z=0; (mxy!=0) && (z<stop); )
+			{
+				const uint64_t m = mxy & m_UPMLMask[2][z];
+				size_t z1 = z+1;
+				while ((z1<stop) && ((mxy & m_UPMLMask[2][z1])==m))
+					++z1;
+				if (m!=0)
+				{
+					// the first region that covers the node, as FindUPML()
+					unsigned int u = 0;
+					while (!((m>>u) & 1))
+						++u;
+					const Operator_Ext_UPML* e = m_UPML[u];
+					const uint32_t l[3] = {x-e->m_StartPos[0], y-e->m_StartPos[1], (uint32_t)z-e->m_StartPos[2]};
+					const float* a = (f==0) ? &e->vv(n, l[0], l[1], l[2])   : &e->ii(n, l[0], l[1], l[2]);
+					const float* o = (f==0) ? &e->vvfo(n, l[0], l[1], l[2]) : &e->iifo(n, l[0], l[1], l[2]);
+					const float* w = (f==0) ? &e->vvfn(n, l[0], l[1], l[2]) : &e->iifn(n, l[0], l[1], l[2]);
+					uint32_t *ka = k + DIRECT_UVV*nz + z, *ko = k + DIRECT_UFO*nz + z, *kw = k + DIRECT_UFN*nz + z;
+					for (size_t i=0; i<z1-z; ++i)
+					{
+						cls[z+i] = CellModel_Set::UPML;
+						ka[i] = FloatWord(a[i]);
+						ko[i] = FloatWord(o[i]);
+						kw[i] = FloatWord(w[i]);
+						nan |= (a[i]!=a[i]) | (o[i]!=o[i]) | (w[i]!=w[i]);
+					}
+				}
+				z = z1;
+			}
+			valid = valid && (nan==0);
+
+			const size_t line = x*sx + y*sy;
+			if (m_SkipInert && (f==0) && (x>0) && (x+1<numLines[0]) && (y>0) && (y+1<numLines[1]))
+			{
+				for (size_t z=1; z+1<nz; ++z)
+					if ((cls[z]==CellModel_Set::ZERO) && (m_ExcitedVolt.empty() || (m_ExcitedVolt.count(3*(line+z) + n)==0)))
+						zeroVolt[line+z] |= (uint8_t)(1u<<n);
+			}
+			if (m_SkipInert && (f==1))
+			{
+				// as IsInertCurr()
+				const size_t step[3] = {sx, sy, 1};
+				const int nP = (n+1)%3, nPP = (n+2)%3;
+				const uint8_t *v = zeroVolt.data() + line, *vP = v + step[nP], *vPP = v + step[nPP];
+				const uint8_t both = (uint8_t)((1u<<nP) | (1u<<nPP));
+				for (size_t z=0; z<stop; ++z)
+					if (((v[z] & both)==both) && ((vP[z]>>nPP) & 1) && ((vPP[z]>>nP) & 1) && (cls[z]==CellModel_Set::LOSSLESS))
+					{
+						for (int w=0; w<DIRECT_WORDS; ++w)
+							k[w*nz + z] = 0;
+						cls[z] = DIRECT_SKIP;
+						++count[5];
+					}
+			}
+			size_t c[4] = {0, 0, 0, 0};
+			for (size_t z=0; z<stop; ++z)
+				for (uint32_t q=0; q<4; ++q)
+					c[q] += (cls[z]==q);
+			for (int q=0; q<4; ++q)
+				count[q] += c[q];
+		}
+	return valid;
+}
+
 void CellModel::Dump(const std::string& filename) const
 {
 	const std::string fn = filename + ".h5";

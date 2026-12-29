@@ -19,7 +19,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
+#include <string>
 
 #include "engine_gpu.h"
 #include "cell_model.h"
@@ -95,9 +97,43 @@ void Engine_GPU::Init()
 	// (UPML, dispersive materials) are part of the main updates, their engine extensions go.
 	// The memory peak as in Engine_CPU::Init(): the operator's coefficients go once the model
 	// is built, the model is expanded and uploaded (and freed) before the host mirror comes
+	const bool timing = getenv("OPENEMS_GPU_SETUP_TIMING")!=NULL;
+	auto tick = std::chrono::steady_clock::now();
+	auto lap = [&](const char* what) {
+		const auto now = std::chrono::steady_clock::now();
+		if (timing)
+			cout << "Engine_GPU: setup, " << what << ": " << std::chrono::duration<double, std::milli>(now-tick).count() << " ms" << endl;
+		tick = now;
+	};
 	CellModel model(Op);
 	model.Analyse(true);
-	model.Build(2, 0, 1);
+	lap("analysis");
+	// OPENEMS_GPU_FAST_SETUP: the model for the device from the coefficients, without the runs of the CPU engine:
+	// 1 on meshes of uniform line spacing, 2 on graded ones too; the runs where it can not (NoDirectBuild())
+	std::unique_ptr<const GPU_CellModel> expanded;
+	const char* fastEnv = getenv("OPENEMS_GPU_FAST_SETUP");
+	const std::string fast = fastEnv ? fastEnv : "";
+	if (!fast.empty() && (fast!="0"))
+	{
+		if ((fast!="1") && (fast!="2"))
+			throw std::invalid_argument("OPENEMS_GPU_FAST_SETUP must be 0, 1 or 2");
+		std::string why = m_ParentBackend ? "a sub-grid" : model.NoDirectBuild(fast=="2");
+		if (why.empty())
+		{
+			expanded = GPU_CellModel::Direct(model, numLines);
+			if (!expanded)
+				why = "a coefficient is not a number";
+		}
+		if (!expanded && (g_settings.GetVerboseLevel()>0))
+			cout << "Engine_GPU: no fast setup: " << why << endl;
+		lap("direct build");
+	}
+	const bool verify = expanded && (getenv("OPENEMS_GPU_SETUP_VERIFY")!=NULL);
+	if (!expanded || verify)
+	{
+		model.Build(2, 0, 1);
+		lap("runs");
+	}
 	if (Op->GetDebugFlags() & Operator::debugOperator)
 		model.Dump("cellmodel_dump");
 	if (m_ModelBuilt)
@@ -105,12 +141,29 @@ void Engine_GPU::Init()
 		m_ModelBuilt();
 		m_ModelBuilt = nullptr;
 	}
+	lap("free coefficients");
 	{
-		const GPU_CellModel expanded(model, numLines);
-		m_NodeBytes = expanded.NodeBytes();
-		if (!m_Backend->Init(Op, expanded))
+		if (!expanded || verify)
+		{
+			std::unique_ptr<const GPU_CellModel> runs(new GPU_CellModel(model, numLines));
+			if (verify)
+			{
+				const std::string diff = expanded->Difference(*runs);
+				if (!diff.empty())
+					throw std::logic_error("Engine_GPU: the fast setup differs from the cell model in the " + diff);
+				cout << "Engine_GPU: the fast setup is the same as the cell model" << endl;
+			}
+			else
+				expanded = std::move(runs);
+			lap("expansion");
+		}
+		m_NodeBytes = expanded->NodeBytes();
+		if (!m_Backend->Init(Op, *expanded))
 			throw std::runtime_error("Engine_GPU::Init: GPU backend initialization failed");
+		lap("backend");
+		expanded.reset();
 	}
+	lap("free expansion");
 	// Shared buffers are the host mirror. Do not first allocate and discard a second set.
 	FDTD_FLOAT* volt = m_Backend->GetShared(false);
 	FDTD_FLOAT* curr = m_Backend->GetShared(true);
@@ -118,6 +171,7 @@ void Engine_GPU::Init()
 	InitWithFields(m_SharedMemory ? volt : nullptr, m_SharedMemory ? curr : nullptr);
 	model.DropFused(m_Eng_exts);
 	model.FreeFused();
+	lap("fields and extensions");
 
 	// every extension on the device (a device implementation of each, gpu_ext.h): the fields stay there
 	std::string missing;

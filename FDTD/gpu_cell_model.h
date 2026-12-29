@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 #include "kernels/cell_update.h"
 #include "engine_plan.h"
@@ -54,11 +56,23 @@ struct GPU_CellModel
 
 	//! Expand \a model (built along z, split x, mid y); throws if it was built along other axes
 	explicit GPU_CellModel(const CellModel& model, const unsigned int numLines[3]);
+	//! The same from the coefficients of the operator, without the runs: \a model after Analyse(), with an empty CellModel::NoDirectBuild()
+	/*!
+	  \return NULL if a coefficient is not a number: use the constructor after CellModel::Build()
+	  */
+	static std::unique_ptr<GPU_CellModel> Direct(const CellModel& model, const unsigned int numLines[3]);
+	//! What differs from \a o for the kernels, empty if nothing does (the order of the UPML profiles may)
+	std::string Difference(const GPU_CellModel& o) const;
 
 	//! Whether a device stores the node index in 16 bit: both fields have at most 65536 combinations
 	bool Index16() const {return (field[0].combos.size()<=65536) && (field[1].combos.size()<=65536);}
 	//! The device memory a main update reads per node, on average: the fields, the node index, the state slot and the state (the tile size of the temporal blocking)
 	double NodeBytes() const;
+
+private:
+	GPU_CellModel() {}
+	//! the mesh factors of component \a n of field \a f
+	void SetFactors(const CellModel& model, int f, int n);
 };
 
 //! All three components of a field must fit the offset type, independently of its material index.

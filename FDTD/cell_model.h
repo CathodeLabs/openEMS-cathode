@@ -154,6 +154,28 @@ public:
 	int RecommendFastAxis() const;
 	//! The runs along \a fast, the lines ordered by \a split, then \a mid
 	void Build(int fast, int split, int mid);
+
+	//! The keys of a node and component for a direct build (GetDirectKeys()): nodes with equal words are of one run
+	enum DirectWord {DIRECT_CLASS=0, DIRECT_M, DIRECT_VV, DIRECT_UVV, DIRECT_UFO, DIRECT_UFN, DIRECT_WORDS};
+	static const uint32_t DIRECT_SKIP = 0xffffffffu;    //!< DIRECT_CLASS of a node in no run: not updated, or an inert current
+	//! Why an engine must take the runs of Build() instead of GetDirectKeys(), empty if it need not; after Analyse()
+	/*!
+	  \a graded: accept meshes with a varying line spacing too.
+	  */
+	std::string NoDirectBuild(bool graded) const;
+	//! The keys of the lines along z at x0 <= x < x1 and \a y of field \a f, the values Build() makes its runs of
+	/*!
+	  \a keys: [x-x0][n][DirectWord][z]. \a zeroVolt has a byte per node, zero at first:
+	  the keys of the voltages set it (bit n: IsZeroVolt()), those of the currents read
+	  it, so all voltages come first. \a scratch is the caller's, one per thread;
+	  \a count gets the nodes per class as in Build() (5: inert).
+	  \return false if a coefficient is not a number: use Build()
+	  */
+	bool GetDirectKeys(int f, unsigned int x0, unsigned int x1, unsigned int y, uint32_t* keys,
+	                   std::vector<uint8_t>& zeroVolt, std::vector<float>& scratch, size_t count[6]) const;
+	//! The coefficient set of a key: its words at [w*stride]; not for the class UPML_PROFILE
+	static CellModel_Set DirectSet(const uint32_t* key, size_t stride);
+
 	//! Free the operator data of the fused extensions and the analysis, after the engine took the runs
 	void FreeFused();
 
