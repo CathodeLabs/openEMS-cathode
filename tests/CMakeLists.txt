@@ -27,6 +27,8 @@ foreach(test ${TESTS})
   add_test(NAME ${test} COMMAND ${test})
 endforeach()
 
+set_tests_properties(test_engine_plan PROPERTIES TIMEOUT 60)
+
 if(APPLE AND ENABLE_METAL)
   add_executable(test_metal_lifetime test_metal_lifetime.mm)
   target_link_libraries(test_metal_lifetime openEMS)

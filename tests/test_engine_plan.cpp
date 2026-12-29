@@ -23,7 +23,9 @@
   threads for. The blocked plans (Engine_BlockedPlan) by a stamp check: a
   time level per cell, each update checked to find the cell and its
   neighbours at the levels the Yee scheme needs, no cell touched by two
-  threads in one phase, and every cell at k after the block.
+  threads in one phase, and every cell at k after the block. The worker test
+  drives a CPU engine across blocks and compares every field value with an
+  independent one-thread flat sweep.
 
   Build with -DOPENEMS_BUILD_TESTS=ON and run it through ctest:
 
@@ -34,9 +36,14 @@
 */
 
 #include "FDTD/engine_plan.h"
+#include "FDTD/engine_cpu.h"
+#include "FDTD/engine_threadpool.h"
+#include "FDTD/extensions/engine_extension.h"
+#include "ContinuousStructure.h"
 
 #include <algorithm>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <vector>
 
@@ -153,8 +160,116 @@ static void CheckBlocked(const Engine_BlockedPlan& plan, const unsigned int numL
 	CHECK(unfinished==0, what << ": " << unfinished << " cells not at level k after the block");
 }
 
+namespace
+{
+// Drive one cell, on a tile boundary for k=3, with a time-dependent voltage. A hook
+// requiring a coherent grid splits the first call into 6 blocked, 1 flat, 6 blocked.
+class PlanSource : public Engine_Extension
+{
+public:
+	explicit PlanSource(Engine* engine) : Engine_Extension(nullptr) {SetEngine(engine);}
+	bool SupportsBoxes() const override {return true;}
+	bool NeedsFlatStep(unsigned int ts) const override {return ts==6;}
+	void Apply2Voltages() override {Drive(m_Eng->GetNumberOfTimesteps());}
+	void Apply2VoltagesBox(const Engine_Box& box, unsigned int ts) override
+	{
+		if (box.Contains(7, 7, 7))
+			Drive(ts);
+	}
+
+private:
+	void Drive(unsigned int ts) {m_Eng->SetVolt(2, 7, 7, 7, (int)(ts%13)-6);}
+};
+
+// Keep both engines on the same kernels and mesh. Force the plan directly so
+// that neither cache size nor the tuning trials can select the flat sweep.
+class PlanEngine : public Engine_CPU
+{
+public:
+	PlanEngine(const Operator* op, unsigned int depth) : Engine_CPU(op), kmax(depth)
+	{
+		SetNumThreads(1);
+		Init();
+		m_Eng_exts.push_back(new PlanSource(this));
+	}
+
+protected:
+	bool BuildBlockedPlans(unsigned int threads, Engine_BlockedChoice& choice) override
+	{
+		if (!kmax)
+			return false;
+		choice.candidates.resize(1);
+		const unsigned int w = 2*kmax+1;
+		for (unsigned int k=kmax; k>=2; --k)
+			choice.candidates.front().push_back(Engine_BlockedPlan::Tiles(numLines, threads, m_SplitAxis, m_MidAxis, w, w, k));
+		return true;
+	}
+
+private:
+	const unsigned int kmax;
+};
+
+class PlanPool : public Engine_ThreadPool
+{
+public:
+	explicit PlanPool(Engine* engine) : Engine_ThreadPool(engine, 4) {}
+	bool RanGraph() const {return !m_Graph.Empty() && m_QueueTail.load()>m_Graph.before.size();}
+	unsigned long long FlatSteps() const {return m_TS_flat;}
+};
+
+static void CheckWorkers()
+{
+	ContinuousStructure csx;
+	CSRectGrid* grid = csx.GetGrid();
+	grid->SetDeltaUnit(1e-3);
+	for (int a=0; a<3; ++a)
+		for (int i=0; i<17+a; ++i)
+			grid->AddDiscLine(a, i);
+	csx.Update();
+	Excitation exc;
+	exc.SetupDiracPulse(1e9);
+	std::unique_ptr<Operator> op(Operator::New(1));
+	op->SetExcitationSignal(&exc);
+	op->SetEngineType(Engine_Types::CPU);
+	op->SetGeometryCSX(&csx);
+	if (op->CalcECOperator()!=0)
+	{
+		CHECK(false, "worker test operator setup");
+		return;
+	}
+	for (unsigned int k : {2u, 3u})
+	{
+		PlanEngine flat(op.get(), 0), blocked(op.get(), k);
+		PlanPool pool(&blocked);
+		unsigned int ts = 0;
+		// Reuse the queue. End just short of 64 blocks, then exactly on
+		// the boundary, then cross it with a flat tail and a short block.
+		for (unsigned int n : {13u, 64*k-1, 64*k, 64*k+1, 64*k+2})
+		{
+			flat.IterateTS(n);
+			pool.IterateTS(n);
+			ts += n;
+			CHECK(flat.GetVolt(2, 7, 7, 7)==(int)((ts-1)%13)-6, "source at step " << ts);
+			CHECK(blocked.GetNumberOfTimesteps()==ts, "wrong timestep at k=" << k << ", steps=" << ts);
+			// The same CPU kernels visit whole lines in both runs. Only the schedule differs.
+			for (bool volt : {true, false})
+			{
+				const auto* a = volt ? flat.GetVoltageArray() : flat.GetCurrentArray();
+				const auto* b = volt ? blocked.GetVoltageArray() : blocked.GetCurrentArray();
+				CHECK(std::equal(a->data(), a->data()+a->bytes()/sizeof(FDTD_FLOAT), b->data()),
+				      (volt ? "voltages" : "currents") << " differ from flat sweep at k=" << k << ", steps=" << ts);
+			}
+		}
+		CHECK(pool.RanGraph(), "workers never wrapped the piece queue at k=" << k);
+		CHECK(pool.FlatSteps()==(k==2 ? 3u : 2u), "unexpected flat tails at k=" << k);
+	}
+}
+}
+
 int main()
 {
+	CheckWorkers();
+
 	// odd sizes, a split axis with fewer lines than threads, and the minimum of 2 lines
 	const unsigned int sizes[][3] = {{7, 5, 3}, {2, 9, 4}, {13, 2, 6}, {5, 6, 2}};
 	for (const auto& numLines : sizes)
