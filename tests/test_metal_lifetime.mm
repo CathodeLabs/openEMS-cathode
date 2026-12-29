@@ -11,6 +11,19 @@ int main()
 		std::unique_ptr<GPU_Backend_Metal> backend(GPU_Backend_Metal::New());
 		if (!backend)
 			return 77;
+		// A synchronization with no timesteps must not teach the predictor a new stop.
+		auto& wf = backend->GetImpl()->wf;
+		wf.period[0] = 8;
+		wf.now = 11;
+		wf.misses = 8;
+		backend->GetImpl()->EncodeAhead();
+		if (wf.period[1] || wf.ahead)
+		{
+			std::cerr << "Empty batch changed the Metal prediction" << std::endl;
+			return 1;
+		}
+		wf.period[0] = 0;
+		backend->GetImpl()->EncodeAhead();
 		backend->DeviceAlloc(4096);
 		__weak id<MTLBuffer> buffer = backend->GetImpl()->ctx->resources.back();
 		Engine_GatherRegion region;

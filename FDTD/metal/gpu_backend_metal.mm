@@ -989,7 +989,18 @@ void GPU_Backend_Metal::Synchronize()
 {
 	id<MTLCommandBuffer> cmd = d->ctx->Commit();
 	if (cmd && d->wf.slc_upml)
-		d->EncodeAhead();   // while the device runs this batch
+	{
+		try
+		{
+			d->EncodeAhead();   // while the device runs this batch
+		}
+		catch (...)
+		{
+			// The submitted batch still owns the shared fields on failure.
+			WaitForCommand(cmd, "command buffer");
+			throw;
+		}
+	}
 	WaitForCommand(cmd, "command buffer");
 }
 
@@ -1769,6 +1780,8 @@ void GPU_Backend_Metal::Impl::EncodeAhead()
 	// Two periods, the longest batch and the first stop off its grid, predict nearly all batches. A wrong
 	// guess costs the encoding only: the batch is used just for the timesteps it was encoded for.
 	const unsigned int length = wf.batch;
+	if (!length)
+		return;   // no timing sample, possibly before the first period is known
 	wf.batch = 0;
 	if (length > wf.period[0])
 	{
@@ -1784,8 +1797,9 @@ void GPU_Backend_Metal::Impl::EncodeAhead()
 		steps = std::min(steps, wf.period[1] - wf.now % wf.period[1]);
 	if (steps < 4)   // Engine_GPU runs these as single timesteps
 		return;
-	wf.ahead = ctx->NewCommandBuffer();
-	EncodeSlabs(wf.ahead, wf.now, steps);
+	id<MTLCommandBuffer> next = ctx->NewCommandBuffer();
+	EncodeSlabs(next, wf.now, steps);
+	wf.ahead = next;
 	wf.ahead_ts = wf.now;
 	wf.ahead_steps = steps;
 }
