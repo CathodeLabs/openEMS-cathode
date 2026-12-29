@@ -78,6 +78,13 @@ public:
 	//! A batch of timesteps, the host mirror is brought up to date at its end
 	virtual bool IterateTS(unsigned int iterTS);
 
+	//! The probed values in rings on the device, downloaded once per batch (GPU_Ext_History). Not with a sub-grid, on
+	//! shared memory, where a probe reads the fields directly, or with the wavefront. OPENEMS_GPU_HISTORY=0 switches it off
+	virtual bool StartHistory(const std::function<void()>& probe, unsigned int window);
+	virtual void ViewHistory(unsigned int ts);
+	virtual void EndHistoryView() {m_HistoryView = false;}
+	virtual unsigned int GetNumberOfTimesteps() {return m_HistoryView ? m_HistoryTS : numTS;}
+
 	//! Temporal blocking (see IterateTS()): the plans of the candidate tiles, and which runs
 	/*!
 	  If the extensions run on the device and there is no sub-grid: parallelograms
@@ -211,6 +218,23 @@ protected:
 	FDTD_FLOAT ReadStale(bool currents, unsigned int n, unsigned int x, unsigned int y, unsigned int z) const;
 	//! The device updated the field, the host mirror is out of date from here on
 	void MarkStale(StaleField& field);
+
+	//! The recorded values (see StartHistory())
+	GPU_Ext_History* m_History = NULL;         //!< in m_GPU_exts, NULL: none
+	unsigned int m_HistoryLength = 0;          //!< timesteps of the rings
+	unsigned int m_HistoryStart = 0;           //!< the timestep before the last batch
+	std::unordered_map<uint64_t, size_t> m_HistoryRows[2];   //!< the row of a voltage, a current by its flat index
+	std::vector<float> m_HistoryHost;          //!< the rings after the last batch
+	bool m_HistoryView = false;
+	unsigned int m_HistoryTS = 0;              //!< the timestep shown
+	std::vector<uint64_t>* m_HistoryCollect = NULL;   //!< while StartHistory() asks for the values: [voltages, currents]
+	//! A recorded value; false: the caller has to read the fields, which are those of the timestep shown
+	bool ReadHistory(bool currents, unsigned int n, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT& value) const;
+
+	//! The energy sums since the last batch, for the nodes last asked for
+	mutable bool m_EnergyValid = false;
+	mutable unsigned int m_EnergyNodes[3] = {0, 0, 0};
+	mutable double m_Energy[2] = {0, 0};
 
 	void ClearGPUExtensions();
 	//! Not the extensions fused into the main updates: some of them allocate as much as the fields

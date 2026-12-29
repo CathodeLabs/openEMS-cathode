@@ -87,6 +87,11 @@ public:
 	//! Process data during simulation run.
 	virtual int Process() {return GetNextInterval();}
 
+	//! Read every raw field value Process() may read, without any output, if those are always the same few; else false
+	virtual bool ProbeFields() {return !Enabled;}
+	//! Timesteps until Process() has to be called next, negative: never
+	int GetNextInterval() const;
+
 	//! Process data after simulation has finished.
 	virtual void PostProcess();
 
@@ -138,7 +143,6 @@ protected:
 
 	bool Enabled;
 
-	int GetNextInterval() const;
 	unsigned int ProcessInterval;
 
 	size_t m_PS_pos; //! current position in list of processing steps
@@ -210,6 +214,9 @@ public:
 
 	//! Invoke Process() on all Processings. Will return the smallest next iteration interval.
 	int Process();
+
+	//! Invoke ProbeFields() on all Processings; returns those that do not tell their field values
+	std::vector<const Processing*> ProbeFields();
 
 	//! Invoke PostProcess() on all Processings.
 	void PostProcess();

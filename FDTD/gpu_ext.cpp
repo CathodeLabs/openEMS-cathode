@@ -148,6 +148,39 @@ void GPU_PointList::Run(GPU_PointOp kind, const void* op, const Engine_Box& box)
 
 /***************************************************************************************************/
 
+GPU_Ext_History::GPU_Ext_History(GPU_Backend* b, const unsigned int numLines[3], const std::vector<uint64_t> flat[2], uint32_t length) : m_B(b)
+{
+	m_Records = (float*)b->DeviceAlloc((flat[0].size() + flat[1].size())*length*sizeof(float));
+	size_t row = 0;
+	for (int f=0; f<2; ++f)
+	{
+		m_Op[f] = Op_SteadyState();
+		m_Row[f].resize(flat[f].size());
+		if (flat[f].empty())
+			continue;
+		m_List[f].Init(b, numLines, flat[f]);
+		const std::vector<size_t>& order = m_List[f].Order();
+		for (size_t n=0; n<order.size(); ++n)
+			m_Row[f][order[n]] = row + n;
+		m_Op[f].index = Upload(b, m_List[f].Sorted(flat[f]));
+		m_Op[f].records = m_Records + row*length;
+		m_Op[f].length = length;
+		row += flat[f].size();
+	}
+}
+
+void GPU_Ext_History::Hook(bool currents, GPU_Hook h, const Engine_Box& box, unsigned int ts)
+{
+	if ((h!=GPU_APPLY) || !m_List[currents].Size())
+		return;
+	Op_SteadyState& op = m_Op[currents];
+	op.volt = m_B->DeviceField(currents);
+	op.pos = ts % op.length;
+	m_List[currents].Run(GPU_OP_STEADY_STATE, &op, box);
+}
+
+/***************************************************************************************************/
+
 //! Engine_Ext_Excitation on the device
 class GPU_Ext_Excitation : public GPU_Extension
 {

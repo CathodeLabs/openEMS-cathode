@@ -48,6 +48,9 @@ public:
 	//! Get the name of the integral for the given row. The names will be used in the file header.
 	virtual std::string GetIntegralName(int row) const = 0;
 
+	//! The integrals always read the same field values
+	virtual bool ProbeFields();
+
 	//! Number of calculated results produced by this integral processing. \sa CalcMultipleIntegrals
 	virtual int GetNumberOfIntegrals() const {return 1;}
 

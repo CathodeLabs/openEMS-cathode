@@ -383,6 +383,15 @@ void ProcessingArray::PreProcess()
 	for (size_t i=0; i<ProcessArray.size(); ++i) ProcessArray.at(i)->PreProcess();
 }
 
+std::vector<const Processing*> ProcessingArray::ProbeFields()
+{
+	std::vector<const Processing*> others;
+	for (Processing* proc : ProcessArray)
+		if (!proc->ProbeFields())
+			others.push_back(proc);
+	return others;
+}
+
 int ProcessingArray::Process()
 {
 	int nextProcess=maxInterval;

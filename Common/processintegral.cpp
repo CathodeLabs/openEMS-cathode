@@ -170,6 +170,13 @@ int ProcessIntegral::Process()
 	return GetNextInterval();
 }
 
+bool ProcessIntegral::ProbeFields()
+{
+	if (Enabled)
+		CalcMultipleIntegrals();
+	return true;
+}
+
 double* ProcessIntegral::CalcMultipleIntegrals()
 {
 	m_Results[0] = CalcIntegral();

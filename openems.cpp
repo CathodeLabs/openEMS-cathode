@@ -1613,13 +1613,43 @@ void openEMS::RunFDTD()
 	const unsigned int maxTS = GetMaxTimesteps();
 	int step=PA->Process();
 	if ((step<0) || (step>(int)maxTS)) step=maxTS;
+	// With the probe values recorded by the engine it only has to stop for the end criteria and the dumps
+	const unsigned int maxWindow = (std::min)(ProcField->GetProcessInterval(), 256u);
+	std::vector<const Processing*> stops;
+	const bool history = exactEndCrit && (maxTS>0) && FDTD_Eng->StartHistory([&]() {stops = PA->ProbeFields();}, maxWindow);
+	auto nextStop = [&]() {
+		unsigned int next = (std::min)(maxTS - FDTD_Eng->GetNumberOfTimesteps(), maxWindow);
+		for (const Processing* proc : stops)
+		{
+			const int interval = proc->GetNextInterval();
+			if (interval>0)
+				next = (std::min)(next, (unsigned int)interval);
+		}
+		return next;
+	};
 	bool aborted = false;
 	// an energy that is not finite any more ends the loop, too: the fields overflowed
 	while ((FDTD_Eng->GetNumberOfTimesteps()<maxTS) && (change>endCrit) && std::isfinite(currE)
 	       && !(aborted = CheckAbortCond()))
 	{
-		FDTD_Eng->IterateTS(step);
-		step=PA->Process();
+		if (history)
+		{
+			unsigned int ts = FDTD_Eng->GetNumberOfTimesteps();
+			const unsigned int end = ts + nextStop();
+			FDTD_Eng->IterateTS(end-ts);
+			while (ts<end)
+			{
+				ts = ((step>0) && ((unsigned int)step<end-ts)) ? ts+step : end;
+				FDTD_Eng->ViewHistory(ts);
+				step = PA->Process();
+			}
+			FDTD_Eng->EndHistoryView();
+		}
+		else
+		{
+			FDTD_Eng->IterateTS(step);
+			step=PA->Process();
+		}
 		DumpFDOnRequest();
 
 		if (Eng_Ext_SSD)

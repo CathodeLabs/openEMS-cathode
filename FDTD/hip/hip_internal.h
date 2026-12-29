@@ -129,7 +129,11 @@ struct GPU_Backend_HIP::Impl
 	float *volt, *curr;
 	float2* energy;                      //!< per-line energy sums, see GPU_Backend_HIP::CalcFastEnergy()
 	size_t energy_count;
-	std::vector<float2> energy_host;
+	float2* energy_host;                 //!< page-locked
+	//! Queue the energy sums of the nodes below \a L and their download
+	void LaunchEnergy(const HIP_GridDim& L);
+	//! Their totals, after the download
+	void SumEnergy(const HIP_GridDim& L, double& E_energy, double& H_energy) const;
 	//! The main updates on the cell model (see Init(), hip_cell_model.hip)
 	bool cm_index16 = true;
 	void* cm_index[2] = {NULL, NULL};

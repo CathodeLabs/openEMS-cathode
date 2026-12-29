@@ -24,6 +24,7 @@
 #include "gpu_backend.h"
 #include "engine_plan.h"
 #include "engine_subgrid.h"
+#include "kernels/ext_ops.h"
 
 class Engine_Extension;
 class Engine_GPU;
@@ -109,6 +110,29 @@ protected:
 	Engine_Box m_Bounds = {};   //!< points outside a tile need no device dispatch
 	const uint32_t* m_YZ = NULL;   //!< on the device: y and z of each sorted point, or of each unique group
 	const uint64_t* m_Group = NULL;   //!< on the device: sorted item ranges [m_Group[g], m_Group[g+1]), null when 1:1
+};
+
+//! Record field values after every timestep in rings of \a length timesteps on the device, for Engine_GPU::StartHistory(); the last extension, after the hooks of all others
+class GPU_Ext_History : public GPU_Extension
+{
+public:
+	//! \a flat: the flat ArrayNIJK indices of the voltages [0] and the currents [1]
+	GPU_Ext_History(GPU_Backend* b, const unsigned int numLines[3], const std::vector<uint64_t> flat[2], uint32_t length);
+
+	virtual bool CanReplayBlock() const override {return true;}
+	virtual bool MidStepNodes(std::vector<uint64_t>&, std::vector<uint64_t>&) const override {return true;}   // reads voltages only
+	virtual void Hook(bool currents, GPU_Hook h, const Engine_Box& box, unsigned int ts) override;
+
+	const float* Records() const {return m_Records;}   //!< on the device: [value][timestep % length], the voltages first
+	//! The row in Records() of value \a n of the voltages or \a currents
+	size_t Row(bool currents, size_t n) const {return m_Row[currents][n];}
+
+protected:
+	GPU_PointList m_List[2];
+	Op_SteadyState m_Op[2];
+	std::vector<size_t> m_Row[2];
+	GPU_Backend* m_B;
+	float* m_Records;
 };
 
 #endif // GPU_EXT_H

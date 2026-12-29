@@ -755,6 +755,80 @@ void Engine_GPU::ClearGPUExtensions()
 	for (size_t n=0; n<m_GPU_exts.size(); ++n)
 		delete m_GPU_exts.at(n);
 	m_GPU_exts.clear();
+	m_History = NULL;
+	m_HistoryView = false;
+	m_HistoryRows[0].clear();
+	m_HistoryRows[1].clear();
+}
+
+bool Engine_GPU::StartHistory(const std::function<void()>& probe, unsigned int window)
+{
+	const size_t MAX_VALUES = 1024;   // a longer list costs more than the batches it saves
+	const char* env = getenv("OPENEMS_GPU_HISTORY");
+	if ((env && (std::string(env)=="0")) || m_BlockingPrepared || m_ParentBackend || m_SubGrid || m_SharedMemory || (window<2))
+		return false;
+	std::vector<uint64_t> flat[2];
+	m_HistoryCollect = flat;
+	try
+	{
+		probe();
+	}
+	catch (...)
+	{
+		m_HistoryCollect = NULL;
+		throw;
+	}
+	m_HistoryCollect = NULL;
+	for (std::vector<uint64_t>& v : flat)
+	{
+		std::sort(v.begin(), v.end());
+		v.erase(std::unique(v.begin(), v.end()), v.end());
+	}
+	const size_t count = flat[0].size() + flat[1].size();
+	if ((count==0) || (count>MAX_VALUES))
+		return false;
+	PrepareBlocking(window);
+	m_BlockingPrepared = true;
+	if (m_WavefrontK)
+		return false;
+	m_HistoryLength = window;
+	m_History = new GPU_Ext_History(m_Backend, numLines, flat, window);
+	m_GPU_exts.push_back(m_History);
+	for (int f=0; f<2; ++f)
+		for (size_t n=0; n<flat[f].size(); ++n)
+			m_HistoryRows[f][flat[f][n]] = m_History->Row(f==1, n);
+	m_HistoryHost.assign(count*window, 0);
+	if (g_settings.GetVerboseLevel()>0)
+		cout << "Engine_GPU: " << count << " probe values recorded on the device, up to " << window << " timesteps per batch" << endl;
+	return true;
+}
+
+void Engine_GPU::ViewHistory(unsigned int ts)
+{
+	if (!m_History || (ts<=m_HistoryStart) || (ts>numTS) || (numTS-m_HistoryStart>m_HistoryLength))
+		throw std::logic_error("Engine_GPU::ViewHistory: timestep " + std::to_string(ts) + " is not recorded");
+	m_HistoryTS = ts;
+	m_HistoryView = true;
+}
+
+bool Engine_GPU::ReadHistory(bool currents, unsigned int n, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT& value) const
+{
+	const uint64_t flat = (((uint64_t)n*numLines[0] + x)*numLines[1] + y)*numLines[2] + z;
+	if (m_HistoryCollect)
+	{
+		m_HistoryCollect[currents].push_back(flat);
+		value = 0;
+		return true;
+	}
+	const auto it = m_HistoryRows[currents].find(flat);
+	if (it!=m_HistoryRows[currents].end())
+	{
+		value = m_HistoryHost[it->second*m_HistoryLength + (m_HistoryTS-1)%m_HistoryLength];
+		return true;
+	}
+	if (m_HistoryTS!=numTS)
+		throw std::logic_error("Engine_GPU: a probe reads a field value it did not announce");
+	return false;
 }
 
 void Engine_GPU::Reset()
@@ -805,6 +879,9 @@ void Engine_GPU::CurrentsToHost()
 
 FDTD_FLOAT Engine_GPU::GetVolt(unsigned int n, unsigned int x, unsigned int y, unsigned int z) const
 {
+	FDTD_FLOAT value;
+	if ((m_HistoryView || m_HistoryCollect) && ReadHistory(false, n, x, y, z, value))
+		return value;
 	if (m_StaleVolt.stale)
 		return ReadStale(false, n, x, y, z);
 	return Engine::GetVolt(n, x, y, z);
@@ -812,6 +889,9 @@ FDTD_FLOAT Engine_GPU::GetVolt(unsigned int n, unsigned int x, unsigned int y, u
 
 FDTD_FLOAT Engine_GPU::GetCurr(unsigned int n, unsigned int x, unsigned int y, unsigned int z) const
 {
+	FDTD_FLOAT value;
+	if ((m_HistoryView || m_HistoryCollect) && ReadHistory(true, n, x, y, z, value))
+		return value;
 	if (m_StaleCurr.stale)
 		return ReadStale(true, n, x, y, z);
 	return Engine::GetCurr(n, x, y, z);
@@ -956,6 +1036,8 @@ bool Engine_GPU::IterateTS(unsigned int iterTS)
 		PrepareBlocking(iterTS);
 		m_BlockingPrepared = true;
 	}
+	m_HistoryStart = numTS;
+	m_EnergyValid = false;
 	TrialClock(true);
 	unsigned int done = 0;
 	while (done<iterTS)
@@ -1050,14 +1132,22 @@ void Engine_GPU::CurrentHalfStep()
 
 bool Engine_GPU::CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy) const
 {
-	const bool ok = m_Backend->CalcFastEnergy(numNodes, E_energy, H_energy);
-	if (ok && m_SharedMemory)
+	if (!m_EnergyValid || !std::equal(numNodes, numNodes+3, m_EnergyNodes))
 	{
-		// CalcFastEnergy waits for the work stream, so shared host buffers are up to date too
-		m_StaleVolt.stale = false;
-		m_StaleCurr.stale = false;
+		if (!m_Backend->CalcFastEnergy(numNodes, m_Energy[0], m_Energy[1]))
+			return false;
+		std::copy(numNodes, numNodes+3, m_EnergyNodes);
+		m_EnergyValid = true;
+		if (m_SharedMemory)
+		{
+			// CalcFastEnergy waits for the work stream, so shared host buffers are up to date too
+			m_StaleVolt.stale = false;
+			m_StaleCurr.stale = false;
+		}
 	}
-	return ok;
+	E_energy = m_Energy[0];
+	H_energy = m_Energy[1];
+	return true;
 }
 
 void Engine_GPU::NextTimestep()
@@ -1092,6 +1182,13 @@ void Engine_GPU::FinishBatch()
 		MarkStale(m_StaleCurr);
 		// IterateTS() returns with its timesteps done, as on the CPU, e.g. for the
 		// speed of the run: the kernels run asynchronously
-		m_Backend->Synchronize();
+		if (!m_History)
+			m_Backend->Synchronize();
+		else if (m_EnergyNodes[0])
+			// the end criteria reads the energy after most of these batches: with one wait for both
+			m_EnergyValid = m_Backend->DownloadWithEnergy(m_HistoryHost.data(), m_History->Records(), m_HistoryHost.size()*sizeof(float),
+			                                              m_EnergyNodes, m_Energy[0], m_Energy[1]);
+		else
+			m_Backend->DeviceDownload(m_HistoryHost.data(), m_History->Records(), m_HistoryHost.size()*sizeof(float));
 	}
 }

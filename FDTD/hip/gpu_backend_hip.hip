@@ -193,6 +193,7 @@ GPU_Backend_HIP::Impl::Impl()
 	numCells = 0;
 	volt = curr = NULL;
 	energy = NULL;
+	energy_host = NULL;
 	energy_count = 0;
 	snap_nv = snap_n = 0;
 	snap_dev = NULL;
@@ -210,6 +211,8 @@ GPU_Backend_HIP::Impl::~Impl()
 	for (const auto& b : blocks)
 		(void)cudaGraphExecDestroy(b.second.graph);
 #endif
+	if (energy_host)
+		(void)hipHostFree(energy_host);
 	FreeSnapshots();
 	for (size_t n=0; n<m_Allocations.size(); ++n)
 		(void)hipFree(m_Allocations.at(n));
@@ -793,28 +796,57 @@ void GPU_Backend_HIP::WaitSnapshot()
 	HIP_Check(hipEventSynchronize(d->snap_done), "field snapshot");
 }
 
+void GPU_Backend_HIP::Impl::LaunchEnergy(const HIP_GridDim& L)
+{
+	const size_t count = (size_t)L.ny*L.nz;
+	if (energy_count<count)
+	{
+		Free(energy);
+		if (energy_host)
+			(void)hipHostFree(energy_host);
+		energy_host = NULL;
+		energy_count = 0;
+		energy = Alloc<float2>(count);
+		HIP_Check(hipHostMalloc(&energy_host, count*sizeof(float2)), "hipHostMalloc");
+		energy_count = count;
+	}
+	HIP_Launch(this, "energy_lines", energy_lines, L.nz, L.ny, 1, (const float*)volt, (const float*)curr, energy, dim, L);
+	HIP_Check(hipMemcpyAsync(energy_host, energy, count*sizeof(float2), hipMemcpyDeviceToHost, Stream()), "energy download");
+}
+
+void GPU_Backend_HIP::Impl::SumEnergy(const HIP_GridDim& L, double& E_energy, double& H_energy) const
+{
+	E_energy = H_energy = 0;
+	for (size_t k=0; k<(size_t)L.ny*L.nz; ++k)
+	{
+		E_energy += energy_host[k].x;
+		H_energy += energy_host[k].y;
+	}
+}
+
 bool GPU_Backend_HIP::CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy)
 {
 	E_energy = H_energy = 0;
-	HIP_GridDim L = {numNodes[0], numNodes[1], numNodes[2]};
+	const HIP_GridDim L = {numNodes[0], numNodes[1], numNodes[2]};
 	if ((L.nx>d->dim.nx) || (L.ny>d->dim.ny) || (L.nz>d->dim.nz))
 		return false;
-	const size_t count = (size_t)L.ny*L.nz;
-	if (L.nx==0 || count==0)
+	if ((L.nx==0) || (L.ny==0) || (L.nz==0))
 		return true;
-	if (d->energy_count<count)
-	{
-		d->energy = d->Alloc<float2>(count);
-		d->energy_count = count;
-		d->energy_host.resize(count);   // small, not pinned
-	}
-	HIP_Launch(d, "energy_lines", energy_lines, L.nz, L.ny, 1, (const float*)d->volt, (const float*)d->curr, d->energy, d->dim, L);
-	HIP_Check(hipMemcpyAsync(d->energy_host.data(), d->energy, count*sizeof(float2), hipMemcpyDeviceToHost, d->Stream()), "energy download");
+	d->LaunchEnergy(L);
 	d->Flush();
-	for (size_t k=0; k<count; ++k)
-	{
-		E_energy += d->energy_host[k].x;
-		H_energy += d->energy_host[k].y;
-	}
+	d->SumEnergy(L, E_energy, H_energy);
+	return true;
+}
+
+bool GPU_Backend_HIP::DownloadWithEnergy(void* host, const void* dev, size_t bytes, const unsigned int numNodes[3], double& E_energy, double& H_energy)
+{
+	const HIP_GridDim L = {numNodes[0], numNodes[1], numNodes[2]};
+	if ((L.nx>d->dim.nx) || (L.ny>d->dim.ny) || (L.nz>d->dim.nz) || (L.nx==0) || (L.ny==0) || (L.nz==0))
+		return GPU_Backend::DownloadWithEnergy(host, dev, bytes, numNodes, E_energy, H_energy);
+	d->PinHostMemory(host, bytes);   // else the copy waits for the device
+	HIP_Check(hipMemcpyAsync(host, dev, bytes, hipMemcpyDeviceToHost, d->Stream()), "download");
+	d->LaunchEnergy(L);
+	d->Flush();
+	d->SumEnergy(L, E_energy, H_energy);
 	return true;
 }

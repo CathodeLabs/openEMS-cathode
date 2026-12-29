@@ -20,6 +20,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include "operator.h"
 #include "operator_coeffs.h"
 #include "engine_type.h"
@@ -55,6 +56,16 @@ public:
 
 	//! The speed of the last interval, for the thread count of the CPU engines
 	virtual void NextInterval(float curr_speed);
+
+	//! Record the field values \a probe reads (GetVolt(), GetCurr()) after every timestep from here on, so that up to \a window timesteps run in one IterateTS() with probes in between
+	/*!
+	  Returns false if the engine does not record: IterateTS() then has to stop at
+	  every timestep a probe reads.
+	  */
+	virtual bool StartHistory(const std::function<void()>& probe, unsigned int window) {(void)probe; (void)window; return false;}
+	//! Show the recorded values and the number of timestep \a ts, one of the last IterateTS(), until EndHistoryView()
+	virtual void ViewHistory(unsigned int ts) {(void)ts;}
+	virtual void EndHistoryView() {}
 
 	//! Number of threads of a CPU engine, 0 (default) for finding the best number while running; set before the first IterateTS()
 	void SetNumThreads(unsigned int numThreads) {m_numThreads = numThreads;}

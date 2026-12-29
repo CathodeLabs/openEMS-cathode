@@ -257,6 +257,13 @@ public:
 	//! Sums of the squared voltages and currents of the first numNodes[n] nodes in each direction, see Engine_Interface_FDTD::CalcFastEnergy(). Returns false if the backend cannot compute them.
 	virtual bool CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy) {UNUSED(numNodes); UNUSED(E_energy); UNUSED(H_energy); return false;}
 
+	//! The end of a batch: DeviceDownload() and CalcFastEnergy(), with a single wait for the device where the backend can
+	virtual bool DownloadWithEnergy(void* host, const void* dev, size_t bytes, const unsigned int numNodes[3], double& E_energy, double& H_energy)
+	{
+		DeviceDownload(host, dev, bytes);
+		return CalcFastEnergy(numNodes, E_energy, H_energy);
+	}
+
 	//! Create a backend for a sub-grid (e.g. a cylindrical multi-grid level) whose work is ordered with the work of this backend. It's the responsibility of the caller to free it.
 	virtual GPU_Backend* NewSubGridBackend() = 0;
 };
