@@ -1983,8 +1983,9 @@ void GPU_Backend_Metal::Impl::DispatchUpml(id<MTLComputeCommandEncoder> enc, con
 	for (id<MTLComputePipelineState> pso : {update_upml[0], update_upml[1]})
 		wide = wide && (!pso || pso.maxTotalThreadsPerThreadgroup >= 512u);
 	const NSUInteger w = (ni <= 16u) ? 16u : (wide ? 64u : 32u);
-	const NSUInteger h = std::min<NSUInteger>(8u, nj);
-	[enc dispatchThreadgroups:MTLSizeMake((ni + w - 1u) / w, (nj + h - 1u) / h, nk)
+	// Give short slabs more independent groups and let Metal trim the final rows and columns.
+	const NSUInteger h = std::min<NSUInteger>(4u, nj);
+	[enc dispatchThreads:MTLSizeMake(ni, nj, nk)
 	    threadsPerThreadgroup:MTLSizeMake(w, h, 1)];
 }
 
