@@ -21,6 +21,7 @@
 #include <chrono>
 #include <fstream>
 #include "operator.h"
+#include "operator_coeffs.h"
 #include "engine_type.h"
 #include "engine_plan.h"
 
@@ -140,6 +141,7 @@ protected:
 
 	unsigned int numLines[3];
 
+	ZeroedFloats m_VoltMem, m_CurrMem;   //!< of volt_ptr and curr_ptr, unless InitWithFields() got them
 	ArrayLib::ArrayNIJK<FDTD_FLOAT>* volt_ptr;
 	ArrayLib::ArrayNIJK<FDTD_FLOAT>* curr_ptr;
 	unsigned int numTS;

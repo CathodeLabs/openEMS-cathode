@@ -28,6 +28,9 @@
 #include <stdexcept>
 #include <tuple>
 #include <typeinfo>
+#include <array>
+#include <set>
+#include <atomic>
 
 #include "tools/global.h"
 #include "tools/useful.h"
@@ -133,6 +136,7 @@ void CellModel::Analyse(bool skipInert)
 		if (upml->vv.data()==NULL)
 			throw std::logic_error("CellModel: the UPML coefficients are freed, by an engine created on this operator before");
 		m_UPML.push_back(upml);
+		upml->m_Fused = true;
 		m_Fused.push_back(upml);
 	}
 	// the UPML regions per axis and line, for FindUPML()
@@ -186,12 +190,7 @@ void CellModel::FreeFused()
 	for (const Operator_Ext_UPML* upml : m_UPML)
 	{
 		Operator_Ext_UPML* w = const_cast<Operator_Ext_UPML*>(upml);
-		w->vv.Reset();
-		w->vvfo.Reset();
-		w->vvfn.Reset();
-		w->ii.Reset();
-		w->iifo.Reset();
-		w->iifn.Reset();
+		w->FreeCoeffs();
 	}
 	// the analysis: the cell sets of the dispersive extensions, the excited voltages
 	m_Disp.clear();
@@ -568,6 +567,19 @@ CellModel::CellKey CellModel::GetCellKey(int f, int n, const unsigned int pos[3]
 	return key;
 }
 
+// where the keys \a k and \a o of \a count nodes (GetDirectKeys(): the words of a node \a stride apart) differ, into \a diff; returns how many
+static uint32_t KeyChanges(const uint32_t* k, const uint32_t* o, size_t count, size_t stride, uint32_t* diff)
+{
+	std::memset(diff, 0, count*sizeof(uint32_t));
+	for (int w=0; w<CellModel::DIRECT_WORDS; ++w, k+=stride, o+=stride)
+		for (size_t i=0; i<count; ++i)
+			diff[i] |= k[i] ^ o[i];
+	uint32_t changes = 0;
+	for (size_t i=0; i<count; ++i)
+		changes += (diff[i]!=0);
+	return changes;
+}
+
 int CellModel::RecommendFastAxis() const
 {
 	// the runs along each axis, over all components of both fields, counted on planes: along y and z on planes
@@ -594,30 +606,77 @@ int CellModel::RecommendFastAxis() const
 	const unsigned int numThreads = AvailableThreads();
 	std::vector<uint64_t> part(6*numThreads, 0);   // per thread runs and cells per axis
 	std::vector< std::vector<uint32_t> > last(numThreads, std::vector<uint32_t>(N[2]));
-	ParallelForEach(6*planes.size(), numThreads, [&](unsigned int t, size_t i) {
-		const int f = (int)(i%6)/3, n = (int)(i%6)%3;
-		const int a = planes[i/6].first, b = 1-a;   // the lines across the plane: along b and z
-		uint32_t* prev = last[t].data();   // the keys of the previous line along b
-		uint64_t runsB = 0, runsZ = 0;
-		unsigned int pos[3];
-		pos[a] = planes[i/6].second;
-		for (pos[b]=0; pos[b]<N[b]; ++pos[b])
-		{
-			uint32_t before = 0;
-			for (pos[2]=0; pos[2]<N[2]; ++pos[2])
+	const bool direct = NoDirectKeys().empty();
+	std::atomic<bool> valid(direct);
+	if (direct)
+		// the same from the keys of whole lines, all three components at once
+		ParallelForEach(2*planes.size(), numThreads, [&](unsigned int t, size_t i) {
+			const int f = (int)(i%2), a = planes[i/2].first, b = 1-a;
+			const unsigned int TX = 8, nz = N[2];
+			const size_t words = (size_t)3*DIRECT_WORDS*nz;   // of a line, all components
+			const unsigned int block = (b==0) ? TX : 1;
+			// the block of lines after the last line of the block before
+			std::vector<uint32_t> keys((block+1)*words), diff(nz);
+			std::vector<uint8_t> none;
+			std::vector<float> scratch;
+			size_t count[6] = {0, 0, 0, 0, 0, 0};
+			uint64_t runsB = 0, runsZ = 0;
+			for (unsigned int l0=0; l0<N[b]; l0+=block)
 			{
-				const uint32_t k = GetCellKey(f, n, pos).Hash();
-				runsB += (pos[b]==0) || (k!=prev[pos[2]]);
-				runsZ += (pos[2]==0) || (k!=before);
-				prev[pos[2]] = before = k;
+				const unsigned int l1 = std::min(N[b], l0+block);
+				const unsigned int x0 = (b==0) ? l0 : planes[i/2].second, x1 = (b==0) ? l1 : x0+1;
+				const unsigned int y = (b==0) ? planes[i/2].second : l0;
+				if (!LineKeys(f, x0, x1, y, keys.data()+words, none, scratch, count, true))
+				{
+					valid = false;
+					return;
+				}
+				for (unsigned int l=l0; l<l1; ++l)
+					for (int n=0; n<3; ++n)
+					{
+						const uint32_t* k = keys.data() + (l-l0+1)*words + (size_t)n*DIRECT_WORDS*nz;
+						if (l==0)
+							runsB += nz;
+						else
+							runsB += KeyChanges(k, k-words, nz, nz, diff.data());
+						runsZ += 1 + KeyChanges(k+1, k, nz-1, nz, diff.data());
+					}
+				std::memcpy(keys.data(), keys.data() + (l1-l0)*words, words*sizeof(uint32_t));
 			}
-		}
-		uint64_t* p = &part[6*t];
-		p[b] += runsB;
-		p[2] += runsZ;
-		p[3+b] += (uint64_t)N[b]*N[2];
-		p[5] += (uint64_t)N[b]*N[2];
-	});
+			uint64_t* p = &part[6*t];
+			p[b] += runsB;
+			p[2] += runsZ;
+			p[3+b] += (uint64_t)3*N[b]*nz;
+			p[5] += (uint64_t)3*N[b]*nz;
+		});
+	if (!valid)
+	{
+		std::fill(part.begin(), part.end(), (uint64_t)0);
+		ParallelForEach(6*planes.size(), numThreads, [&](unsigned int t, size_t i) {
+			const int f = (int)(i%6)/3, n = (int)(i%6)%3;
+			const int a = planes[i/6].first, b = 1-a;   // the lines across the plane: along b and z
+			uint32_t* prev = last[t].data();   // the keys of the previous line along b
+			uint64_t runsB = 0, runsZ = 0;
+			unsigned int pos[3];
+			pos[a] = planes[i/6].second;
+			for (pos[b]=0; pos[b]<N[b]; ++pos[b])
+			{
+				uint32_t before = 0;
+				for (pos[2]=0; pos[2]<N[2]; ++pos[2])
+				{
+					const uint32_t k = GetCellKey(f, n, pos).Hash();
+					runsB += (pos[b]==0) || (k!=prev[pos[2]]);
+					runsZ += (pos[2]==0) || (k!=before);
+					prev[pos[2]] = before = k;
+				}
+			}
+			uint64_t* p = &part[6*t];
+			p[b] += runsB;
+			p[2] += runsZ;
+			p[3+b] += (uint64_t)N[b]*N[2];
+			p[5] += (uint64_t)N[b]*N[2];
+		});
+	}
 	double len[3] = {0, 0, 0};   // the mean run length
 	for (int a=0; a<3; ++a)
 	{
@@ -887,46 +946,407 @@ void CellModel::MergeParts(int f, int n, std::vector<BuildPart>& parts, const Li
 	r.state = state;
 }
 
+namespace
+{
+//! what BuildFromKeys() finds of a component on a range of lines, each set with its own index until the ranges are merged
+struct KeyPart
+{
+	typedef std::array<uint32_t, CellModel::DIRECT_WORDS> Key;
+	struct KeyHash
+	{
+		size_t operator()(const Key& k) const
+		{
+			uint64_t h = 1469598103934665603ull;
+			for (uint32_t w : k)
+				h = (h ^ w)*1099511628211ull;
+			return (size_t)(h ^ (h>>32));
+		}
+	};
+	struct Raw
+	{
+		uint32_t start, stop, key;
+		bool operator==(const Raw& o) const {return (start==o.start) && (stop==o.stop) && (key==o.key);}
+	};
+	enum : uint32_t {NONE = 0xffffffffu};
+
+	// the keys as they are met, and the set of each once a finished line has it
+	std::unordered_map<Key, uint32_t, KeyHash> keyIds;
+	std::vector<Key> keys;
+	std::vector<CellModel_Set> keySets;
+	std::vector<uint32_t> keyOrder;
+	// the sets in the order of the finished lines: a key, or a profile
+	struct Set {uint32_t key; const std::vector<float>* profile;};
+	std::vector<Set> sets;
+	std::map<std::vector<float>, uint32_t> profiles;
+	std::vector<CellModel_Run> runs;
+	std::vector<uint32_t> lineRuns;
+	std::vector<uint64_t> lineState;
+
+	uint32_t KeyId(const uint32_t* k, size_t stride)
+	{
+		Key key;
+		for (int w=0; w<CellModel::DIRECT_WORDS; ++w)
+			key[w] = k[w*stride];
+		if (!keys.empty() && (keys[last]==key))
+			return last;
+		auto it = keyIds.find(key);
+		if (it==keyIds.end())
+		{
+			it = keyIds.emplace(key, (uint32_t)keys.size()).first;
+			keys.push_back(key);
+			keySets.push_back(CellModel::DirectSet(k, stride));
+			keyOrder.push_back(NONE);
+		}
+		last = it->second;
+		return last;
+	}
+
+	//! the runs of the next line from its runs of equal keys, short UPML ones merged to a profile as in CellModel::BuildLines()
+	void FinishLine(const std::vector<Raw>& raw, bool sameAsLast)
+	{
+		if (sameAsLast)
+		{
+			const uint32_t count = lineRuns.back();
+			const size_t from = runs.size()-count;
+			for (uint32_t i=0; i<count; ++i)
+			{
+				const CellModel_Run r = runs[from+i];
+				runs.push_back(r);
+			}
+			lineRuns.push_back(count);
+			lineState.push_back(lineState.back());
+			return;
+		}
+		for (const Raw& r : raw)
+			if (keyOrder[r.key]==NONE)
+			{
+				keyOrder[r.key] = (uint32_t)sets.size();
+				sets.push_back(Set{r.key, NULL});
+			}
+		const size_t first = runs.size();
+		uint64_t state = 0;
+		for (size_t i=0; i<raw.size(); )
+		{
+			size_t j = i+1;
+			const bool upml = (keySets[raw[i].key].cls==CellModel_Set::UPML);
+			if (upml)
+				while ((j<raw.size()) && (keySets[raw[j].key].cls==CellModel_Set::UPML) && (raw[j].start==raw[j-1].stop))
+					++j;
+			const uint32_t start = raw[i].start, len = raw[j-1].stop - start;
+			if (upml)
+				state += len;
+			if ((j-i<2) || (len >= 4*(j-i)))
+			{
+				for (; i<j; ++i)
+					runs.push_back(CellModel_Run{raw[i].start, raw[i].stop, keyOrder[raw[i].key], 0});
+				continue;
+			}
+			values.resize(5*(size_t)len);
+			for (; i<j; ++i)
+			{
+				const CellModel_Set& s = keySets[raw[i].key];
+				for (uint32_t c=raw[i].start-start; c<raw[i].stop-start; ++c)
+				{
+					values[0*len+c] = (float)s.m;
+					values[1*len+c] = s.vv;
+					values[2*len+c] = s.uvv;
+					values[3*len+c] = s.ufo;
+					values[4*len+c] = s.ufn;
+				}
+			}
+			auto it = profiles.find(values);
+			if (it==profiles.end())
+			{
+				it = profiles.emplace(values, (uint32_t)sets.size()).first;
+				sets.push_back(Set{NONE, &it->first});
+			}
+			runs.push_back(CellModel_Run{start, start+len, it->second, 0});
+		}
+		lineRuns.push_back((uint32_t)(runs.size()-first));
+		lineState.push_back(state);
+	}
+
+private:
+	uint32_t last = 0;
+	std::vector<float> values;
+};
+}
+
+bool CellModel::BuildFromKeys(unsigned int chunks, size_t count[6])
+{
+	if (!NoDirectKeys().empty())
+		return false;
+	const int F = m_F, S = m_S, M = m_M;
+	// the lines in the order of BuildLines(), and its chunks: the order of the sets and profiles follows from them
+	const int A = (S==2) ? M : S, B = (S==2) ? S : M;
+	const unsigned int nA = numLines[A], nB = numLines[B], nF = numLines[F], nx = numLines[0], ny = numLines[1], nz = numLines[2];
+	const unsigned int TX = 8;   // lines along x at a time, which the UPML coefficients of the operator are contiguous along
+	const unsigned int numThreads = AvailableThreads();
+	const unsigned int nc = std::max(1u, std::min(chunks, nA));
+	struct Range {unsigned int a0, a1, chunk;};
+	std::vector<Range> ranges;
+	const unsigned int step = std::max((A==0) ? TX : 1u, nA/(4*numThreads));
+	for (unsigned int c=0; c<nc; ++c)
+	{
+		const unsigned int end = (unsigned int)((size_t)nA*(c+1)/nc);
+		for (unsigned int a=(unsigned int)((size_t)nA*c/nc); a<end; a+=step)
+			ranges.push_back(Range{a, std::min(end, a+step), c});
+	}
+
+	const size_t lineWords = (size_t)3*DIRECT_WORDS*nz;
+	struct Scratch
+	{
+		std::vector<uint32_t> keys, before, diff;   // the keys of a block, after those of the last line of the block before
+		std::vector<float> co;
+		std::vector< std::vector<KeyPart::Raw> > raw[3];   // per line of a block
+		size_t count[6] = {0, 0, 0, 0, 0, 0};
+		bool valid = true;
+	};
+	std::vector<Scratch> scratch(numThreads);
+	std::vector<uint8_t> zeroVolt(m_SkipInert ? (size_t)nx*ny*nz : 0, 0);
+
+	for (int f=0; f<2; ++f)
+	{
+		std::vector< std::array<KeyPart, 3> > parts(ranges.size());
+		ParallelForEach(ranges.size(), numThreads, [&](unsigned int t, size_t r) {
+			Scratch& s = scratch[t];
+			const unsigned int blockA = (A==0) ? TX : 1;
+			s.keys.resize((TX+1)*lineWords);
+			s.before.resize((F==1) ? TX*lineWords : 0);
+			s.diff.resize(nz);
+			for (int n=0; n<3; ++n)
+				s.raw[n].resize((size_t)blockA*nB);
+			for (unsigned int a0=ranges[r].a0; a0<ranges[r].a1; a0+=blockA)
+			{
+				const unsigned int a1 = std::min(ranges[r].a1, a0+blockA);
+				for (int n=0; n<3; ++n)
+					for (std::vector<KeyPart::Raw>& l : s.raw[n])
+						l.clear();
+				// the nodes of the block, x and y in the order of the loops, z inside
+				const unsigned int xa = (A==0) ? a0 : 0, xb = (A==0) ? a1 : nx;
+				const unsigned int ya = (A==1) ? a0 : 0, yb = (A==1) ? a1 : ny;
+				uint32_t* cur = s.keys.data() + lineWords;
+				for (unsigned int y=ya; y<yb; ++y)
+					for (unsigned int x0=xa; x0<xb; x0+=TX)
+					{
+						const unsigned int x1 = std::min(xb, x0+TX);
+						s.valid = LineKeys(f, x0, x1, y, cur, zeroVolt, s.co, s.count, false) && s.valid;
+						for (unsigned int x=x0; x<x1; ++x)
+							for (int n=0; n<3; ++n)
+							{
+								const uint32_t* k = cur + (x-x0)*lineWords + (size_t)n*DIRECT_WORDS*nz;
+								KeyPart& P = parts[r][n];
+								if (F==2)
+								{
+									std::vector<KeyPart::Raw>& raw = s.raw[n][(A==0) ? (size_t)(x-a0)*nB + y : x];
+									KeyChanges(k+1, k, nz-1, nz, s.diff.data()+1);
+									s.diff[0] = 1;
+									for (uint32_t z=0; z<nz; ++z)
+										if (s.diff[z]!=0)
+										{
+											if (!raw.empty() && (raw.back().stop==KeyPart::NONE))
+												raw.back().stop = z;
+											if (k[DIRECT_CLASS*nz + z]!=DIRECT_SKIP)
+												raw.push_back(KeyPart::Raw{z, KeyPart::NONE, P.KeyId(k+z, nz)});
+										}
+									continue;
+								}
+								// along x or y: the lines of all z at once, against the nodes before
+								const uint32_t pos = (F==0) ? x : y;
+								if (pos==0)
+									std::fill(s.diff.begin(), s.diff.end(), 1u);
+								else if (KeyChanges(k, (F==0) ? k-lineWords : s.before.data() + (k-cur), nz, nz, s.diff.data())==0)
+									continue;
+								std::vector<KeyPart::Raw>* raw = &s.raw[n][(F==0) ? 0 : (size_t)(x-a0)*nB];
+								for (uint32_t z=0; z<nz; ++z)
+									if (s.diff[z]!=0)
+									{
+										if (!raw[z].empty() && (raw[z].back().stop==KeyPart::NONE))
+											raw[z].back().stop = pos;
+										if (k[DIRECT_CLASS*nz + z]!=DIRECT_SKIP)
+											raw[z].push_back(KeyPart::Raw{pos, KeyPart::NONE, P.KeyId(k+z, nz)});
+									}
+							}
+						if (F==0)
+							std::memcpy(s.keys.data(), cur + (x1-x0-1)*lineWords, lineWords*sizeof(uint32_t));
+						if (F==1)
+							std::memcpy(s.before.data(), cur, (x1-x0)*lineWords*sizeof(uint32_t));
+					}
+				for (int n=0; n<3; ++n)
+					for (size_t l=0; l<(size_t)(a1-a0)*nB; ++l)
+					{
+						std::vector<KeyPart::Raw>& raw = s.raw[n][l];
+						if (!raw.empty() && (raw.back().stop==KeyPart::NONE))
+							raw.back().stop = nF;
+						parts[r][n].FinishLine(raw, (l>0) && (raw==s.raw[n][l-1]));
+					}
+			}
+		});
+		for (const Scratch& s : scratch)
+			if (!s.valid)
+				return false;
+
+		ParallelFor(3, std::min(3u, numThreads), [&](unsigned int, size_t n0, size_t n1) {
+			for (size_t n=n0; n<n1; ++n)
+			{
+				CellModel_Component& c = m_Comp[f][n];
+				c.runs.clear();
+				c.sets.clear();
+				c.poles.clear();
+				for (int q=0; q<5; ++q)
+					c.profile[q].clear();
+				// the profiles sorted within a chunk, the sets in the order of the lines, as MergeParts()
+				std::map<std::vector<float>, uint32_t> profileIndex;
+				std::map<KeyPart::Key, uint32_t> keyIndex;
+				std::unordered_map<uint32_t, uint32_t> profileSet;   // by the offset
+				std::vector< std::vector<uint32_t> > remap(ranges.size());
+				for (size_t r0=0; r0<ranges.size(); )
+				{
+					size_t r1 = r0;
+					std::set<std::vector<float> > sorted;
+					for (; (r1<ranges.size()) && (ranges[r1].chunk==ranges[r0].chunk); ++r1)
+						for (const auto& p : parts[r1][n].profiles)
+							sorted.insert(p.first);
+					for (const std::vector<float>& p : sorted)
+						if (profileIndex.count(p)==0)
+						{
+							const size_t len = p.size()/5;
+							if (c.profile[0].size()+len > 0xffffffffu)
+								throw std::length_error("CellModel: more than 2^32 cells of UPML profiles in a component");
+							profileIndex.emplace(p, (uint32_t)c.profile[0].size());
+							for (int q=0; q<5; ++q)
+								c.profile[q].insert(c.profile[q].end(), p.begin()+q*len, p.begin()+(q+1)*len);
+						}
+					for (; r0<r1; ++r0)
+					{
+						const KeyPart& P = parts[r0][n];
+						remap[r0].reserve(P.sets.size());
+						for (const KeyPart::Set& s : P.sets)
+						{
+							const uint32_t next = (uint32_t)c.sets.size();
+							if (s.profile==NULL)
+							{
+								auto it = keyIndex.emplace(P.keys[s.key], next);
+								if (it.second)
+									c.sets.push_back(P.keySets[s.key]);
+								remap[r0].push_back(it.first->second);
+								continue;
+							}
+							const uint32_t offset = profileIndex.at(*s.profile);
+							auto it = profileSet.emplace(offset, next);
+							if (it.second)
+							{
+								CellModel_Set set = CellModel_Set();
+								set.cls = CellModel_Set::UPML_PROFILE;
+								set.m = 1;   // the kernel's a is then the slow factor, the profile has m
+								set.offset = offset;
+								c.sets.push_back(set);
+							}
+							remap[r0].push_back(it.first->second);
+						}
+					}
+				}
+
+				// the runs and their state in line order: split, then mid
+				const size_t lines = (size_t)numLines[S]*numLines[M];
+				std::vector<uint64_t> state(lines);
+				c.first.assign(lines+1, 0);
+				auto lineOf = [&](size_t a, size_t b) {return (A==S) ? a*nB + b : b*nA + a;};
+				for (size_t r=0; r<ranges.size(); ++r)
+					for (unsigned int a=ranges[r].a0; a<ranges[r].a1; ++a)
+						for (unsigned int b=0; b<nB; ++b)
+						{
+							const size_t l = (size_t)(a-ranges[r].a0)*nB + b;
+							c.first[lineOf(a, b)] = parts[r][n].lineRuns[l];
+							state[lineOf(a, b)] = parts[r][n].lineState[l];
+						}
+				uint64_t runs = 0, states = 0;
+				for (size_t l=0; l<lines; ++l)
+				{
+					const uint64_t cr = c.first[l], cs = state[l];
+					c.first[l] = runs;
+					state[l] = states;
+					runs += cr;
+					states += cs;
+				}
+				c.first[lines] = runs;
+				c.state = states;
+				c.runs.resize(runs);
+				ParallelForEach(ranges.size(), std::max(1u, numThreads/3), [&](unsigned int, size_t r) {
+					const KeyPart& P = parts[r][n];
+					const CellModel_Run* from = P.runs.data();
+					size_t l = 0;
+					for (unsigned int a=ranges[r].a0; a<ranges[r].a1; ++a)
+						for (unsigned int b=0; b<nB; ++b, ++l)
+						{
+							CellModel_Run* to = c.runs.data() + c.first[lineOf(a, b)];
+							uint64_t u = state[lineOf(a, b)];
+							for (uint32_t i=0; i<P.lineRuns[l]; ++i, ++from, ++to)
+							{
+								*to = *from;
+								to->set = remap[r][from->set];
+								const CellModel_Set::Class cls = c.sets[to->set].cls;
+								if ((cls==CellModel_Set::UPML) || (cls==CellModel_Set::UPML_PROFILE))
+								{
+									to->u = u;
+									u += to->stop - to->start;
+								}
+							}
+						}
+				});
+			}
+		});
+	}
+	for (const Scratch& s : scratch)
+		for (int k=0; k<6; ++k)
+			count[k] += s.count[k];
+	return true;
+}
+
 void CellModel::Build(int F, int S, int M)
 {
 	m_F = F;
 	m_S = S;
 	m_M = M;
-	size_t counts[2][3][6] = {};
+	size_t count[6] = {0, 0, 0, 0, 0, 0};
 	// two chunks per component: on 16 threads nearly the gain of three (inhomogeneous L 1.75 s, 1.70 s, one
 	// 2.2 s), for less memory: what the chunks free stays in the allocator's thread arenas (three ~1 byte per cell)
 	const unsigned int chunks = std::min(2u, std::max(1u, AvailableThreads()/6));
-	// the lines are walked in the order of the operator's circuit values in memory, z fastest, else every
-	// line along a slow axis misses the cache; MergeParts() puts their runs in line order
-	const int A = (S==2) ? M : S, B = (S==2) ? S : M;
-	// a thread per component, its lines in chunks on threads of their own, each chunk with its own sets
-	ParallelFor(6, 6, [&](unsigned int, size_t c0, size_t c1) {
-		for (size_t c=c0; c<c1; ++c)
-		{
-			const int f = (int)c/3, n = (int)c%3;
-			const size_t numLinesSM = (size_t)numLines[S]*numLines[M];
-			LineRuns where;
-			where.chunk.assign(numLinesSM, 0);
-			where.first.assign(numLinesSM, 0);
-			where.count.assign(numLinesSM, 0);
-			const unsigned int nc = std::max(1u, std::min(chunks, numLines[A]));
-			std::vector<BuildPart> parts(nc);
-			std::vector<unsigned int> a0(nc+1);
-			for (unsigned int k=0; k<=nc; ++k)
-				a0[k] = (unsigned int)((size_t)numLines[A]*k/nc);
-			ParallelFor(nc, nc, [&](unsigned int, size_t k0, size_t k1) {
-				for (size_t k=k0; k<k1; ++k)
-					BuildLines(f, n, A, B, (uint32_t)k, a0[k], a0[k+1], parts[k], where);
-			});
-			MergeParts(f, n, parts, where, counts[f][n]);
-		}
-	});
+	if (!BuildFromKeys(chunks, count))
+	{
+		std::fill(count, count+6, (size_t)0);
+		size_t counts[2][3][6] = {};
+		// the lines are walked in the order of the operator's circuit values in memory, z fastest, else every
+		// line along a slow axis misses the cache; MergeParts() puts their runs in line order
+		const int A = (S==2) ? M : S, B = (S==2) ? S : M;
+		// a thread per component, its lines in chunks on threads of their own, each chunk with its own sets
+		ParallelFor(6, 6, [&](unsigned int, size_t c0, size_t c1) {
+			for (size_t c=c0; c<c1; ++c)
+			{
+				const int f = (int)c/3, n = (int)c%3;
+				const size_t numLinesSM = (size_t)numLines[S]*numLines[M];
+				LineRuns where;
+				where.chunk.assign(numLinesSM, 0);
+				where.first.assign(numLinesSM, 0);
+				where.count.assign(numLinesSM, 0);
+				const unsigned int nc = std::max(1u, std::min(chunks, numLines[A]));
+				std::vector<BuildPart> parts(nc);
+				std::vector<unsigned int> a0(nc+1);
+				for (unsigned int k=0; k<=nc; ++k)
+					a0[k] = (unsigned int)((size_t)numLines[A]*k/nc);
+				ParallelFor(nc, nc, [&](unsigned int, size_t k0, size_t k1) {
+					for (size_t k=k0; k<k1; ++k)
+						BuildLines(f, n, A, B, (uint32_t)k, a0[k], a0[k+1], parts[k], where);
+				});
+				MergeParts(f, n, parts, where, counts[f][n]);
+			}
+		});
 
-	size_t count[6] = {0, 0, 0, 0, 0, 0};
-	for (int f=0; f<2; ++f)
-		for (int n=0; n<3; ++n)
-			for (int c=0; c<6; ++c)
-				count[c] += counts[f][n][c];
+		for (int f=0; f<2; ++f)
+			for (int n=0; n<3; ++n)
+				for (int c=0; c<6; ++c)
+					count[c] += counts[f][n][c];
+	}
 
 	if (g_settings.GetVerboseLevel()>0)
 	{
@@ -949,12 +1369,10 @@ void CellModel::Build(int F, int S, int M)
 	}
 }
 
-std::string CellModel::NoDirectBuild(bool graded) const
+std::string CellModel::NoDirectKeys() const
 {
 	if (Op->GetMeshType()!=CARTESIAN)
 		return "not a Cartesian mesh";
-	if (Op->GetDebugFlags()!=Operator::None)
-		return "operator debugging";
 	for (size_t n=0; n<Op->GetNumberOfExtentions(); ++n)
 		if (dynamic_cast<const Operator_Ext_Dispersive*>(Op->GetExtension(n)))
 			return "a dispersive material";
@@ -964,6 +1382,16 @@ std::string CellModel::NoDirectBuild(bool graded) const
 		for (const ArrayLib::ArrayNIJK<FDTD_FLOAT>* a : {&u->vv, &u->vvfo, &u->vvfn, &u->ii, &u->iifo, &u->iifn})
 			if (a->layout()!="NIJK")
 				return "the memory layout of the UPML";
+	return "";
+}
+
+std::string CellModel::NoDirectBuild(bool graded) const
+{
+	if ((Op->GetMeshType()==CARTESIAN) && (Op->GetDebugFlags()!=Operator::None))
+		return "operator debugging";
+	const std::string why = NoDirectKeys();
+	if (!why.empty())
+		return why;
 	for (int a=0; a<3 && !graded; ++a)
 	{
 		const double d = Op->GetDiscLine(a, 1) - Op->GetDiscLine(a, 0);
@@ -1014,25 +1442,42 @@ CellModel_Set CellModel::DirectSet(const uint32_t* key, size_t stride)
 bool CellModel::GetDirectKeys(int f, unsigned int x0, unsigned int x1, unsigned int y, uint32_t* keys,
                               std::vector<uint8_t>& zeroVolt, std::vector<float>& scratch, size_t count[6]) const
 {
+	return LineKeys(f, x0, x1, y, keys, zeroVolt, scratch, count, false);
+}
+
+bool CellModel::LineKeys(int f, unsigned int x0, unsigned int x1, unsigned int y, uint32_t* keys,
+                         std::vector<uint8_t>& zeroVolt, std::vector<float>& scratch, size_t count[6], bool all) const
+{
 	const size_t nz = numLines[2], sy = nz, sx = nz*numLines[1];
-	const unsigned int last = (f==0) ? 0 : 1;   // the currents are updated on [0, numLines-1) per axis
+	const unsigned int last = ((f==0) || all) ? 0 : 1;   // the currents are updated on [0, numLines-1) per axis
+	const bool skipInert = m_SkipInert && !all;
 	const unsigned int nx = x1-x0;
 	const unsigned int xe = (y+last<numLines[1]) ? std::min(x1, numLines[0]-last) : x0;
 	const size_t ze = nz-last;
 	bool valid = true;
 
-	// the coefficients of all lines, x inside z: the order of the UPML nodes in Coeffs_EC
+	// the coefficients of all lines
 	scratch.resize(6*nx*nz);
 	float* co = scratch.data();   // [x-x0][n][self, curl][z]
-	unsigned int pos[3];
-	pos[1] = y;
-	for (pos[2]=0; pos[2]<ze; ++pos[2])
+	const Coeffs_EC* ec = dynamic_cast<const Coeffs_EC*>(Op->GetCoeffs());
+	if (ec)
+	{
+		const EC_Lines lines = Operator_Ext_UPML::GetECLines(Op);
+		for (unsigned int x=x0; x<xe; ++x)
+			ec->GetLine(lines, f, x, y, (unsigned int)ze, nz, co + (size_t)(x-x0)*6*nz);
+	}
+	else
+	{
+		unsigned int pos[3];
+		pos[1] = y;
 		for (pos[0]=x0; pos[0]<xe; ++pos[0])
 			for (int n=0; n<3; ++n)
-			{
-				float* c = co + ((pos[0]-x0)*6 + 2*n)*nz + pos[2];
-				Op->GetCoeffPair(f, n, pos, c[0], c[nz]);
-			}
+				for (pos[2]=0; pos[2]<ze; ++pos[2])
+				{
+					float* c = co + ((pos[0]-x0)*6 + 2*n)*nz + pos[2];
+					Op->GetCoeffPair(f, n, pos, c[0], c[nz]);
+				}
+	}
 
 	for (unsigned int x=x0; x<x1; ++x)
 		for (int n=0; n<3; ++n)
@@ -1090,13 +1535,13 @@ bool CellModel::GetDirectKeys(int f, unsigned int x0, unsigned int x1, unsigned 
 			valid = valid && (nan==0);
 
 			const size_t line = x*sx + y*sy;
-			if (m_SkipInert && (f==0) && (x>0) && (x+1<numLines[0]) && (y>0) && (y+1<numLines[1]))
+			if (skipInert && (f==0) && (x>0) && (x+1<numLines[0]) && (y>0) && (y+1<numLines[1]))
 			{
 				for (size_t z=1; z+1<nz; ++z)
 					if ((cls[z]==CellModel_Set::ZERO) && (m_ExcitedVolt.empty() || (m_ExcitedVolt.count(3*(line+z) + n)==0)))
 						zeroVolt[line+z] |= (uint8_t)(1u<<n);
 			}
-			if (m_SkipInert && (f==1))
+			if (skipInert && (f==1))
 			{
 				// as IsInertCurr()
 				const size_t step[3] = {sx, sy, 1};

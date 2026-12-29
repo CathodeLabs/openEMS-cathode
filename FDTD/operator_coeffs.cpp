@@ -24,6 +24,7 @@
 
 #include "operator_coeffs.h"
 #include "operator.h"
+#include "ec_table.h"
 #include "tools/global.h"
 
 using std::cout;
@@ -101,7 +102,7 @@ void Coeffs_EC::ShowStat(std::ostream& ostr) const
 {
 	size_t box = 0;
 	for (const Box& b : m_Boxes)
-		box += b.values.size()/12;
+		box += (size_t)b.lines[0]*b.lines[1]*b.lines[2];
 	ostr << "Coefficients\t\t: computed from the circuit values; stored for " << box << " nodes in boxes (UPML), " << m_MapValues.size() << " in a map" << endl;
 }
 
@@ -165,34 +166,23 @@ void Coeffs_EC::ReserveBox(const unsigned int start[3], const unsigned int lines
 	}
 	if (nodes==0)
 		return;
-	b.values.resize(12*nodes);
+	b.values = NewZeroedFloats(12*nodes);
 	m_Boxes.push_back(std::move(b));
 }
 
-const float* Coeffs_EC::Own(size_t i, unsigned int x, unsigned int y, unsigned int z) const
+Coeffs_EC::OwnRef Coeffs_EC::Own(size_t i, unsigned int x, unsigned int y, unsigned int z) const
 {
 	const unsigned int box = m_Flags[i]>>BOX_SHIFT;
 	if (box==0)
-		return m_MapValues[m_MapIndex.at(i)].data();
+		return OwnRef{const_cast<float*>(m_MapValues[m_MapIndex.at(i)].data()), 1};
 	const Box& b = m_Boxes[box-1];
-	const size_t l = (x-b.start[0]) + (size_t)b.lines[0]*((y-b.start[1]) + (size_t)b.lines[1]*(z-b.start[2]));
-	return &b.values[12*l];
+	return OwnRef{&b.values[b.First(x, y, z)], b.lines[2]};
 }
 
-float* Coeffs_EC::Own(size_t i, unsigned int x, unsigned int y, unsigned int z)
-{
-	const unsigned int box = m_Flags[i]>>BOX_SHIFT;
-	if (box==0)
-		return m_MapValues[m_MapIndex.at(i)].data();
-	Box& b = m_Boxes[box-1];
-	const size_t l = (x-b.start[0]) + (size_t)b.lines[0]*((y-b.start[1]) + (size_t)b.lines[1]*(z-b.start[2]));
-	return &b.values[12*l];
-}
-
-float* Coeffs_EC::MakeOwn(size_t i, unsigned int x, unsigned int y, unsigned int z)
+Coeffs_EC::OwnRef Coeffs_EC::MakeOwn(size_t i, unsigned int x, unsigned int y, unsigned int z)
 {
 	const uint16_t oldFlags = m_Flags[i];
-	float* own = NULL;
+	OwnRef own = {NULL, 1};
 	uint16_t newFlags = OWN;
 	for (size_t n=0; n<m_Boxes.size(); ++n)
 	{
@@ -203,17 +193,16 @@ float* Coeffs_EC::MakeOwn(size_t i, unsigned int x, unsigned int y, unsigned int
 		if ((dx<b.lines[0]) && (dy<b.lines[1]) && (dz<b.lines[2]))
 		{
 			newFlags = OWN | (uint16_t)((n+1)<<BOX_SHIFT);
-			const size_t l = dx + (size_t)b.lines[0]*(dy + (size_t)b.lines[1]*dz);
-			own = &b.values[12*l];
+			own = OwnRef{&b.values[b.First(x, y, z)], b.lines[2]};
 			break;
 		}
 	}
-	if (own==NULL)
+	if (own.first==NULL)
 	{
 		// the map is not locked: a single thread only (the class doc)
 		m_MapIndex[i] = m_MapValues.size();
 		m_MapValues.emplace_back();
-		own = m_MapValues.back().data();
+		own.first = m_MapValues.back().data();
 	}
 	const unsigned int pos[3] = {x, y, z};
 	for (unsigned int n=0; n<3; ++n)
@@ -248,16 +237,7 @@ void Coeffs_EC::GetPair(int f, unsigned int n, unsigned int x, unsigned int y, u
 	const int k = 4*n + 2*f;
 	if (flags & OWN)
 	{
-		const unsigned int box = flags>>BOX_SHIFT;
-		const float* own;
-		if (box!=0)
-		{
-			const Box& b = m_Boxes[box-1];
-			const size_t l = (x-b.start[0]) + (size_t)b.lines[0]*((y-b.start[1]) + (size_t)b.lines[1]*(z-b.start[2]));
-			own = &b.values[12*l];
-		}
-		else
-			own = m_MapValues[m_MapIndex.at(i)].data();
+		const OwnRef own = Own(i, x, y, z);
 		self = own[k];
 		curl = own[k+1];
 		return;
@@ -287,22 +267,101 @@ void Coeffs_EC::GetPair(int f, unsigned int n, unsigned int x, unsigned int y, u
 		curl = 0;
 }
 
+namespace
+{
+//! Operator::GetECPair() and Coeffs_FromEC_Fast() of \a count nodes of one material (\a v0, \a v1), in the same order of operations: \a area times \a areaZ[z] over \a delta or \a deltaZ[z]
+template <bool DELTA_Z, bool LOSSY>
+void LineFromEC(double v0, double v1, double area, const double* __restrict areaZ, double delta, const double* __restrict deltaZ, double dT,
+                size_t count, float* __restrict self, float* __restrict curl)
+{
+	for (size_t z=0; z<count; ++z)
+	{
+		const double A = DELTA_Z ? area : area*areaZ[z];
+		const double d = DELTA_Z ? deltaZ[z] : delta;
+		const double C = (d==0) ? 0.0 : (double)(float)(v0*A/d);
+		if (LOSSY)
+		{
+			const double G = (d==0) ? 0.0 : (double)(float)(v1*A/d);
+			const double half = dT*G/2.0/C;
+			const double denom = 1.0 + half;
+			const float s = (float)((1.0 - half)/denom), c = (float)((dT/C)/denom);
+			self[z] = (C>0) ? s : 0.0f;
+			curl[z] = (C>0) ? c : 0.0f;
+		}
+		else
+		{
+			const float c = (float)(dT/C);
+			self[z] = (C>0) ? 1.0f : 0.0f;
+			curl[z] = (C>0) ? c : 0.0f;
+		}
+	}
+}
+}
+
+void Coeffs_EC::GetLine(const EC_Lines& ec, int f, unsigned int x, unsigned int y, unsigned int count, size_t stride, float* out) const
+{
+	const size_t i = Index(x, y, 0);
+	const uint16_t* flags = m_Flags.data() + i;
+	const bool table = (ec.table!=NULL) && (x>=ec.zeroLines);
+	for (unsigned int z=0; z<count; )
+	{
+		const uint16_t fl = flags[z];
+		unsigned int z1 = z+1;
+		if ((fl & OWN) && ((fl>>BOX_SHIFT)!=0))
+		{
+			while ((z1<count) && (flags[z1]==fl))
+				++z1;
+			const OwnRef own = Own(i+z, x, y, z);
+			for (int n=0; n<3; ++n)
+				for (int c=0; c<2; ++c)
+					std::memcpy(out + (2*n+c)*stride + z, &own[4*n + 2*f + c], (z1-z)*sizeof(float));
+			z = z1;
+			continue;
+		}
+		const EC_Table::Entry* e = (table && (fl==0)) ? &(*ec.table)[ec.index[i+z]] : NULL;
+		if (e && (e->abs_mask==0))
+		{
+			while ((z1<count) && (flags[z1]==0) && (ec.index[i+z1]==ec.index[i+z]))
+				++z1;
+			const double* const* L = ec.length[f];     // the edges
+			const double* const* W = ec.length[1-f];   // across them
+			for (int n=0; n<3; ++n)
+			{
+				float *self = out + 2*n*stride + z, *curl = self + stride;
+				const double v0 = e->v[4*n + 2*f], v1 = e->v[4*n + 2*f + 1];
+				const size_t len = z1-z;
+				if (n==2)
+				{
+					const double area = W[0][x]*W[1][y];
+					if (v1==0)
+						LineFromEC<true, false>(v0, v1, area, NULL, 0, L[2]+z, m_dT, len, self, curl);
+					else
+						LineFromEC<true, true>(v0, v1, area, NULL, 0, L[2]+z, m_dT, len, self, curl);
+				}
+				else
+				{
+					const double area = (n==0) ? W[1][y] : W[0][x], delta = (n==0) ? L[0][x] : L[1][y];
+					if (v1==0)
+						LineFromEC<false, false>(v0, v1, area, W[2]+z, delta, NULL, m_dT, len, self, curl);
+					else
+						LineFromEC<false, true>(v0, v1, area, W[2]+z, delta, NULL, m_dT, len, self, curl);
+				}
+			}
+			z = z1;
+			continue;
+		}
+		for (int n=0; n<3; ++n)
+			GetPair(f, n, x, y, z, out[2*n*stride + z], out[(2*n+1)*stride + z]);
+		++z;
+	}
+}
+
 void Coeffs_EC::Set(int k, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT value)
 {
 	const size_t i = Index(x, y, z);
 	const uint16_t f = m_Flags[i];
 	if (f & OWN)
-	{
-		const unsigned int box = f>>BOX_SHIFT;
-		if (box!=0)
-		{
-			Box& b = m_Boxes[box-1];
-			const size_t l = (x-b.start[0]) + (size_t)b.lines[0]*((y-b.start[1]) + (size_t)b.lines[1]*(z-b.start[2]));
-			b.values[12*l + k] = value;
-		}
-		else
-			m_MapValues[m_MapIndex.at(i)][k] = value;
-	}
+		Own(i, x, y, z)[k] = value;
 	else if (value==0)
 		m_Flags[i] = f | (1u<<k);
 	else
@@ -314,7 +373,7 @@ void Coeffs_EC::Reset(int n, unsigned int x, unsigned int y, unsigned int z)
 	const size_t i = Index(x, y, z);
 	if (m_Flags[i] & OWN)
 	{
-		float* own = Own(i, x, y, z);
+		const OwnRef own = Own(i, x, y, z);
 		for (int f=0; f<2; ++f)
 			ComputePair(f, n, x, y, z, own[4*n+2*f], own[4*n+2*f+1]);
 	}

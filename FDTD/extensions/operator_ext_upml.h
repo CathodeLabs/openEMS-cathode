@@ -100,6 +100,14 @@ protected:
 
 	void DeleteOp();
 
+	//! The circuit values of \a op as tables along its lines, for Coeffs_EC::GetLine(); without a table (EC_Lines::table NULL) every node goes through GetPair()
+	static EC_Lines GetECLines(const Operator* op);
+
+	//! Free the coefficients, once an engine has them
+	void FreeCoeffs();
+	ZeroedFloats m_CoeffMem;   //!< of the six arrays below
+	mutable bool m_Fused = false;   //!< a cell model updates the cells (CellModel::Analyse()): no engine extension, which would only allocate its fluxes to be dropped
+
 	virtual FDTD_FLOAT& GetVV  (int ny, unsigned int pos[3]) {return vv  (ny, pos[0], pos[1], pos[2]);}
 	virtual FDTD_FLOAT& GetVVFO(int ny, unsigned int pos[3]) {return vvfo(ny, pos[0], pos[1], pos[2]);}
 	virtual FDTD_FLOAT& GetVVFN(int ny, unsigned int pos[3]) {return vvfn(ny, pos[0], pos[1], pos[2]);}

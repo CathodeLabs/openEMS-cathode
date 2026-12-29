@@ -255,6 +255,32 @@ bool Operator_Ext_UPML::Create_UPML(Operator* op, const int ui_BC[6], const unsi
 
 void Operator_Ext_UPML::DeleteOp()
 {
+	FreeCoeffs();
+}
+
+void Operator_Ext_UPML::FreeCoeffs()
+{
+	for (ArrayLib::ArrayNIJK<FDTD_FLOAT>* a : {&vv, &vvfo, &vvfn, &ii, &iifo, &iifn})
+		a->Reset();
+	m_CoeffMem.reset();
+}
+
+EC_Lines Operator_Ext_UPML::GetECLines(const Operator* op)
+{
+	EC_Lines ec = EC_Lines();
+	if (!op->m_TableGeometry || (op->m_ECTable==NULL))
+		return ec;
+	for (int d=0; d<2; ++d)
+		for (int n=0; n<3; ++n)
+		{
+			if (op->m_EdgeLengthTable[d][n].size()<op->GetNumberOfLines(n, true))
+				return ec;
+			ec.length[d][n] = op->m_EdgeLengthTable[d][n].data();
+		}
+	ec.index = op->m_ECIndex.data();
+	ec.zeroLines = op->m_ECZeroLines;
+	ec.table = op->m_ECTable;
+	return ec;
 }
 
 
@@ -360,12 +386,15 @@ bool Operator_Ext_UPML::BuildExtension()
 	if (m_Op==NULL)
 		return false;
 
-	vv.Init("vv", m_numLines);
-	vvfo.Init("vvfo", m_numLines);
-	vvfn.Init("vvfn", m_numLines);
-	ii.Init("ii", m_numLines);
-	iifo.Init("iifo", m_numLines);
-	iifn.Init("iifn", m_numLines);
+	// zero, from pages first touched by the threads that fill them below
+	FreeCoeffs();
+	m_Fused = false;
+	const size_t size = (size_t)3*m_numLines[0]*m_numLines[1]*m_numLines[2];
+	m_CoeffMem = NewZeroedFloats(6*size);
+	ArrayLib::ArrayNIJK<FDTD_FLOAT>* const arrays[6] = {&vv, &vvfo, &vvfn, &ii, &iifo, &iifn};
+	const char* const names[6] = {"vv", "vvfo", "vvfn", "ii", "iifo", "iifn"};
+	for (int n=0; n<6; ++n)
+		arrays[n]->InitView(names[n], {m_numLines[0], m_numLines[1], m_numLines[2]}, m_CoeffMem.get() + n*size);
 
 	const double dT = m_Op->GetTimestep();
 	// the main coefficients of the box are rewritten below
@@ -513,6 +542,8 @@ bool Operator_Ext_UPML::BuildExtension()
 
 Engine_Extension* Operator_Ext_UPML::CreateEngineExtention()
 {
+	if (m_Fused)
+		return NULL;
 	Engine_Ext_UPML* eng_ext = new Engine_Ext_UPML(this);
 	return eng_ext;
 }

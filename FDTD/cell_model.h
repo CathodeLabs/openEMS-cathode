@@ -163,6 +163,8 @@ public:
 	  \a graded: accept meshes with a varying line spacing too.
 	  */
 	std::string NoDirectBuild(bool graded) const;
+	//! NoDirectBuild() of the operator itself, whatever its mesh spacing and debugging: whether the keys hold all of its cells
+	std::string NoDirectKeys() const;
 	//! The keys of the lines along z at x0 <= x < x1 and \a y of field \a f, the values Build() makes its runs of
 	/*!
 	  \a keys: [x-x0][n][DirectWord][z]. \a zeroVolt has a byte per node, zero at first:
@@ -300,6 +302,15 @@ protected:
 	void BuildLines(int f, int n, int A, int B, uint32_t chunk, unsigned int a0, unsigned int a1, BuildPart& P, LineRuns& where) const;
 	//! Build(): the parts of component (\a f, \a n) into m_Comp[f][n]: sets and profiles in chunk order, the runs in line order, the state; adds the cell counts to \a count
 	void MergeParts(int f, int n, std::vector<BuildPart>& parts, const LineRuns& where, size_t count[6]);
+
+	//! Build() from the keys of whole lines (GetDirectKeys()): the same runs, sets, profiles and state in the same order
+	/*!
+	  \return false, with m_Comp to be built by BuildLines(), where the keys do not have it all (NoDirectBuild()) or a coefficient is not a number
+	  */
+	bool BuildFromKeys(unsigned int chunks, size_t count[6]);
+	//! GetDirectKeys(); with \a all the keys of every node: the last lines of the currents too, and no inert currents (\a zeroVolt unused)
+	bool LineKeys(int f, unsigned int x0, unsigned int x1, unsigned int y, uint32_t* keys,
+	              std::vector<uint8_t>& zeroVolt, std::vector<float>& scratch, size_t count[6], bool all) const;
 
 	//! [field: 0 volt, 1 curr][component][axis] the factor of each line, g = product over the axes
 	std::vector<double> m_G[2][3][3];

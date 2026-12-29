@@ -107,6 +107,18 @@ void Engine::InitWithFields(FDTD_FLOAT* volt, FDTD_FLOAT* curr)
 	numTS = 0;
 	volt_ptr = new ArrayLib::ArrayNIJK<FDTD_FLOAT>();
 	curr_ptr = new ArrayLib::ArrayNIJK<FDTD_FLOAT>();
+	// zero, on pages the threads of the update touch first
+	const size_t size = (size_t)3*numLines[0]*numLines[1]*numLines[2];
+	if (volt==NULL)
+	{
+		m_VoltMem = NewZeroedFloats(size);
+		volt = m_VoltMem.get();
+	}
+	if (curr==NULL)
+	{
+		m_CurrMem = NewZeroedFloats(size);
+		curr = m_CurrMem.get();
+	}
 	volt_ptr->InitView("volt", {numLines[0], numLines[1], numLines[2]}, volt, GetFieldLayout());
 	curr_ptr->InitView("curr", {numLines[0], numLines[1], numLines[2]}, curr, GetFieldLayout());
 
@@ -163,6 +175,8 @@ void Engine::Reset()
 	volt_ptr = NULL;
 	delete curr_ptr;
 	curr_ptr = NULL;
+	m_VoltMem.reset();
+	m_CurrMem.reset();
 
 	ClearExtensions();
 }

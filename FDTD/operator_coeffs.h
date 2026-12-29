@@ -20,6 +20,9 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <new>
 #include <ostream>
 #include <unordered_map>
 #include <vector>
@@ -32,6 +35,27 @@
 #include "tools/arraylib/array_ijk.h"
 
 class Operator;
+class EC_Table;
+
+//! \a count floats of 0, on pages the system provides as they are first touched: the threads that fill them do that, not the one that allocates
+struct ZeroedFloats_Free {void operator()(float* p) const {std::free(p);}};
+typedef std::unique_ptr<float[], ZeroedFloats_Free> ZeroedFloats;
+inline ZeroedFloats NewZeroedFloats(size_t count)
+{
+	ZeroedFloats p((float*)std::calloc(count ? count : 1, sizeof(float)));
+	if (!p)
+		throw std::bad_alloc();
+	return p;
+}
+
+//! The material table of an operator and the tables of its geometry, for Coeffs_EC::GetLine() (Operator_Ext_UPML::GetECLines())
+struct EC_Lines
+{
+	const EC_Table* table;          //!< or NULL: no table, or a geometry of its own
+	const uint32_t* index;          //!< per node its entry, z + numLines[2]*(y + numLines[1]*x)
+	const double* length[2][3];     //!< the edge length per line: main and dual mesh, direction
+	unsigned int zeroLines;         //!< the x lines below have no circuit values
+};
 
 //! The update coefficients of the operator: vv, vi (voltage update) and ii, iv (current update) per node and direction
 /*!
@@ -151,6 +175,8 @@ public:
 	//! Keep the coefficients of the node as they are, before its circuit values change
 	void Freeze(unsigned int x, unsigned int y, unsigned int z);
 	virtual void GetPair(int f, unsigned int n, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT& self, FDTD_FLOAT& curl) const;
+	//! GetPair() of all three edges at the nodes z < \a count of the line (\a x, \a y) into \a out: [n][self, curl][z], \a stride floats per z line
+	void GetLine(const EC_Lines& ec, int f, unsigned int x, unsigned int y, unsigned int count, size_t stride, float* out) const;
 
 	inline virtual FDTD_FLOAT GetVV(unsigned int n, unsigned int x, unsigned int y, unsigned int z) const {return Get(4*n+VV, x, y, z);}
 	inline virtual FDTD_FLOAT GetVI(unsigned int n, unsigned int x, unsigned int y, unsigned int z) const {return Get(4*n+VI, x, y, z);}
@@ -174,7 +200,11 @@ protected:
 	struct Box
 	{
 		unsigned int start[3], lines[3];
-		std::vector<float> values;   //!< 12 per node
+		ZeroedFloats values;   //!< 12 per node: [x][y][coefficient][z], a line along z of each after the other (the UPML writes, the engines read along z)
+		size_t First(unsigned int x, unsigned int y, unsigned int z) const
+		{
+			return ((size_t)(x-start[0])*lines[1] + (y-start[1]))*12*lines[2] + (z-start[2]);
+		}
 	};
 
 	unsigned int m_Lines[3];
@@ -190,11 +220,17 @@ protected:
 	FDTD_FLOAT Compute(int k, unsigned int x, unsigned int y, unsigned int z) const;
 	//! the pair of field \a f (0: vv, vi; 1: ii, iv) of the edge \a n from the circuit values
 	void ComputePair(int f, unsigned int n, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT& self, FDTD_FLOAT& curl) const;
+	//! the 12 coefficients of a node of its own, \a stride apart
+	struct OwnRef
+	{
+		float* first;
+		size_t stride;
+		float& operator[](int k) const {return first[k*stride];}
+	};
 	//! the coefficients of a node of its own (OWN)
-	const float* Own(size_t i, unsigned int x, unsigned int y, unsigned int z) const;
-	float* Own(size_t i, unsigned int x, unsigned int y, unsigned int z);
+	OwnRef Own(size_t i, unsigned int x, unsigned int y, unsigned int z) const;
 	//! make the node one of its own, with its current coefficients
-	float* MakeOwn(size_t i, unsigned int x, unsigned int y, unsigned int z);
+	OwnRef MakeOwn(size_t i, unsigned int x, unsigned int y, unsigned int z);
 
 	inline FDTD_FLOAT Get(int k, unsigned int x, unsigned int y, unsigned int z) const
 	{
