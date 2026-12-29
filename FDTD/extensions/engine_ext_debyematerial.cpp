@@ -68,10 +68,63 @@ Engine_Ext_DebyeMaterial::~Engine_Ext_DebyeMaterial()
 }
 
 template <typename EngType>
-void Engine_Ext_DebyeMaterial::DoPreVoltageUpdatesImpl(EngType* eng, const Engine_Box* box)
+void Engine_Ext_DebyeMaterial::DoPreVoltageUpdatesImpl(EngType* eng, const Engine_Box* box, int threadID)
 {
-	unsigned int **pos = m_Op_Ext_Deb->m_LM_pos[0];
 	int poles = m_Op_Ext_Deb->m_PoleCount;
+	if (box == NULL && threadID >= 0)
+	{
+		const int nt = (m_NrThreads > 0) ? m_NrThreads : 1;
+		if (threadID >= nt)
+			return;
+		const size_t cnt = m_Op_Ext_Deb->m_LM_Count[0];
+		const size_t i0 = (cnt * (size_t)threadID) / (size_t)nt;
+		const size_t i1 = (cnt * (size_t)(threadID + 1)) / (size_t)nt;
+		const bool direct = (m_VoltBase != nullptr) && !m_VoltOff.empty() && (m_VoltOff[0].size() == cnt);
+		if (direct)
+		{
+			const size_t* __restrict off = m_VoltOff[0].data();
+			for (size_t i=i0; i<i1; ++i)
+			{
+				const size_t idx = off[i];
+				for (int n=0; n<3; ++n)
+				{
+					const FDTD_FLOAT volt = m_VoltBase[n * m_VoltCompStride + idx];
+					FDTD_FLOAT pre = 0.0;
+					for (int o=0; o<poles; ++o)
+					{
+						const FDTD_FLOAT W = m_Op_Ext_Deb->v_relax_ADE[o][n][i]*volt_pole_ADE[o][n][i]
+						                   + m_Op_Ext_Deb->v_drive_ADE[o][n][i]*volt;
+						pre += W - volt_pole_ADE[o][n][i];
+						volt_pole_ADE[o][n][i] = W;
+					}
+					volt_pre_ADE[n][i] = pre;
+				}
+			}
+		}
+		else
+		{
+			unsigned int **pos = m_Op_Ext_Deb->m_LM_pos[0];
+			for (size_t i=i0; i<i1; ++i)
+			{
+				for (int n=0; n<3; ++n)
+				{
+					const FDTD_FLOAT volt = eng->EngType::GetVolt(n,pos[0][i],pos[1][i],pos[2][i]);
+					FDTD_FLOAT pre = 0.0;
+					for (int o=0; o<poles; ++o)
+					{
+						const FDTD_FLOAT W = m_Op_Ext_Deb->v_relax_ADE[o][n][i]*volt_pole_ADE[o][n][i]
+						                   + m_Op_Ext_Deb->v_drive_ADE[o][n][i]*volt;
+						pre += W - volt_pole_ADE[o][n][i];
+						volt_pole_ADE[o][n][i] = W;
+					}
+					volt_pre_ADE[n][i] = pre;
+				}
+			}
+		}
+		return;
+	}
+
+	unsigned int **pos = m_Op_Ext_Deb->m_LM_pos[0];
 
 	m_Index.at(0).ForEach(box, [&](size_t i)
 	{
@@ -94,14 +147,64 @@ void Engine_Ext_DebyeMaterial::DoPreVoltageUpdatesImpl(EngType* eng, const Engin
 
 void Engine_Ext_DebyeMaterial::DoPreVoltageUpdates()
 {
-	ENG_DISPATCH_ARGS(DoPreVoltageUpdatesImpl, (const Engine_Box*)NULL);
+	ENG_DISPATCH_ARGS(DoPreVoltageUpdatesImpl, (const Engine_Box*)NULL, -1);
+}
+
+void Engine_Ext_DebyeMaterial::DoPreVoltageUpdates(int threadID)
+{
+	ENG_DISPATCH_ARGS(DoPreVoltageUpdatesImpl, (const Engine_Box*)NULL, threadID);
 }
 
 template <typename EngType>
-void Engine_Ext_DebyeMaterial::DoPostVoltageUpdatesImpl(EngType* eng, const Engine_Box* box)
+void Engine_Ext_DebyeMaterial::DoPostVoltageUpdatesImpl(EngType* eng, const Engine_Box* box, int threadID)
 {
-	unsigned int **pos = m_Op_Ext_Deb->m_LM_pos[0];
 	int poles = m_Op_Ext_Deb->m_PoleCount;
+	if (box == NULL && threadID >= 0)
+	{
+		const int nt = (m_NrThreads > 0) ? m_NrThreads : 1;
+		if (threadID >= nt)
+			return;
+		const size_t cnt = m_Op_Ext_Deb->m_LM_Count[0];
+		const size_t i0 = (cnt * (size_t)threadID) / (size_t)nt;
+		const size_t i1 = (cnt * (size_t)(threadID + 1)) / (size_t)nt;
+		const bool direct = (m_VoltBase != nullptr) && !m_VoltOff.empty() && (m_VoltOff[0].size() == cnt);
+		if (direct)
+		{
+			const size_t* __restrict off = m_VoltOff[0].data();
+			for (size_t i=i0; i<i1; ++i)
+			{
+				const size_t idx = off[i];
+				for (int n=0; n<3; ++n)
+				{
+					const FDTD_FLOAT v_raw = m_VoltBase[n * m_VoltCompStride + idx];
+					FDTD_FLOAT volt = v_raw - volt_pre_ADE[n][i];
+					volt -= m_Op_Ext_Deb->v_share_ADE[n][i]*volt;
+					volt_ADE[0][n][i] = v_raw - volt;
+					for (int o=0; o<poles; ++o)
+						volt_pole_ADE[o][n][i] += m_Op_Ext_Deb->v_drive_ADE[o][n][i]*volt;
+				}
+			}
+		}
+		else
+		{
+			unsigned int **pos = m_Op_Ext_Deb->m_LM_pos[0];
+			for (size_t i=i0; i<i1; ++i)
+			{
+				for (int n=0; n<3; ++n)
+				{
+					const FDTD_FLOAT v_raw = eng->EngType::GetVolt(n,pos[0][i],pos[1][i],pos[2][i]);
+					FDTD_FLOAT volt = v_raw - volt_pre_ADE[n][i];
+					volt -= m_Op_Ext_Deb->v_share_ADE[n][i]*volt;
+					volt_ADE[0][n][i] = v_raw - volt;
+					for (int o=0; o<poles; ++o)
+						volt_pole_ADE[o][n][i] += m_Op_Ext_Deb->v_drive_ADE[o][n][i]*volt;
+				}
+			}
+		}
+		return;
+	}
+
+	unsigned int **pos = m_Op_Ext_Deb->m_LM_pos[0];
 
 	m_Index.at(0).ForEach(box, [&](size_t i)
 	{
@@ -121,19 +224,24 @@ void Engine_Ext_DebyeMaterial::DoPostVoltageUpdatesImpl(EngType* eng, const Engi
 
 void Engine_Ext_DebyeMaterial::DoPostVoltageUpdates()
 {
-	ENG_DISPATCH_ARGS(DoPostVoltageUpdatesImpl, (const Engine_Box*)NULL);
+	ENG_DISPATCH_ARGS(DoPostVoltageUpdatesImpl, (const Engine_Box*)NULL, -1);
+}
+
+void Engine_Ext_DebyeMaterial::DoPostVoltageUpdates(int threadID)
+{
+	ENG_DISPATCH_ARGS(DoPostVoltageUpdatesImpl, (const Engine_Box*)NULL, threadID);
 }
 
 void Engine_Ext_DebyeMaterial::DoPreVoltageUpdatesBox(const Engine_Box& box, unsigned int ts)
 {
 	(void)ts;   // the update does not depend on the timestep
-	ENG_DISPATCH_ARGS(DoPreVoltageUpdatesImpl, &box);
+	ENG_DISPATCH_ARGS(DoPreVoltageUpdatesImpl, &box, -1);
 }
 
 void Engine_Ext_DebyeMaterial::DoPostVoltageUpdatesBox(const Engine_Box& box, unsigned int ts)
 {
 	(void)ts;   // the update does not depend on the timestep
-	ENG_DISPATCH_ARGS(DoPostVoltageUpdatesImpl, &box);
+	ENG_DISPATCH_ARGS(DoPostVoltageUpdatesImpl, &box, -1);
 }
 
 size_t Engine_Ext_DebyeMaterial::BoxBytes() const

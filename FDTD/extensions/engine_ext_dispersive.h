@@ -33,7 +33,11 @@ public:
 	virtual ~Engine_Ext_Dispersive();
 
 	virtual void Apply2Voltages();
+	virtual void Apply2Voltages(int threadID);
 	virtual void Apply2Current();
+	virtual void Apply2Current(int threadID);
+	virtual void SetNumberOfThreads(int nrThread);
+	virtual void SetEngine(Engine* eng);
 
 	//! cell-local updates: per box the cells in it, found through m_Index
 	virtual bool SupportsBoxes() const {return true;}
@@ -43,10 +47,12 @@ public:
 
 protected:
 	template <typename EngType>
-	void Apply2VoltagesImpl(EngType* eng, const Engine_Box* box);
+	void Apply2VoltagesImpl(EngType* eng, const Engine_Box* box, int threadID = -1);
 
 	template <typename EngType>
-	void Apply2CurrentImpl(EngType* eng, const Engine_Box* box);
+	void Apply2CurrentImpl(EngType* eng, const Engine_Box* box, int threadID = -1);
+
+	void BuildFlatOffsets();
 
 	Operator_Ext_Dispersive* m_Op_Ext_Disp;
 
@@ -63,6 +69,14 @@ protected:
 
 	//! per order the cells of m_Op_Ext_Disp->m_LM_pos, by box
 	std::vector<Engine_Ext_CellIndex> m_Index;
+
+	//! Precomputed flat float offsets into volt/curr arrays for direct O(1) indexed access (zero div/mod on Engine_sse!)
+	std::vector< std::vector<size_t> > m_VoltOff;
+	std::vector< std::vector<size_t> > m_CurrOff;
+	size_t m_VoltCompStride = 0;
+	size_t m_CurrCompStride = 0;
+	FDTD_FLOAT* m_VoltBase = nullptr;
+	FDTD_FLOAT* m_CurrBase = nullptr;
 };
 
 #endif // ENGINE_EXT_DISPERSIVE_H
