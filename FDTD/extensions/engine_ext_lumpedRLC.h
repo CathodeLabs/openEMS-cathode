@@ -42,6 +42,7 @@ public:
 	virtual void Apply2Voltages();
 
 	virtual bool SupportsBoxes() const {return true;}
+	bool TouchesBox(const Engine_Box& box) const override {return m_Index.MayTouch(box);}
 	virtual void PrepareBoxes(const unsigned int numLines[3]);
 	virtual void DoPreVoltageUpdatesBox(const Engine_Box& box, unsigned int ts);
 	virtual void Apply2VoltagesBox(const Engine_Box& box, unsigned int ts);

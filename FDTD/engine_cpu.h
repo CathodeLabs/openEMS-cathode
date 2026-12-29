@@ -125,6 +125,7 @@ protected:
 	Engine_CPU_Kernel m_Kernel;
 	Engine_CPU_Update m_UpdateVoltages;
 	Engine_CPU_Update m_UpdateCurrents;
+	Engine_CPU_UpdateVI m_UpdateVI;
 	std::string m_ISA;
 
 	std::unique_ptr<CellModel> m_Model;
@@ -133,8 +134,11 @@ protected:
 	std::vector<float> m_State[2][3];
 	//! [field][component] the fast geometry factor as float, for the kernels
 	std::vector<float> m_Gf[2][3];
-	//! [field] precomputed per-line fused 3-component fast-path descriptors
-	std::vector<Engine_CPU_Kernel::FastLine> m_FastLines[2];
+	//! [field] precomputed per-line fused 3-component segments (cyclic order c0,c1,c2)
+	std::vector<Engine_CPU_Kernel::FastSeg> m_FastSegs[2];
+	std::vector<uint64_t> m_FastFirst[2];
+	std::vector<Engine_CPU_Kernel::FastUpml> m_FastUpml[2];
+	std::vector<Engine_CPU_Kernel::FastProf> m_FastProf[2];
 
 	int m_FastAxis;
 	int m_SplitAxis;     //!< the slowest axis

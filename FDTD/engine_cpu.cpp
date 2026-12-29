@@ -129,7 +129,10 @@ void Engine_CPU::Reset()
 	{
 		m_State[f][0].clear(); m_State[f][1].clear(); m_State[f][2].clear();
 		m_Gf[f][0].clear(); m_Gf[f][1].clear(); m_Gf[f][2].clear();
-		m_FastLines[f].clear();
+		m_FastSegs[f].clear();
+		m_FastFirst[f].clear();
+		m_FastUpml[f].clear();
+		m_FastProf[f].clear();
 	}
 }
 
@@ -260,89 +263,295 @@ void Engine_CPU::InitKernels()
 			uniAll = uniAll && uni;
 		}
 		k.gfUniformAll[f] = uniAll;
-		// Precompute per-line fused 3-component fast-path descriptors in parallel
+		// Precompute per-line fused 3-component segment lists for ANY fast axis F in {0,1,2}
+		// Cyclic component order: c0=(F+1)%3, c1=(F+2)%3, c2=F
+		const int compMap[3] = { (m_FastAxis + 1) % 3, (m_FastAxis + 2) % 3, m_FastAxis };
 		const size_t nS = numLines[m_SplitAxis], nM = numLines[m_MidAxis];
 		const size_t totalLines = nS * nM;
-		m_FastLines[f].assign(totalLines, Engine_CPU_Kernel::FastLine{{0,0,0}, {1,1,1}, 0, 0, 0, {0,0,0}});
+		const uint32_t maxK = (f == 0) ? numLines[m_FastAxis] : (numLines[m_FastAxis] > 0 ? numLines[m_FastAxis] - 1 : 0);
 		const unsigned int nt = SetupThreads();
-		ParallelFor(nS, nt, [&](unsigned int, size_t s0, size_t s1) {
+		struct ThreadBuf
+		{
+			std::vector<Engine_CPU_Kernel::FastSeg> segs;
+			std::vector<Engine_CPU_Kernel::FastUpml> upml;
+			std::vector<Engine_CPU_Kernel::FastProf> prof;
+			std::vector<uint32_t> counts;
+			size_t s0 = 0, s1 = 0;
+		};
+		std::vector<ThreadBuf> bufs(nt);
+		ParallelFor(nS, nt, [&](unsigned int tid, size_t s0, size_t s1) {
+			ThreadBuf& tb = bufs[tid];
+			tb.s0 = s0;
+			tb.s1 = s1;
+			const size_t myLines = (s1 - s0) * nM;
+			tb.counts.assign(myLines, 0);
+			tb.segs.reserve(myLines * 4);
+			const Engine_CPU_Kernel::Component* cc[3] = {
+				&k.comp[f][compMap[0]], &k.comp[f][compMap[1]], &k.comp[f][compMap[2]]
+			};
+			auto emitFallback = [&](size_t lineStart, uint32_t p0, uint32_t p1) {
+				if (p0 >= p1)
+					return;
+				if (tb.segs.size() > lineStart && tb.segs.back().cls == Engine_CPU_Kernel::FastSeg::FALLBACK && tb.segs.back().k1 == p0)
+				{
+					tb.segs.back().k1 = p1;
+					return;
+				}
+				Engine_CPU_Kernel::FastSeg fs = {};
+				fs.k0 = p0;
+				fs.k1 = p1;
+				fs.cls = Engine_CPU_Kernel::FastSeg::FALLBACK;
+				tb.segs.push_back(fs);
+			};
 			for (size_t s = s0; s < s1; ++s)
 			{
+				const double gS[3] = { cc[0]->gS[s], cc[1]->gS[s], cc[2]->gS[s] };
 				for (size_t m = 0; m < nM; ++m)
 				{
 					const size_t line = s * nM + m;
-					// Find longest LOSSLESS/LOSSY run in component 0, then intersect with matching runs in 1 and 2
-					const Engine_CPU_Kernel::Component& c0 = k.comp[f][0];
-					const CellModel_Run* bestR0 = nullptr;
-					uint32_t bestLen0 = 0;
-					for (uint64_t i = c0.first[line]; i < c0.first[line+1]; ++i)
+					const size_t lineStart = tb.segs.size();
+					const double slow[3] = { gS[0] * cc[0]->gM[m], gS[1] * cc[1]->gM[m], gS[2] * cc[2]->gM[m] };
+					uint64_t idx[3] = { cc[0]->first[line], cc[1]->first[line], cc[2]->first[line] };
+					const uint64_t end[3] = { cc[0]->first[line + 1], cc[1]->first[line + 1], cc[2]->first[line + 1] };
+					uint32_t posK = 0;
+					while (posK < maxK)
 					{
-						const CellModel_Run& r = c0.runs[i];
-						const CellModel_Set::Class cls = c0.sets[r.set].cls;
-						if ((cls == CellModel_Set::LOSSLESS || cls == CellModel_Set::LOSSY) && (r.stop - r.start > bestLen0))
+						uint32_t nextK = maxK;
+						int coveredCount = 0;
+						bool cov[3] = { false, false, false };
+						for (int j = 0; j < 3; ++j)
 						{
-							bestR0 = &r;
-							bestLen0 = r.stop - r.start;
-						}
-					}
-					if (!bestR0 || bestLen0 < 16)
-						continue;
-					uint32_t k0 = bestR0->start, k1 = bestR0->stop;
-					if (f == 0 && k0 == 0) k0 = 1; // keep k=0 boundary exact in run fallback
-					const CellModel_Set* sets[3] = { &c0.sets[bestR0->set], nullptr, nullptr };
-					bool ok = (k1 > k0 + 15);
-					for (int n = 1; n < 3 && ok; ++n)
-					{
-						const Engine_CPU_Kernel::Component& cn = k.comp[f][n];
-						const CellModel_Run* bestRn = nullptr;
-						uint32_t bestOv = 0;
-						for (uint64_t i = cn.first[line]; i < cn.first[line+1]; ++i)
-						{
-							const CellModel_Run& r = cn.runs[i];
-							const CellModel_Set::Class cls = cn.sets[r.set].cls;
-							if (cls != CellModel_Set::LOSSLESS && cls != CellModel_Set::LOSSY)
-								continue;
-							const uint32_t o0 = std::max(k0, r.start);
-							const uint32_t o1 = std::min(k1, r.stop);
-							if (o1 > o0 && (o1 - o0) > bestOv)
+							while (idx[j] < end[j] && cc[j]->runs[idx[j]].stop <= posK)
+								++idx[j];
+							if (idx[j] < end[j])
 							{
-								bestOv = o1 - o0;
-								bestRn = &r;
+								const CellModel_Run& r = cc[j]->runs[idx[j]];
+								if (r.start > posK)
+									nextK = std::min(nextK, r.start);
+								else
+								{
+									cov[j] = true;
+									++coveredCount;
+									nextK = std::min(nextK, r.stop);
+								}
 							}
 						}
-						if (!bestRn || bestOv < 16) { ok = false; break; }
-						k0 = std::max(k0, bestRn->start);
-						k1 = std::min(k1, bestRn->stop);
-						sets[n] = &cn.sets[bestRn->set];
+						if (nextK <= posK)
+							break;
+						if (coveredCount == 0)
+						{
+							posK = nextK;
+							continue;
+						}
+						const CellModel_Run* rr[3] = {
+							cov[0] ? &cc[0]->runs[idx[0]] : nullptr,
+							cov[1] ? &cc[1]->runs[idx[1]] : nullptr,
+							cov[2] ? &cc[2]->runs[idx[2]] : nullptr
+						};
+						const CellModel_Set* ss[3] = { nullptr, nullptr, nullptr };
+						CellModel_Set::Class effCls[3];
+						double effM[3] = { 0, 0, 0 };
+						float effVV[3] = { 1.0f, 1.0f, 1.0f };
+						bool allSimpleOrZeroOrInert = true;
+						bool allLossless = (coveredCount == 3);
+						bool allLosslessOrLossy = (coveredCount == 3);
+						bool allUpmlSet = (coveredCount == 3);
+						bool hasProf = false;
+						bool allProfOrSimple = (coveredCount == 3);
+						for (int j = 0; j < 3; ++j)
+						{
+							if (!cov[j])
+							{
+								effCls[j] = CellModel_Set::ZERO;
+								continue;
+							}
+							ss[j] = &cc[j]->sets[rr[j]->set];
+							effCls[j] = ss[j]->cls;
+							effM[j] = ss[j]->m;
+							effVV[j] = (ss[j]->cls == CellModel_Set::LOSSLESS) ? 1.0f : ss[j]->vv;
+							const CellModel_Set::Class ec = effCls[j];
+							if (ec != CellModel_Set::LOSSLESS) allLossless = false;
+							if (ec != CellModel_Set::LOSSLESS && ec != CellModel_Set::LOSSY) allLosslessOrLossy = false;
+							if (ec != CellModel_Set::LOSSLESS && ec != CellModel_Set::LOSSY && ec != CellModel_Set::UPML) allUpmlSet = false;
+							if (ec != CellModel_Set::LOSSLESS && ec != CellModel_Set::LOSSY && ec != CellModel_Set::ZERO) allSimpleOrZeroOrInert = false;
+							if (ec == CellModel_Set::UPML_PROFILE) hasProf = true;
+							else if (ec != CellModel_Set::LOSSLESS && ec != CellModel_Set::LOSSY) allProfOrSimple = false;
+						}
+
+						if (allLossless)
+						{
+							Engine_CPU_Kernel::FastSeg fs = {};
+							fs.k0 = posK;
+							fs.k1 = nextK;
+							fs.cls = Engine_CPU_Kernel::FastSeg::LOSSLESS;
+							for (int j = 0; j < 3; ++j)
+							{
+								const float a = (float)(effM[j] * slow[j]);
+								fs.a[j] = uniAll ? (a * cc[j]->gfConst) : a;
+								fs.vv[j] = 1.0f;
+							}
+							tb.segs.push_back(fs);
+						}
+						else if (allLosslessOrLossy)
+						{
+							Engine_CPU_Kernel::FastSeg fs = {};
+							fs.k0 = posK;
+							fs.k1 = nextK;
+							fs.cls = Engine_CPU_Kernel::FastSeg::LOSSY;
+							for (int j = 0; j < 3; ++j)
+							{
+								const float a = (float)(effM[j] * slow[j]);
+								fs.a[j] = uniAll ? (a * cc[j]->gfConst) : a;
+								fs.vv[j] = effVV[j];
+							}
+							tb.segs.push_back(fs);
+						}
+						else if (allUpmlSet)
+						{
+							Engine_CPU_Kernel::FastSeg fs = {};
+							Engine_CPU_Kernel::FastUpml fu = {};
+							fs.k0 = posK;
+							fs.k1 = nextK;
+							fs.cls = Engine_CPU_Kernel::FastSeg::UPML;
+							fs.aux = (uint32_t)tb.upml.size();
+							uint8_t umask = 0;
+							for (int j = 0; j < 3; ++j)
+							{
+								const float a = (float)(effM[j] * slow[j]);
+								fs.a[j] = uniAll ? (a * cc[j]->gfConst) : a;
+								fs.vv[j] = effVV[j];
+								if (effCls[j] == CellModel_Set::UPML)
+								{
+									umask |= (uint8_t)(1u << j);
+									fu.uvv[j] = ss[j]->uvv;
+									fu.ufo[j] = ss[j]->ufo;
+									fu.ufn[j] = ss[j]->ufn;
+									fu.stateOff[j] = (int64_t)rr[j]->u - (int64_t)rr[j]->start;
+								}
+							}
+							fs.mask = umask;
+							tb.upml.push_back(fu);
+							tb.segs.push_back(fs);
+						}
+						else if (hasProf && allProfOrSimple)
+						{
+							Engine_CPU_Kernel::FastSeg fs = {};
+							Engine_CPU_Kernel::FastProf fp = {};
+							fs.k0 = posK;
+							fs.k1 = nextK;
+							fs.cls = Engine_CPU_Kernel::FastSeg::UPML_PROFILE;
+							fs.aux = (uint32_t)tb.prof.size();
+							for (int j = 0; j < 3; ++j)
+							{
+								if (effCls[j] == CellModel_Set::UPML_PROFILE)
+								{
+									fp.slow[j] = (float)slow[j];
+									fp.profOff[j] = (int64_t)ss[j]->offset - (int64_t)rr[j]->start;
+									fp.stateOff[j] = (int64_t)rr[j]->u - (int64_t)rr[j]->start;
+								}
+								else
+								{
+									const float a = (float)(effM[j] * slow[j]);
+									fs.a[j] = uniAll ? (a * cc[j]->gfConst) : a;
+									fs.vv[j] = effVV[j];
+									fp.constant[j] = true;
+								}
+							}
+							tb.prof.push_back(fp);
+							tb.segs.push_back(fs);
+						}
+						else if (allSimpleOrZeroOrInert)
+						{
+							Engine_CPU_Kernel::FastSeg fs = {};
+							fs.k0 = posK;
+							fs.k1 = nextK;
+							fs.cls = Engine_CPU_Kernel::FastSeg::MIXED;
+							uint8_t mmask = 0;
+							for (int j = 0; j < 3; ++j)
+							{
+								uint8_t code = 0; // INERT
+								if (cov[j])
+								{
+									if (effCls[j] == CellModel_Set::ZERO)
+										code = 1;
+									else if (effCls[j] == CellModel_Set::LOSSLESS)
+									{
+										code = 2;
+										const float a = (float)(effM[j] * slow[j]);
+										fs.a[j] = uniAll ? (a * cc[j]->gfConst) : a;
+										fs.vv[j] = 1.0f;
+									}
+									else
+									{
+										code = 3;
+										const float a = (float)(effM[j] * slow[j]);
+										fs.a[j] = uniAll ? (a * cc[j]->gfConst) : a;
+										fs.vv[j] = effVV[j];
+									}
+								}
+								mmask |= (uint8_t)(code << (2 * j));
+							}
+							fs.mask = mmask;
+							tb.segs.push_back(fs);
+						}
+						else
+						{
+							emitFallback(lineStart, posK, nextK);
+						}
+						posK = nextK;
 					}
-					if (!ok || k1 < k0 + 16)
-						continue;
-					Engine_CPU_Kernel::FastLine fl;
-					fl.k0 = k0; fl.k1 = k1;
-					bool allLossless = true;
-					for (int n = 0; n < 3; ++n)
-					{
-						const Engine_CPU_Kernel::Component& cn = k.comp[f][n];
-						const double slow = cn.gS[s] * cn.gM[m];
-						const float a = (float)(sets[n]->m * slow);
-						fl.a[n] = cn.gfUniform ? (a * cn.gfConst) : a;
-						fl.vv[n] = (sets[n]->cls == CellModel_Set::LOSSLESS) ? 1.0f : sets[n]->vv;
-						if (sets[n]->cls != CellModel_Set::LOSSLESS)
-							allLossless = false;
-					}
-					fl.cls = allLossless ? 1 : 2;
-					fl.pad[0] = fl.pad[1] = fl.pad[2] = 0;
-					m_FastLines[f][line] = fl;
+					tb.counts[(s - s0) * nM + m] = (uint32_t)(tb.segs.size() - lineStart);
 				}
 			}
 		});
-		k.fastLines[f] = m_FastLines[f].data();
+		size_t totalSegs = 0, totalUpml = 0, totalProf = 0;
+		for (unsigned int tid = 0; tid < nt; ++tid)
+		{
+			totalSegs += bufs[tid].segs.size();
+			totalUpml += bufs[tid].upml.size();
+			totalProf += bufs[tid].prof.size();
+		}
+		m_FastSegs[f].clear(); m_FastSegs[f].reserve(totalSegs);
+		m_FastUpml[f].clear(); m_FastUpml[f].reserve(totalUpml);
+		m_FastProf[f].clear(); m_FastProf[f].reserve(totalProf);
+		m_FastFirst[f].assign(totalLines + 1, 0);
+		size_t segBase = 0, upmlBase = 0, profBase = 0;
+		for (unsigned int tid = 0; tid < nt; ++tid)
+		{
+			ThreadBuf& tb = bufs[tid];
+			for (Engine_CPU_Kernel::FastSeg& fs : tb.segs)
+			{
+				if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML)
+					fs.aux += (uint32_t)upmlBase;
+				else if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML_PROFILE)
+					fs.aux += (uint32_t)profBase;
+			}
+			m_FastSegs[f].insert(m_FastSegs[f].end(), tb.segs.begin(), tb.segs.end());
+			m_FastUpml[f].insert(m_FastUpml[f].end(), tb.upml.begin(), tb.upml.end());
+			m_FastProf[f].insert(m_FastProf[f].end(), tb.prof.begin(), tb.prof.end());
+			size_t cur = segBase;
+			for (size_t i = 0; i < tb.counts.size(); ++i)
+			{
+				const size_t line = tb.s0 * nM + i;
+				m_FastFirst[f][line] = cur;
+				cur += tb.counts[i];
+			}
+			segBase += tb.segs.size();
+			upmlBase += tb.upml.size();
+			profBase += tb.prof.size();
+		}
+		m_FastFirst[f][totalLines] = segBase;
+		k.fastSegs[f] = m_FastSegs[f].data();
+		k.fastFirst[f] = m_FastFirst[f].data();
+		k.fastUpml[f] = m_FastUpml[f].data();
+		k.fastProf[f] = m_FastProf[f].data();
 	}
 
 	// the instruction set: AVX2 and FMA if the CPU has both (OPENEMS_CPU_ISA=generic overrides)
 	m_ISA = "generic";
 	m_UpdateVoltages = Engine_CPU_Generic::UpdateVoltages;
 	m_UpdateCurrents = Engine_CPU_Generic::UpdateCurrents;
+	m_UpdateVI = Engine_CPU_Generic::UpdateVoltagesAndCurrents;
 	const char* env = std::getenv("OPENEMS_CPU_ISA");
 	const std::string want = env ? env : "";
 	if ((want!="") && (want!="generic") && (want!="avx2"))
@@ -355,6 +564,7 @@ void Engine_CPU::InitKernels()
 			m_ISA = "avx2";
 			m_UpdateVoltages = Engine_CPU_AVX2::UpdateVoltages;
 			m_UpdateCurrents = Engine_CPU_AVX2::UpdateCurrents;
+			m_UpdateVI = Engine_CPU_AVX2::UpdateVoltagesAndCurrents;
 		}
 		else if (want=="avx2")
 			throw std::runtime_error("Engine_CPU: OPENEMS_CPU_ISA=avx2, but the CPU lacks AVX2 or FMA");
@@ -749,28 +959,10 @@ void Engine_CPU::UpdateVoltagesAndCurrents(const Engine_Box& boxV, const Engine_
 	const int S = m_SplitAxis;
 	const unsigned int vs0 = boxV.start[S], vs1 = boxV.stop[S];
 	const unsigned int is0 = boxI.start[S], is1 = boxI.stop[S];
-	// Pipeline plane-by-plane along S: update V(s) then immediately I(s-1) while V(s-1) and V(s) sit hot in L1d cache!
+	// Pipeline plane-by-plane and line-by-line along (S, M): fuse V(s,m) + I(s-1,m) directly in registers/L1d
 	if (vs0 < vs1 && is0 < is1 && (is0 + 1 >= vs0) && (is1 <= vs1))
 	{
-		unsigned int sv0[3] = {boxV.start[0], boxV.start[1], boxV.start[2]};
-		unsigned int sv1[3] = {boxV.stop[0],  boxV.stop[1],  boxV.stop[2]};
-		unsigned int si0[3] = {boxI.start[0], boxI.start[1], boxI.start[2]};
-		unsigned int si1[3] = {boxI.stop[0],  boxI.stop[1],  boxI.stop[2]};
-		for (unsigned int s = vs0; s < vs1; ++s)
-		{
-			sv0[S] = s; sv1[S] = s + 1;
-			m_UpdateVoltages(m_Kernel, sv0, sv1);
-			if (s > 0 && (s - 1) >= is0 && (s - 1) < is1)
-			{
-				si0[S] = s - 1; si1[S] = s;
-				m_UpdateCurrents(m_Kernel, si0, si1);
-			}
-		}
-		if (vs1 > 0 && (vs1 - 1) < is1)
-		{
-			si0[S] = std::max(is0, vs1 - 1); si1[S] = is1;
-			m_UpdateCurrents(m_Kernel, si0, si1);
-		}
+		m_UpdateVI(m_Kernel, boxV.start, boxV.stop, boxI.start, boxI.stop);
 		return;
 	}
 	m_UpdateVoltages(m_Kernel, boxV.start, boxV.stop);

@@ -51,26 +51,56 @@ struct Engine_CPU_Kernel
 		bool gfUniform;          //!< true when gf[k] == gfConst for all k along F
 		float gfConst;
 	} comp[2][3];                //!< [voltages, currents][component]
-	//! Compact per-line fast-path descriptor for the common interior [k0, k1) where all 3 components are LOSSLESS/LOSSY
-	struct FastLine
+	//! Compact per-line fused 3-component segment along fast axis F (cyclic components c0=(F+1)%3, c1=(F+2)%3, c2=F)
+	struct FastSeg
 	{
-		float a[3];              //!< pre-multiplied (float)(set.m * slow) * (gfUniform ? gfConst : 1.0f)
-		float vv[3];             //!< vv[n] (1.0f for LOSSLESS)
-		uint32_t k0, k1;         //!< common fast-axis interior range [k0, k1), k0 >= 1 for V
-		uint8_t cls;             //!< 0 = none, 1 = all 3 LOSSLESS, 2 = LOSSLESS/LOSSY mix
-		uint8_t pad[3];
+		enum Class : uint8_t {NONE = 0, LOSSLESS = 1, LOSSY = 2, UPML = 3, UPML_PROFILE = 4, FALLBACK = 5, MIXED = 6};
+		uint32_t k0, k1;         //!< fast-axis range [k0, k1)
+		uint32_t aux;            //!< index into fastUpml[f] (UPML) or fastProf[f] (UPML_PROFILE)
+		uint8_t cls;             //!< FastSeg::Class
+		uint8_t mask;            //!< UPML: 3-bit UPML mask; MIXED: 2 bits/comp (0=inert, 1=zero, 2=lossless, 3=lossy)
+		uint16_t pad;
+		float a[3];              //!< pre-multiplied (float)(set.m * slow) * (gfUniformAll ? gfConst : 1.0f) for c0,c1,c2
+		float vv[3];             //!< vv for c0,c1,c2 (1.0f for LOSSLESS)
 	};
-	const FastLine* fastLines[2]; //!< [voltages, currents], indexed by pos[S]*numLines[M] + pos[M]
+	//! Auxiliary UPML data for FastSeg::UPML (ordered by c0,c1,c2)
+	struct FastUpml
+	{
+		float uvv[3];
+		float ufo[3];
+		float ufn[3];
+		int64_t stateOff[3];     //!< (int64_t)run.u - (int64_t)run.start into comp[f][c_i].state
+	};
+	//! Auxiliary profile data for FastSeg::UPML_PROFILE (ordered by c0,c1,c2)
+	struct FastProf
+	{
+		float slow[3];           //!< (float)(gS[s] * gM[m]) for c0,c1,c2
+		int64_t profOff[3];      //!< (int64_t)set.offset - (int64_t)run.start into comp[f][c_i].profile[q]
+		int64_t stateOff[3];     //!< (int64_t)run.u - (int64_t)run.start into comp[f][c_i].state
+		bool constant[3];        //!< true for a constant component mixed with a UPML profile
+		uint8_t pad;
+	};
+	const FastSeg* fastSegs[2];   //!< [voltages, currents] packed fused segments
+	const uint64_t* fastFirst[2]; //!< [voltages, currents] first segment index per line (size nS*nM + 1)
+	const FastUpml* fastUpml[2];  //!< [voltages, currents] UPML aux data
+	const FastProf* fastProf[2];  //!< [voltages, currents] UPML_PROFILE aux data
 	bool gfUniformAll[2];         //!< true if gfUniform for all 3 components of field f
 };
 
 //! A voltage or current update of the box [start, stop) (mesh lines)
 typedef void (*Engine_CPU_Update)(const Engine_CPU_Kernel& k, const unsigned int start[3], const unsigned int stop[3]);
+//! A pipelined voltage + current update of boxes [startV, stopV) and [startI, stopI)
+typedef void (*Engine_CPU_UpdateVI)(const Engine_CPU_Kernel& k,
+                                    const unsigned int startV[3], const unsigned int stopV[3],
+                                    const unsigned int startI[3], const unsigned int stopI[3]);
 
 namespace Engine_CPU_Generic
 {
 	void UpdateVoltages(const Engine_CPU_Kernel& k, const unsigned int start[3], const unsigned int stop[3]);
 	void UpdateCurrents(const Engine_CPU_Kernel& k, const unsigned int start[3], const unsigned int stop[3]);
+	void UpdateVoltagesAndCurrents(const Engine_CPU_Kernel& k,
+	                               const unsigned int startV[3], const unsigned int stopV[3],
+	                               const unsigned int startI[3], const unsigned int stopI[3]);
 }
 
 #ifdef OPENEMS_CPU_AVX2
@@ -78,6 +108,9 @@ namespace Engine_CPU_AVX2
 {
 	void UpdateVoltages(const Engine_CPU_Kernel& k, const unsigned int start[3], const unsigned int stop[3]);
 	void UpdateCurrents(const Engine_CPU_Kernel& k, const unsigned int start[3], const unsigned int stop[3]);
+	void UpdateVoltagesAndCurrents(const Engine_CPU_Kernel& k,
+	                               const unsigned int startV[3], const unsigned int stopV[3],
+	                               const unsigned int startI[3], const unsigned int stopI[3]);
 }
 #endif
 
