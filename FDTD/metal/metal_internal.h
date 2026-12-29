@@ -99,6 +99,7 @@ struct GPU_Backend_Metal::Impl
 	id<MTLComputePipelineState> update_upml[2];
 	bool has_fast_x4 = false;
 	bool has_upml_x4[2] = {false, false};
+	bool packed_upml[2] = {false, false};  //!< cm_index points to packed coefficients, bit 15 signals flux
 	bool has_line_slot[2] = {false, false};
 	uint32_t line_slot_split[2] = {0, 0};
 	bool field_stateless[2] = {false, false};

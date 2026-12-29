@@ -396,6 +396,94 @@ std::string GPU_Backend_Metal::GetName() const
 	}
 }
 
+// A uniform mesh with three fluxes per stateful node needs just two types
+// of update. Fold the factors into the combinations once. A profile has a
+// different combination for each z, so build just those that occur and
+// remap the 16-bit indices. Preserve the order of the FP32 products.
+namespace
+{
+struct PackedUpml
+{
+	float scale[3], pad, vv[3], uvv[3], ufo[3], ufn[3];
+};
+static_assert(sizeof(PackedUpml)==64, "Metal PackedUpml layout");
+
+bool PackUpml(const GPU_CellModel::Field& src, uint16_t* index, std::vector<PackedUpml>& table)
+{
+	const size_t nz = src.gz[0].size();
+	const size_t pairs = src.combos.size()*nz;
+	if (!nz || pairs>=32768 || src.slotFloats!=3)
+		return false;
+	for (int n=0; n<3; ++n)
+	{
+		for (float g : src.gxy[n])
+			if (g!=src.gxy[n][0]) return false;
+		for (float g : src.gz[n])
+			if (g!=src.gz[n][0]) return false;
+	}
+
+	std::vector<uint16_t> remap(pairs, UINT16_MAX);
+	for (size_t base=0; base<src.index.size(); base+=nz)
+		for (size_t z=0; z<nz; ++z)
+			remap[index[base+z]*nz+z] = 0;
+	for (size_t j=0; j<src.combos.size(); ++j)
+	{
+		const CM_Combo& c = src.combos[j];
+		const bool state = (c.state & CM_STATE)!=0;
+		bool profile = false;
+		for (int n=0; n<3; ++n)
+		{
+			if (state && ((c.cls[n]!=CM_UPML && c.cls[n]!=CM_UPML_PROFILE) || c.c[n].state!=n))
+				return false;
+			profile |= c.cls[n]==CM_UPML_PROFILE;
+		}
+		uint16_t first = UINT16_MAX;
+		for (size_t z=0; z<nz; ++z)
+		{
+			uint16_t& id = remap[j*nz+z];
+			if (id==UINT16_MAX) continue;
+			if (!profile && first!=UINT16_MAX)
+			{
+				id = first;
+				continue;
+			}
+			first = id = (uint16_t)(table.size() | (state ? 0x8000u : 0u));
+			PackedUpml a = {};
+			for (int n=0; n<3; ++n)
+			{
+				const float m = (c.cls[n]==CM_ZERO || c.cls[n]==CM_SKIP) ? 0.0f : c.m[n];
+				const float scale = m*src.gxy[n][0];
+				a.scale[n] = scale*src.gz[n][0];
+				a.vv[n] = c.cls[n]==CM_ZERO ? 0.0f : (c.cls[n]==CM_LOSSLESS || c.cls[n]==CM_SKIP ? 1.0f : c.vv[n]);
+				if (c.cls[n]==CM_UPML_PROFILE)
+				{
+					const int64_t q = (int64_t)c.c[n].p0 + (int64_t)z;
+					if (q<0 || (size_t)q>=src.profile[0].size()) return false;
+					a.scale[n] = (scale*src.profile[0][q])*src.gz[n][0];
+					a.vv[n] = src.profile[1][q];
+					a.uvv[n] = src.profile[2][q];
+					a.ufo[n] = src.profile[3][q];
+					a.ufn[n] = src.profile[4][q];
+				}
+				else if (state)
+				{
+					a.uvv[n] = c.c[n].uvv;
+					a.ufo[n] = c.c[n].ufo;
+					a.ufn[n] = c.c[n].ufn;
+				}
+			}
+			table.push_back(a);
+		}
+	}
+	ParallelFor(src.index.size()/nz, AvailableThreads(), [&](unsigned int, size_t b, size_t e) {
+		for (size_t l=b; l<e; ++l)
+			for (size_t z=0; z<nz; ++z)
+				index[l*nz+z] = remap[index[l*nz+z]*nz+z];
+	});
+	return true;
+}
+}
+
 bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 {
 	// the kernels reach the model through the gpuAddress of its buffers
@@ -483,6 +571,7 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 		d->field_stateless[f] = (src.numSlots == 0);
 		d->field_has_disp[f] = false;
 		d->has_line_slot[f] = false;
+		d->packed_upml[f] = false;
 		d->line_slot_split[f] = 0;
 		bool canUpmlX4 = d->has_fast_x4 && (src.slotFloats <= 3);
 		std::vector<float> fast(std::max<size_t>(cbs.size(), 1) * 6, 0.0f);
@@ -648,6 +737,14 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 					d->line_slot_split[f] = split;
 					d->cm_line_slot[f] = d->NewBuffer(lineSlot.size() * sizeof(uint32_t), lineSlot.data());
 					total += lineSlot.size() * sizeof(uint32_t);
+					std::vector<PackedUpml> packed;
+					if (PackUpml(src, static_cast<uint16_t*>(BufferContents(d->cm_index[f])), packed))
+					{
+						d->packed_upml[f] = true;
+						const size_t bytes = packed.size()*sizeof(PackedUpml);
+						d->cm_upml_combos[f] = d->NewBuffer(bytes, packed.data());
+						total += bytes - ucombos.size()*sizeof(HostWFUpmlCombo);
+					}
 				}
 				else
 				{
@@ -684,7 +781,7 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 		if (g_settings.GetVerboseLevel()>0)
 			std::cout << "GPU_Backend_Metal: cell model, " << (f ? "currents" : "voltages") << ": " << src.combos.size() << " combinations, "
 			          << src.numSlots << " state slots of " << src.slotFloats << " floats, " << src.poles.size() << " poles"
-			          << (d->has_line_slot[f] ? " (2D lineSlot)" : "") << std::endl;
+			          << (d->packed_upml[f] ? " (packed UPML)" : d->has_line_slot[f] ? " (2D lineSlot)" : "") << std::endl;
 	}
 	if (g_settings.GetVerboseLevel()>0)
 		std::cout << "GPU_Backend_Metal: cell model on the device, " << (total + 2*d->numCells*(index16 ? 2 : 4))/1048576
@@ -704,6 +801,7 @@ void GPU_Backend_Metal::Impl::BuildPrefixes()
 	const size_t px = spx + 1, py = spy + 1, pz = spz + 1;
 	for (int f=0; f<2; ++f)
 	{
+		if (packed_upml[f]) continue;   // remapped indices use the packed kernel for every box
 		const std::vector<CM_Combo>& cbs = wf_combos[f];
 		std::vector<uint8_t> isSt(cbs.size(), 0);
 		for (size_t i=0; i<cbs.size(); ++i)
@@ -854,7 +952,7 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 		{
 			const bool useLS = d->has_line_slot[f];
 			if (!d->update_upml[f])
-				d->update_upml[f] = d->Pipeline(useLS
+				d->update_upml[f] = d->Pipeline(d->packed_upml[f] ? (f == 0 ? "packed_voltage" : "packed_current") : useLS
 					? (voltages ? "cm_voltages16_upml_ls_x4" : "cm_currents16_upml_ls_x4")
 					: (voltages ? "cm_voltages16_upml_x4"    : "cm_currents16_upml_x4"));
 			[enc setComputePipelineState:d->update_upml[f]];
@@ -1383,7 +1481,7 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 		{
 			const bool useLS = d->has_line_slot[f];
 			if (!d->update_upml[f])
-				d->update_upml[f] = d->Pipeline(useLS
+				d->update_upml[f] = d->Pipeline(d->packed_upml[f] ? (f == 0 ? "packed_voltage" : "packed_current") : useLS
 					? (f == 0 ? "cm_voltages16_upml_ls_x4" : "cm_currents16_upml_ls_x4")
 					: (f == 0 ? "cm_voltages16_upml_x4"    : "cm_currents16_upml_x4"));
 		}

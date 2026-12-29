@@ -318,8 +318,41 @@ inline float wf_upml_v2_comp(const float vv, const float m, const int p0, const 
 	return out;
 }
 
+// The compact uniform-mesh path bakes the geometric factors and the z
+// profiles into the node index. Its high bit identifies three fluxes.
+struct PackedUpml
+{
+	float scale[3], pad, vv[3], uvv[3], ufo[3], ufn[3];
+};
+
+inline void packed_update(device float* X, device float* F, device const WF_UpmlCombo* table,
+                          ushort id, uint slot, ulong count, uint i, uint stride, float3 curl)
+{
+	device const PackedUpml& a = reinterpret_cast<device const PackedUpml*>(table)[id & 0x7fffu];
+	const float3 x(X[i], X[i+stride], X[i+2*stride]);
+	const float3 vv(a.vv[0], a.vv[1], a.vv[2]), scale(a.scale[0], a.scale[1], a.scale[2]);
+	float3 result;
+	if (id & 0x8000u)
+	{
+		const float3 flux(F[slot], F[slot+count], F[slot+2*count]);
+		const float3 fn = vv*flux + scale*curl;
+		const float3 uvv(a.uvv[0], a.uvv[1], a.uvv[2]);
+		const float3 ufo(a.ufo[0], a.ufo[1], a.ufo[2]);
+		const float3 ufn(a.ufn[0], a.ufn[1], a.ufn[2]);
+		result = uvv*x - ufo*flux + ufn*fn;
+		F[slot] = fn.x;
+		F[slot+count] = fn.y;
+		F[slot+2*count] = fn.z;
+	}
+	else
+		result = vv*x + scale*curl;
+	X[i] = result.x;
+	X[i+stride] = result.y;
+	X[i+2*stride] = result.z;
+}
+
 // X4-unrolled, Z-shuffle, zero-CM_DISP 3D UPML kernels (16x8 TG: zero warp divergence on interior Z blocks!)
-#define CM_UPML_BODY_V(GET_SLOT) \
+#define CM_UPML_BODY_V(GET_SLOT, PACKED) \
 	const uint z = B.z0 + gid.x, y = B.y0 + gid.y; \
 	const uint x_start = B.x0 + gid.z * 4u; \
 	const uint x_end = min(x_start + 4u, B.x1); \
@@ -357,6 +390,13 @@ inline float wf_upml_v2_comp(const float vv, const float m, const int p0, const 
 			const float c0 = ((i2 - I[2u * sN + i - dy]) - i1) + iy_zm1; \
 			const float c1 = ((i0 - ix_zm1) - i2) + iz_xm1; \
 			const float c2 = ((i1 - iy_xm1) - i0) + I[i - dy]; \
+			if (PACKED) \
+			{ \
+				packed_update(V, stateBuf, combos, index[i], GET_SLOT, numSlots, i, sN, float3(c0,c1,c2)); \
+				iy_prev = i1; \
+				iz_prev = i2; \
+				continue; \
+			} \
 			const float4 gxy = gxyBuf[cx * G.ny + cy]; \
 			const float gxy0 = gxy.x, gxy1 = gxy.y, gxy2 = gxy.z; \
 			device const WF_UpmlCombo& cb = combos[index[i]]; \
@@ -409,7 +449,7 @@ inline float wf_upml_v2_comp(const float vv, const float m, const int p0, const 
 		} \
 	}
 
-#define CM_UPML_BODY_I(GET_SLOT) \
+#define CM_UPML_BODY_I(GET_SLOT, PACKED) \
 	const uint z = B.z0 + gid.x, y = B.y0 + gid.y; \
 	const uint z_lim = min(B.z1, G.nz - 1u); \
 	const uint y_lim = min(B.y1, G.ny - 1u); \
@@ -446,6 +486,13 @@ inline float wf_upml_v2_comp(const float vv, const float m, const int p0, const 
 			const float c0 = ((v2 - V[2u * sN + i + sy]) - v1) + vy_zp1; \
 			const float c1 = ((v0 - vx_zp1) - v2) + vz_next; \
 			const float c2 = ((v1 - vy_next) - v0) + V[i + sy]; \
+			if (PACKED) \
+			{ \
+				packed_update(I, stateBuf, combos, index[i], GET_SLOT, numSlots, i, sN, float3(c0,c1,c2)); \
+				vy_next = v1; \
+				vz_next = v2; \
+				continue; \
+			} \
 			const float4 gxy = gxyBuf[cx * G.ny + cy]; \
 			const float gxy0 = gxy.x, gxy1 = gxy.y, gxy2 = gxy.z; \
 			device const WF_UpmlCombo& cb = combos[index[i]]; \
@@ -511,7 +558,7 @@ kernel void cm_voltages16_upml_x4(device float* V [[buffer(0)]], device const fl
                                   constant ulong& numSlots [[buffer(11)]],
                                   uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
 {
-	CM_UPML_BODY_V(slotBuf[i])
+	CM_UPML_BODY_V(slotBuf[i], false)
 }
 
 kernel void cm_currents16_upml_x4(device float* I [[buffer(13)]], device const float* V [[buffer(14)]],
@@ -526,7 +573,7 @@ kernel void cm_currents16_upml_x4(device float* I [[buffer(13)]], device const f
                                   constant ulong& numSlots [[buffer(24)]],
                                   uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
 {
-	CM_UPML_BODY_I(slotBuf[i])
+	CM_UPML_BODY_I(slotBuf[i], false)
 }
 
 kernel void cm_voltages16_upml_ls_x4(device float* V [[buffer(0)]], device const float* I [[buffer(1)]],
@@ -542,7 +589,7 @@ kernel void cm_voltages16_upml_ls_x4(device float* V [[buffer(0)]], device const
                                      constant uint& slotSplit [[buffer(12)]],
                                      uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
 {
-	CM_UPML_BODY_V((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz))
+	CM_UPML_BODY_V((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz), false)
 }
 
 kernel void cm_currents16_upml_ls_x4(device float* I [[buffer(13)]], device const float* V [[buffer(14)]],
@@ -558,7 +605,39 @@ kernel void cm_currents16_upml_ls_x4(device float* I [[buffer(13)]], device cons
                                      constant uint& slotSplit [[buffer(25)]],
                                      uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
 {
-	CM_UPML_BODY_I((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz))
+	CM_UPML_BODY_I((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz), false)
+}
+
+kernel void packed_voltage(device float* V [[buffer(0)]], device const float* I [[buffer(1)]],
+                                     device const ushort* index [[buffer(2)]],
+                                     constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
+                                     device const WF_UpmlCombo* combos [[buffer(5)]],
+                                     device const WF_Prof* prof [[buffer(6)]],
+                                     device const uint2* lineSlot [[buffer(7)]],
+                                     device float* stateBuf [[buffer(8)]],
+                                     device const float4* gxyBuf [[buffer(9)]],
+                                     device const float* gz [[buffer(10)]],
+                                     constant ulong& numSlots [[buffer(11)]],
+                                     constant uint& slotSplit [[buffer(12)]],
+                                     uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
+{
+	CM_UPML_BODY_V((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz), true)
+}
+
+kernel void packed_current(device float* I [[buffer(13)]], device const float* V [[buffer(14)]],
+                                     device const ushort* index [[buffer(15)]],
+                                     constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
+                                     device const WF_UpmlCombo* combos [[buffer(18)]],
+                                     device const WF_Prof* prof [[buffer(19)]],
+                                     device const uint2* lineSlot [[buffer(20)]],
+                                     device float* stateBuf [[buffer(21)]],
+                                     device const float4* gxyBuf [[buffer(22)]],
+                                     device const float* gz [[buffer(23)]],
+                                     constant ulong& numSlots [[buffer(24)]],
+                                     constant uint& slotSplit [[buffer(25)]],
+                                     uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
+{
+	CM_UPML_BODY_I((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz), true)
 }
 
 //! The points [r.x, r.y) of a point operation that the filter passes (and any grouped entries in order)
