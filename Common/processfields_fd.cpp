@@ -20,11 +20,128 @@
 #include "tools/vtk_file_writer.h"
 #include "tools/hdf5_file_writer.h"
 #include "async_dumps.h"
+#include "tools/useful.h"
+#include "FDTD/engine_field_gather.h"
+#include "FDTD/engine_gpu.h"
+#include "FDTD/engine_interface_gpu_fdtd.h"
+#include <algorithm>
+#include <climits>
 #include <iomanip>
 #include <sstream>
 #include <string>
 
 using namespace std;
+
+namespace
+{
+//! The values of W frequencies at one node: the operations of std::complex<double> with real factors, element by element
+template <int W>
+struct FreqPack
+{
+	double v[2*W];
+
+	FreqPack& operator=(double val)
+	{
+		for (int i=0; i<W; ++i)
+		{
+			v[2*i] = val;
+			v[2*i+1] = 0.0;
+		}
+		return *this;
+	}
+	FreqPack& operator+=(const FreqPack& o) {for (int i=0; i<2*W; ++i) v[i] += o.v[i]; return *this;}
+	FreqPack& operator*=(double f) {for (int i=0; i<2*W; ++i) v[i] *= f; return *this;}
+	FreqPack& operator/=(double f) {for (int i=0; i<2*W; ++i) v[i] /= f; return *this;}
+	friend FreqPack operator+(FreqPack a, const FreqPack& b) {a += b; return a;}
+	friend FreqPack operator*(FreqPack a, double f) {a *= f; return a;}
+};
+
+//! Field_Gather_FDTD::EvaluateSums() for several frequencies at once
+/*!
+  The same interpolation (Engine_Interface_FDTD::InterpolateField()) of the same raw sums, so the
+  values are identical. But the positions and edge lengths of a node are looked up once for all
+  frequencies of a pack, and the lines of the dump are split over threads.
+  */
+class FieldSums
+{
+public:
+	FieldSums(const Engine_Interface_FDTD* eng_if, const Field_Gather_FDTD* gather, const unsigned int* numLines, unsigned int* const* posLines)
+		: m_EngIf(eng_if), m_Op(eng_if->GetFDTDOperator()), m_Gather(gather), m_NumLines(numLines), m_PosLines(posLines)
+	{
+		size_t start = 0;
+		for (int n=0; n<3; ++n)
+		{
+			for (int d=0; d<3; ++d)
+			{
+				const std::vector<unsigned int>& lines = gather->region.lines[n][d];
+				m_Pos[n][d].assign(m_Op->GetNumberOfLines(d, true), 0);
+				for (size_t l=0; l<lines.size(); ++l)
+					m_Pos[n][d].at(lines[l]) = l;
+			}
+			m_Start[n] = start;
+			m_Stride[n][1] = gather->region.lines[n][2].size();
+			m_Stride[n][0] = m_Stride[n][1]*gather->region.lines[n][1].size();
+			start += gather->region.Size(n);
+		}
+	}
+
+	template <int W>
+	void Evaluate(size_t line_start, size_t line_stop, const std::vector<std::complex<float>>* sums, ArrayLib::ArrayNIJK<std::complex<float>>* const* fields) const
+	{
+		const std::complex<float>* src[W];
+		std::complex<float>* dst[W];
+		for (int w=0; w<W; ++w)
+		{
+			src[w] = sums[w].data();
+			dst[w] = fields[w]->data();
+		}
+		const bool dual = m_Gather->HField();
+		auto raw = [&](unsigned int n, const unsigned int* p) -> FreqPack<W>
+		{
+			FreqPack<W> value;
+			const double delta = m_Op->GetEdgeLength(n, p, dual);
+			if (delta==0)
+			{
+				value = 0.0;
+				return value;
+			}
+			const size_t idx = m_Start[n] + m_Pos[n][0][p[0]]*m_Stride[n][0] + m_Pos[n][1][p[1]]*m_Stride[n][1] + m_Pos[n][2][p[2]];
+			for (int w=0; w<W; ++w)
+			{
+				value.v[2*w] = src[w][idx].real();
+				value.v[2*w+1] = src[w][idx].imag();
+			}
+			value /= delta;
+			return value;
+		};
+		const size_t nj = m_NumLines[1], nk = m_NumLines[2];
+		const size_t nodes = m_NumLines[0]*nj*nk;
+		FreqPack<W> out[3];
+		for (size_t l=line_start; l<line_stop; ++l)
+			for (size_t k=0; k<nk; ++k)
+			{
+				const unsigned int pos[3] = {m_PosLines[0][l/nj], m_PosLines[1][l%nj], m_PosLines[2][k]};
+				if (dual)
+					m_EngIf->InterpolateDualField(pos, out, raw);
+				else
+					m_EngIf->InterpolateField(pos, out, raw);
+				for (int n=0; n<3; ++n)
+					for (int w=0; w<W; ++w)
+						dst[w][n*nodes + l*nk + k] = std::complex<float>((float)out[n].v[2*w], (float)out[n].v[2*w+1]);
+			}
+	}
+
+protected:
+	const Engine_Interface_FDTD* m_EngIf;
+	const Operator* m_Op;
+	const Field_Gather_FDTD* m_Gather;
+	const unsigned int* m_NumLines;
+	unsigned int* const* m_PosLines;
+	std::vector<size_t> m_Pos[3][3];   //!< [n][direction][line]: position of the line in the region
+	size_t m_Start[3];
+	size_t m_Stride[3][2];
+};
+}
 
 ProcessFieldsFD::ProcessFieldsFD(Engine_Interface_Base* eng_if) : ProcessFields(eng_if)
 {
@@ -143,14 +260,63 @@ int ProcessFieldsFD::Process()
 
 void ProcessFieldsFD::AddSample(const ArrayLib::ArrayNIJK<FDTD_FLOAT>& field, const std::vector<std::complex<float>>& weights)
 {
+	// blocks of the field that stay in the cache for all frequencies, split over threads
 	const FDTD_FLOAT* field_td = field.data();
-	for (size_t n = 0; n<m_FD_Samples.size(); ++n)
+	const size_t N = field.size(), block = 4096;
+	const size_t blocks = (N+block-1)/block;
+	const size_t num_threads = std::max<size_t>(1, std::min<size_t>(std::min<size_t>(AvailableThreads(), N*weights.size()/32768), blocks));
+	RunDumpThreads(num_threads, [&](size_t t)
 	{
-		size_t N = m_FD_Fields.at(n)->size();
-		std::complex<float>* field_fd = m_FD_Fields.at(n)->data();
-		for (size_t ijk=0;ijk<N;++ijk)
-			field_fd[ijk] += field_td[ijk] * weights[n];
+		for (size_t b=blocks*t/num_threads; b<blocks*(t+1)/num_threads; ++b)
+			for (size_t n=0; n<weights.size(); ++n)
+			{
+				std::complex<float>* field_fd = m_FD_Fields[n]->data();
+				const std::complex<float> weight = weights[n];
+				const size_t stop = std::min(N, (b+1)*block);
+				for (size_t ijk=b*block; ijk<stop; ++ijk)
+					field_fd[ijk] += field_td[ijk] * weight;
+			}
+	});
+}
+
+bool ProcessFieldsFD::ReadFieldDFT()
+{
+	const Engine_Interface_GPU_FDTD* eng_if = dynamic_cast<const Engine_Interface_GPU_FDTD*>(m_Eng_Interface);
+	const Field_Gather_FDTD* gather = dynamic_cast<const Field_Gather_FDTD*>(m_Gather);
+	Engine_GPU* eng = eng_if ? dynamic_cast<Engine_GPU*>(eng_if->GetFDTDOperator()->GetEngine()) : NULL;
+	if (!eng || !gather || (eng!=eng_if->GetFDTDEngine()))
+		return m_Eng_Interface->ReadFieldDFT(m_FieldDFT, m_FD_Fields);
+
+	const size_t values = gather->region.Size();
+	const size_t lines = (size_t)numLines[0]*numLines[1];
+	const size_t num_threads = std::max<size_t>(1, std::min<size_t>(std::min<size_t>(AvailableThreads(), lines*numLines[2]/1024), lines));
+	const FieldSums eval(eng_if, gather, numLines, posLines);
+	// up to eight frequencies at once, fewer for large dumps: at most 64 MiB of sums, or one frequency
+	size_t width = 8;
+	while ((width>1) && (width*values*sizeof(std::complex<float>) > ((size_t)64<<20)))
+		width /= 2;
+	std::vector<std::complex<float>> sums[8];
+	for (size_t f=0; f<m_FD_Fields.size(); f+=width)
+	{
+		while (width>m_FD_Fields.size()-f)
+			width /= 2;
+		// from the engine on this thread only
+		for (size_t w=0; w<width; ++w)
+			if (!eng->ReadFieldDFT(m_FieldDFT, f+w, sums[w]) || (sums[w].size()!=values))
+				return false;
+		RunDumpThreads(num_threads, [&](size_t t)
+		{
+			const size_t start = lines*t/num_threads, stop = lines*(t+1)/num_threads;
+			switch (width)
+			{
+			case 8: eval.Evaluate<8>(start, stop, sums, &m_FD_Fields[f]); break;
+			case 4: eval.Evaluate<4>(start, stop, sums, &m_FD_Fields[f]); break;
+			case 2: eval.Evaluate<2>(start, stop, sums, &m_FD_Fields[f]); break;
+			default: eval.Evaluate<1>(start, stop, sums, &m_FD_Fields[f]); break;
+			}
+		});
 	}
+	return true;
 }
 
 void ProcessFieldsFD::FinishAsync()
@@ -170,7 +336,7 @@ void ProcessFieldsFD::PostProcess()
 {
 	if (Enabled==false) return;
 	FinishAsync();
-	if ((m_FieldDFT>=0) && !m_Eng_Interface->ReadFieldDFT(m_FieldDFT, m_FD_Fields))
+	if ((m_FieldDFT>=0) && !ReadFieldDFT())
 		cerr << "ProcessFieldsFD::PostProcess: can't read the frequency domain fields of the engine!" << endl;
 	DumpFDData();
 }
@@ -184,6 +350,17 @@ void ProcessFieldsFD::DumpFDData()
 		float* field = tmp_field.data();
 		double angle=0;
 		int Nr_Ph = 21;
+		const size_t size = tmp_field.size();
+		const size_t num_threads = std::max<size_t>(1, std::min<size_t>(AvailableThreads(), size/16384));
+		// field[ijk] = fn(ijk) for all values
+		auto calc = [&](auto fn)
+		{
+			RunDumpThreads(num_threads, [&](size_t t)
+			{
+				for (size_t ijk=size*t/num_threads; ijk<size*(t+1)/num_threads; ++ijk)
+					field[ijk] = fn(ijk);
+			});
+		};
 
 		for (size_t n = 0; n<m_FD_Samples.size(); ++n)
 		{
@@ -195,15 +372,13 @@ void ProcessFieldsFD::DumpFDData()
 			else
 				str_freq = std::to_string(freq);
 
-			size_t N = m_FD_Fields.at(n)->size();
 			field_fd = m_FD_Fields.at(n)->data();
 			//dump multiple phase to vtk-files
 			for (int p=0; p<Nr_Ph; ++p)
 			{
 				angle = 2.0 * PI * p / Nr_Ph;
 				std::complex<float> exp_jwt = std::exp( (std::complex<float>)(I_UNIT * angle) );
-				for (size_t ijk=0;ijk<N;++ijk)
-					field[ijk] = real(field_fd[ijk] * exp_jwt);
+				calc([&](size_t ijk) {return real(field_fd[ijk] * exp_jwt);});
 
 				stringstream ss;
 				ss << m_filename << fixed << "_f=" << str_freq << "_p=" << std::setw( 3 ) << std::setfill( '0' ) <<(int)(angle * 180 / PI);
@@ -217,8 +392,7 @@ void ProcessFieldsFD::DumpFDData()
 
 			{
 				//dump magnitude to vtk-files
-				for (size_t ijk=0;ijk<N;++ijk)
-					field[ijk] = abs(field_fd[ijk]);
+				calc([&](size_t ijk) {return abs(field_fd[ijk]);});
 
 				stringstream ss;
 				ss << m_filename << fixed << "_f=" << str_freq << "_abs";
@@ -231,8 +405,7 @@ void ProcessFieldsFD::DumpFDData()
 
 			{
 				//dump phase to vtk-files
-				for (size_t ijk=0;ijk<N;++ijk)
-					field[ijk] = arg(field_fd[ijk]);
+				calc([&](size_t ijk) {return arg(field_fd[ijk]);});
 
 				stringstream ss;
 				ss << m_filename << fixed << "_f=" << str_freq << "_arg";
@@ -248,6 +421,8 @@ void ProcessFieldsFD::DumpFDData()
 
 	if (m_fileType==HDF5_FILETYPE)
 	{
+		// open the file once for all frequencies, not twice for each
+		m_HDF5_Dump_File->SetKeepOpen(true);
 		for (size_t n = 0; n<m_FD_Samples.size(); ++n)
 		{
 			stringstream ss;
@@ -266,6 +441,7 @@ void ProcessFieldsFD::DumpFDData()
 			else if (m_HDF5_Dump_File->WriteAttribute("/FieldData/FD/"+ss.str(), "frequency", m_FD_Samples.at(n))==false)
 				cerr << "ProcessFieldsFD::Process: can't dump to file...! " << endl;
 		}
+		m_HDF5_Dump_File->SetKeepOpen(false);
 		return;
 	}
 

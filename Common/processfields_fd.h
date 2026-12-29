@@ -46,6 +46,9 @@ protected:
 	//! Add \a weights[n] times \a field to the frequency domain field n
 	void AddSample(const ArrayLib::ArrayNIJK<FDTD_FLOAT>& field, const std::vector<std::complex<float>>& weights);
 
+	//! The sums kept by the engine as the frequency domain fields, see Engine_Interface_Base::ReadFieldDFT()
+	bool ReadFieldDFT();
+
 	//! frequency domain field storage
 	std::vector<ArrayLib::ArrayNIJK<std::complex<float>>*> m_FD_Fields;
 

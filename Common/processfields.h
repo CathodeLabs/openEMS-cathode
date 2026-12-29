@@ -18,6 +18,8 @@
 #ifndef PROCESSFIELDS_H
 #define PROCESSFIELDS_H
 
+#include <functional>
+
 #include "processing.h"
 #include "tools/array_ops.h"
 #include "tools/arraylib/array_nijk.h"
@@ -102,6 +104,9 @@ protected:
 	Engine_Field_Gather* m_Gather;
 	bool m_GatherTried;
 	double* discLines[3];		//mesh disc lines to dump
+
+	//! Call fn(t) for t in [0, n) on the threads kept for the field dumps, t=0 on the calling thread; fn must not throw
+	static void RunDumpThreads(size_t n, const std::function<void(size_t)>& fn);
 
 	//! Calculate and return the defined field. Caller has to cleanup the array.
 	//! Calculate the dumped field, from the fields \a src (a snapshot, see Engine_Field_Gather::Evaluate()) or the current fields (NULL)

@@ -234,9 +234,10 @@ void VTK_File_Writer::AddVectorField(string fieldname, ArrayLib::ArrayNIJK<float
 	f.name = fieldname;
 	f.components = 3;
 	f.values.resize(3*m_MeshLines[0].size()*m_MeshLines[1].size()*m_MeshLines[2].size());
-	size_t id=0;
-	for (unsigned int k=0;k<m_MeshLines[2].size();++k)
-	{
+	// the planes are independent, a thread per 64 Ki values or more
+	const unsigned int threads = (unsigned int)max<size_t>(1, min<size_t>(AvailableThreads(), f.values.size()/65536));
+	ParallelForEach(m_MeshLines[2].size(), threads, [&](unsigned int, size_t k) {
+		size_t id = 3*k*m_MeshLines[1].size()*m_MeshLines[0].size();
 		for (unsigned int j=0;j<m_MeshLines[1].size();++j)
 		{
 			float cos_a = cos(m_MeshLines[1].at(j)); //needed only for m_MeshType==1 (cylindrical mesh)
@@ -257,7 +258,7 @@ void VTK_File_Writer::AddVectorField(string fieldname, ArrayLib::ArrayNIJK<float
 				}
 			}
 		}
-	}
+	});
 	ClearField(fieldname);
 	m_Fields.push_back(std::move(f));
 }
@@ -315,7 +316,11 @@ bool VTK_File_Writer::Write()
 	}
 
 	string filename = GetTimestepFilename() + ext;
-	ofstream file(filename.c_str(), ios::binary);
+	// a large buffer: the default one takes a system call every few KiB
+	vector<char> buffer(1<<20);
+	ofstream file;
+	file.rdbuf()->pubsetbuf(buffer.data(), buffer.size());
+	file.open(filename.c_str(), ios::binary);
 	if (!file.is_open())
 	{
 		cerr << "VTK_File_Writer::Write: Error, can't open file: " << filename << endl;

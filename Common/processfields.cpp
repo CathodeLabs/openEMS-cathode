@@ -374,6 +374,17 @@ protected:
 };
 }
 
+void ProcessFields::RunDumpThreads(size_t n, const std::function<void(size_t)>& fn)
+{
+	if (n<=1)
+	{
+		if (n==1)
+			fn(0);
+		return;
+	}
+	DumpThreads::Get().Run(n, fn);
+}
+
 const Engine_Field_Gather* ProcessFields::GetGather()
 {
 	const DumpType type = FieldDumpType();
