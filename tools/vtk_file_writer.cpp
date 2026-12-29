@@ -29,6 +29,9 @@ using namespace std;
 #include <utility>
 
 #include <zlib.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace
 {
@@ -63,6 +66,27 @@ void Base64(ostream& out, const unsigned char* data, size_t n)
 	char buf[16384];
 	size_t used = 0;
 	size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+	// Deinterleave sixteen triples, then look up all four sextets in the same alphabet.
+	const uint8x16x4_t alphabet = vld1q_u8_x4(reinterpret_cast<const uint8_t*>(table));
+	for (; i+48<=n; i+=48)
+	{
+		const uint8x16x3_t in = vld3q_u8(data+i);
+		const uint8x16_t mask = vdupq_n_u8(63);
+		uint8x16x4_t out4;
+		out4.val[0] = vqtbl4q_u8(alphabet, vshrq_n_u8(in.val[0], 2));
+		out4.val[1] = vqtbl4q_u8(alphabet, vandq_u8(mask, vsliq_n_u8(vshrq_n_u8(in.val[1], 4), in.val[0], 4)));
+		out4.val[2] = vqtbl4q_u8(alphabet, vandq_u8(mask, vsliq_n_u8(vshrq_n_u8(in.val[2], 6), in.val[1], 2)));
+		out4.val[3] = vqtbl4q_u8(alphabet, vandq_u8(mask, in.val[2]));
+		vst4q_u8(reinterpret_cast<uint8_t*>(buf+used), out4);
+		used += 64;
+		if (used==sizeof(buf))
+		{
+			out.write(buf, used);
+			used = 0;
+		}
+	}
+#endif
 	for (; i+2<n; i+=3)
 	{
 		uint32_t v = (uint32_t(data[i])<<16) | (uint32_t(data[i+1])<<8) | data[i+2];
@@ -106,6 +130,8 @@ bool WriteCompressed(ostream& out, const void* data, size_t bytes)
 	const unsigned int threads = nblocks<4 ? 1 : (unsigned int)min<size_t>(AvailableThreads(), max<size_t>(2, nblocks/4));
 	const size_t batch = min(nblocks, threads==1 ? size_t(1) : size_t(256));
 	const size_t bound = compressBound(block);
+	// Avoid reallocating and copying the first batch as the compressed blocks arrive.
+	compressed.reserve(min(bytes, batch*bound));
 	vector<unsigned char> buf(batch*bound);
 	const unsigned char* src = static_cast<const unsigned char*>(data);
 	for (size_t first=0; first<nblocks; first+=batch)
