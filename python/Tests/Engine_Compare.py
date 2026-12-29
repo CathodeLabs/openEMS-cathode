@@ -640,6 +640,17 @@ def case_pml_graded():
     return FDTD, CSX
 
 
+def case_pml_material_edge():
+    """A graded dielectric extends through the PML beside empty columns with changing z spacing."""
+    FDTD, CSX = case_pml()
+    CSX.GetGrid().AddLine('z', [-13.5, -12.5, 9.5])
+    mat = CSX.AddMaterial('edge', epsilon=2.1, kappa=0.003)
+    mat.SetMaterialWeight(epsilon='1+0.1*sin(z)')
+    mat.AddBox([-20, -20, -20], [20, -1, 20])
+    CSX.AddDump('side', dump_type=0, file_type=1).AddBox([-12, -15, -15], [-12, 15, 15])
+    return FDTD, CSX
+
+
 def run_captured(case, Sim_Path, engine):
     """ Run a case with the given engine, return the openEMS console output """
     FDTD, CSX = case()
@@ -752,6 +763,7 @@ cases = [('excitation',             case_excitation),
          ('coax_resonator',         case_coax_resonator),
          ('graded_mesh',            case_graded_mesh),
          ('pml_graded',             case_pml_graded),
+         ('pml_material_edge',      case_pml_material_edge),
          ('dumps_snapshot_host_dft', case_dumps_snapshot),
          ('sar',                    case_sar)]
 
