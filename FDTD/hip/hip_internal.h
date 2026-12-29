@@ -105,7 +105,7 @@ struct CM_Packed
 	const float* coef_m;     //!< the factor of m: the profiles, then 1
 	const float4* gxy;       //!< CM_Field::gxy, interleaved
 	const float4* gz;        //!< CM_Field::gz, interleaved
-	const uint4* line;       //!< per (x, y): the state slot of z=0, the first z after the gap, the nodes without state in it
+	const uint4* line;       //!< per (x, y), for the UPML nodes: the state slot of z=0, the first z after the gap, the nodes without state in it
 	bool general;            //!< other nodes with state run cm_update_voltages() and cm_update_currents()
 };
 enum {CMP_STATELESS = 1, CMP_UPML3 = 2, CMP_PROFILE = 4};

@@ -181,19 +181,21 @@ __global__ void cmp_currents(float* __restrict__ I, const float* __restrict__ V,
 	cmp_update<A>(I, head, flags, P, F, idx, i, sN, line, z, c0, c1, c2);
 }
 
-//! The state slots of each line along z for CM_Packed::line; false: a line with more than one gap between its nodes with state
-static bool PackSlots(const GPU_CellModel::Field& src, unsigned int nz, std::vector<uint4>& line)
+//! The state slots of the CMP_UPML3 nodes of each line along z for CM_Packed::line, \a upml per combination: whether its nodes are.
+//! false: a line whose slots jump more than once
+static bool PackSlots(const GPU_CellModel::Field& src, unsigned int nz, const std::vector<uint8_t>& upml, std::vector<uint4>& line)
 {
 	std::atomic<bool> good(true);
 	HIP_Parallel(line.size(), [&](size_t begin, size_t end) {
 		for (size_t l=begin; l<end && good; ++l)
 		{
 			const uint32_t* slot = src.slot.data() + l*nz;
+			const uint32_t* index = src.index.data() + l*nz;
 			uint4 ln = make_uint4(0, nz, 0, 0);
 			bool first = true;
 			for (unsigned int z=0; z<nz; ++z)
 			{
-				if (slot[z]==UINT32_MAX)
+				if ((slot[z]==UINT32_MAX) || !upml[index[z]])
 					continue;
 				if (first)
 					ln.x = slot[z] - z;   // modulo 2^32
@@ -217,9 +219,6 @@ static bool PackModel(GPU_Backend_HIP::Impl* d, int f, const GPU_CellModel::Fiel
 {
 	const unsigned int nz = d->dim.nz;
 	const size_t lines = (size_t)d->dim.nx*d->dim.ny;
-	std::vector<uint4> line(lines, make_uint4(0, nz, 0, 0));
-	if ((src.numSlots>0) && !PackSlots(src, nz, line))
-		return false;
 	std::vector<float4> coef(src.profile[1].size());
 	std::vector<float> coef_m(src.profile[0]);
 	for (size_t p=0; p<coef.size(); ++p)
@@ -229,6 +228,7 @@ static bool PackModel(GPU_Backend_HIP::Impl* d, int f, const GPU_CellModel::Fiel
 	std::map<std::tuple<float, float, float, float>, int> constants;
 	std::vector<float4> head, vv;
 	std::vector<int4> base;
+	std::vector<uint8_t> upml3;
 	for (const CM_Combo& cb : src.combos)
 	{
 		uint32_t flags = 0, zero = 0;
@@ -262,6 +262,7 @@ static bool PackModel(GPU_Backend_HIP::Impl* d, int f, const GPU_CellModel::Fiel
 			flags = CMP_STATELESS;
 		if (!upml && !stateless)
 			P.general = true;
+		upml3.push_back(upml);
 		auto bits = [](uint32_t u) {float v; memcpy(&v, &u, sizeof(v)); return v;};
 		auto loss = [&cb](int n) {return (cb.cls[n]==CM_LOSSLESS) ? 1.0f : cb.vv[n];};
 		head.push_back(make_float4(cb.m[0], cb.m[1], cb.m[2], bits(flags)));
@@ -269,6 +270,9 @@ static bool PackModel(GPU_Backend_HIP::Impl* d, int f, const GPU_CellModel::Fiel
 		base.push_back(make_int4(b[0], b[1], b[2], 0));
 	}
 	if (coef.size()>INT32_MAX)
+		return false;
+	std::vector<uint4> line(lines, make_uint4(0, nz, 0, 0));
+	if ((src.numSlots>0) && !PackSlots(src, nz, upml3, line))
 		return false;
 	std::vector<float4> gxy(lines), gz(nz);
 	for (size_t l=0; l<lines; ++l)
