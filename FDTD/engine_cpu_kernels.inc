@@ -587,8 +587,8 @@ static ENGINE_CPU_NOINLINE void UpdateCurrentsFused(unsigned int fk0, unsigned i
 	}
 }
 
-//! Fused 3-component UPML update (dynamic mask in 1..7, NOINLINE to keep code tiny)
-template <bool IsCurr, bool UniformGf>
+//! The common three-flux slab needs no per-component mask checks in the vector loop.
+template <bool IsCurr, bool UniformGf, bool ThreeFlux = false>
 static ENGINE_CPU_NOINLINE void UpdateUpmlFused(unsigned int fk0, unsigned int fk1,
                                                 float* __restrict X0, float* __restrict X1, float* __restrict X2,
                                                 const float* __restrict Y0, const float* __restrict Y1, const float* __restrict Y2,
@@ -602,7 +602,7 @@ static ENGINE_CPU_NOINLINE void UpdateUpmlFused(unsigned int fk0, unsigned int f
 	const float uvv0 = up.uvv[0], uvv1 = up.uvv[1], uvv2 = up.uvv[2];
 	const float ufo0 = up.ufo[0], ufo1 = up.ufo[1], ufo2 = up.ufo[2];
 	const float ufn0 = up.ufn[0], ufn1 = up.ufn[1], ufn2 = up.ufn[2];
-	const uint8_t mask = seg.mask;
+	const uint8_t mask = ThreeFlux ? 7u : seg.mask;
 	const float* __restrict Y0_d1 = Y0 + d1;
 	const float* __restrict Y2_d1 = Y2 + d1;
 	const float* __restrict Y1_d0 = Y1 + d0;
@@ -1437,6 +1437,32 @@ static ENGINE_CPU_NOINLINE void UpdateVIUpml1Fused(unsigned int fk0, unsigned in
 // Per-segment and per-line dispatchers (tiny stack, clean calls to leaf kernels)
 // ============================================================================
 
+#if defined(OPENEMS_CPU_HAS_NEON)
+template<bool IsCurr>
+static inline void UpdateUpml4(const Engine_CPU_Kernel::Upml4& pack, unsigned int k,
+                               float* X0, float* X1, float* X2, const float* Y0, const float* Y1, const float* Y2,
+                               ptrdiff_t d0, ptrdiff_t d1, float* F0, float* F1, float* F2)
+{
+	const float32x4_t y0 = vld1q_f32(Y0+k), y1 = vld1q_f32(Y1+k), y2 = vld1q_f32(Y2+k);
+	auto shifted = [&](const float* y, float32x4_t v) {
+		if constexpr (IsCurr)
+			return vld1q_f32(y+k+1);
+		return k ? vld1q_f32(y+k-1) : vextq_f32(vdupq_n_f32(y[0]), v, 3);
+	};
+	auto update = [&](int n, float* x, float* state, float32x4_t c) ENGINE_CPU_LAMBDA_INLINE {
+		float* flux = state + pack.state[n];
+		const float32x4_t f = vld1q_f32(flux);
+		const float32x4_t fn = vaddq_f32(vmulq_f32(vld1q_f32(pack.vv[n]), f), vmulq_f32(vld1q_f32(pack.ag[n]), c));
+		const float32x4_t xf = vsubq_f32(vmulq_f32(vld1q_f32(pack.uvv[n]), vld1q_f32(x+k)), vmulq_f32(vld1q_f32(pack.ufo[n]), f));
+		vst1q_f32(x+k, vaddq_f32(xf, vmulq_f32(vld1q_f32(pack.ufn[n]), fn)));
+		vst1q_f32(flux, fn);
+	};
+	update(0, X0, F0, vaddq_f32(vsubq_f32(vsubq_f32(y2, vld1q_f32(Y2+k+d1)), y1), shifted(Y1, y1)));
+	update(1, X1, F1, vaddq_f32(vsubq_f32(vsubq_f32(y0, shifted(Y0, y0)), y2), vld1q_f32(Y2+k+d0)));
+	update(2, X2, F2, vaddq_f32(vsubq_f32(vsubq_f32(y1, vld1q_f32(Y1+k+d0)), y0), vld1q_f32(Y0+k+d1)));
+}
+#endif
+
 static inline void ExecVoltageSeg(const Engine_CPU_Kernel& k, const unsigned int pos[3], size_t base, size_t line,
                                   int c0, int c1, int c2, ptrdiff_t d0, ptrdiff_t d1,
                                   const Engine_CPU_Kernel::FastSeg& seg, unsigned int fk0, unsigned int fk1, bool uniAll)
@@ -1465,12 +1491,24 @@ static inline void ExecVoltageSeg(const Engine_CPU_Kernel& k, const unsigned int
 		if (uniAll) UpdateVoltagesFused<true, true>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, cc0.gf, cc1.gf, cc2.gf);
 		else        UpdateVoltagesFused<true, false>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, cc0.gf, cc1.gf, cc2.gf);
 		break;
+#if defined(OPENEMS_CPU_HAS_NEON)
+	case Engine_CPU_Kernel::FastSeg::UPML4:
+		if (fk1 - fk0 == 4)
+			UpdateUpml4<false>(k.upml4[0][seg.aux], fk0, V0, V1, V2, I0, I1, I2, d0, d1, cc0.state, cc1.state, cc2.state);
+		else
+			UpdateVoltagesLineRange(k, pos, base, line, fk0, fk1);
+		break;
+#endif
 	case Engine_CPU_Kernel::FastSeg::UPML:
 	{
 		const Engine_CPU_Kernel::FastUpml& up = k.fastUpml[0][seg.aux];
 		float* F0 = (seg.mask & 1) ? (cc0.state + (ptrdiff_t)up.stateOff[0]) : nullptr;
 		float* F1 = (seg.mask & 2) ? (cc1.state + (ptrdiff_t)up.stateOff[1]) : nullptr;
 		float* F2 = (seg.mask & 4) ? (cc2.state + (ptrdiff_t)up.stateOff[2]) : nullptr;
+#if defined(OPENEMS_CPU_HAS_NEON)
+		if (uniAll && seg.mask==7) UpdateUpmlFused<false, true, true>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, up, F0, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+		else
+#endif
 		if (uniAll) UpdateUpmlFused<false, true>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, up, F0, F1, F2, cc0.gf, cc1.gf, cc2.gf);
 		else        UpdateUpmlFused<false, false>(fk0, fk1, V0, V1, V2, I0, I1, I2, d0, d1, seg, up, F0, F1, F2, cc0.gf, cc1.gf, cc2.gf);
 		break;
@@ -1520,12 +1558,24 @@ static inline void ExecCurrentSeg(const Engine_CPU_Kernel& k, const unsigned int
 		if (uniAll) UpdateCurrentsFused<true, true>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, cc0.gf, cc1.gf, cc2.gf);
 		else        UpdateCurrentsFused<true, false>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, cc0.gf, cc1.gf, cc2.gf);
 		break;
+#if defined(OPENEMS_CPU_HAS_NEON)
+	case Engine_CPU_Kernel::FastSeg::UPML4:
+		if (fk1 - fk0 == 4)
+			UpdateUpml4<true>(k.upml4[1][seg.aux], fk0, I0, I1, I2, V0, V1, V2, d0, d1, cc0.state, cc1.state, cc2.state);
+		else
+			UpdateCurrentsLineRange(k, pos, base, line, fk0, fk1);
+		break;
+#endif
 	case Engine_CPU_Kernel::FastSeg::UPML:
 	{
 		const Engine_CPU_Kernel::FastUpml& up = k.fastUpml[1][seg.aux];
 		float* F0 = (seg.mask & 1) ? (cc0.state + (ptrdiff_t)up.stateOff[0]) : nullptr;
 		float* F1 = (seg.mask & 2) ? (cc1.state + (ptrdiff_t)up.stateOff[1]) : nullptr;
 		float* F2 = (seg.mask & 4) ? (cc2.state + (ptrdiff_t)up.stateOff[2]) : nullptr;
+#if defined(OPENEMS_CPU_HAS_NEON)
+		if (uniAll && seg.mask==7) UpdateUpmlFused<true, true, true>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, up, F0, F1, F2, cc0.gf, cc1.gf, cc2.gf);
+		else
+#endif
 		if (uniAll) UpdateUpmlFused<true, true>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, up, F0, F1, F2, cc0.gf, cc1.gf, cc2.gf);
 		else        UpdateUpmlFused<true, false>(fk0, fk1, I0, I1, I2, V0, V1, V2, d0, d1, seg, up, F0, F1, F2, cc0.gf, cc1.gf, cc2.gf);
 		break;

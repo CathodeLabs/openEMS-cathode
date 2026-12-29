@@ -133,6 +133,7 @@ void Engine_CPU::Reset()
 		m_FastFirst[f].clear();
 		m_FastUpml[f].clear();
 		m_FastProf[f].clear();
+		m_Upml4[f].clear();
 	}
 }
 
@@ -275,6 +276,7 @@ void Engine_CPU::InitKernels()
 			std::vector<Engine_CPU_Kernel::FastSeg> segs;
 			std::vector<Engine_CPU_Kernel::FastUpml> upml;
 			std::vector<Engine_CPU_Kernel::FastProf> prof;
+			std::vector<Engine_CPU_Kernel::Upml4> upml4;
 			std::vector<uint32_t> counts;
 			size_t s0 = 0, s1 = 0;
 		};
@@ -303,6 +305,45 @@ void Engine_CPU::InitKernels()
 				fs.cls = Engine_CPU_Kernel::FastSeg::FALLBACK;
 				tb.segs.push_back(fs);
 			};
+#if defined(__aarch64__) || defined(_M_ARM64)
+			// At the edges of a PML slab the coefficients can change every cell.
+			// Gather four consecutive singletons only when all three flux arrays
+			// are contiguous. Their four auxiliary records are the last ones.
+			auto packEdge = [&](size_t lineStart, uint32_t posK, const Engine_CPU_Kernel::FastUpml& fu) {
+				if (tb.segs.size()<lineStart+4 || posK<3)
+					return;
+				auto* group = &tb.segs[tb.segs.size()-4];
+				for (unsigned int i=0; i<3; ++i)
+				{
+					const auto& seg = group[i];
+					if (seg.cls!=Engine_CPU_Kernel::FastSeg::UPML || seg.mask!=7 ||
+					    seg.k0!=posK-3+i || seg.k1!=seg.k0+1)
+						return;
+					for (int j=0; j<3; ++j)
+						if (tb.upml[seg.aux].stateOff[j]!=fu.stateOff[j])
+							return;
+				}
+				Engine_CPU_Kernel::Upml4& pack = tb.upml4.emplace_back();
+				for (int j=0; j<3; ++j)
+				{
+					pack.state[j] = fu.stateOff[j] + group[0].k0;
+					for (int i=0; i<4; ++i)
+					{
+						const auto& up = tb.upml[group[i].aux];
+						pack.vv[j][i] = group[i].vv[j];
+						pack.ag[j][i] = uniAll ? group[i].a[j] : group[i].a[j]*cc[j]->gf[group[i].k0];
+						pack.uvv[j][i] = up.uvv[j];
+						pack.ufo[j][i] = up.ufo[j];
+						pack.ufn[j][i] = up.ufn[j];
+					}
+				}
+				group[0].k1 = posK+1;
+				group[0].cls = Engine_CPU_Kernel::FastSeg::UPML4;
+				group[0].aux = (uint32_t)(tb.upml4.size()-1);
+				tb.upml.resize(tb.upml.size()-4);
+				tb.segs.resize(tb.segs.size()-3);
+			};
+#endif
 			for (size_t s = s0; s < s1; ++s)
 			{
 				const double gS[3] = { cc[0]->gS[s], cc[1]->gS[s], cc[2]->gS[s] };
@@ -432,6 +473,10 @@ void Engine_CPU::InitKernels()
 							fs.mask = umask;
 							tb.upml.push_back(fu);
 							tb.segs.push_back(fs);
+#if defined(__aarch64__) || defined(_M_ARM64)
+							if (umask==7 && nextK==posK+1)
+								packEdge(lineStart, posK, fu);
+#endif
 						}
 						else if (hasProf && allProfOrSimple)
 						{
@@ -504,16 +549,18 @@ void Engine_CPU::InitKernels()
 				}
 			}
 		});
-		size_t totalSegs = 0, totalUpml = 0, totalProf = 0;
+		size_t totalSegs = 0, totalUpml = 0, totalProf = 0, total4 = 0;
 		for (unsigned int tid = 0; tid < nt; ++tid)
 		{
 			totalSegs += bufs[tid].segs.size();
 			totalUpml += bufs[tid].upml.size();
 			totalProf += bufs[tid].prof.size();
+			total4 += bufs[tid].upml4.size();
 		}
 		m_FastSegs[f].clear(); m_FastSegs[f].reserve(totalSegs);
 		m_FastUpml[f].clear(); m_FastUpml[f].reserve(totalUpml);
 		m_FastProf[f].clear(); m_FastProf[f].reserve(totalProf);
+		m_Upml4[f].clear(); m_Upml4[f].reserve(total4);
 		m_FastFirst[f].assign(totalLines + 1, 0);
 		size_t segBase = 0, upmlBase = 0, profBase = 0;
 		for (unsigned int tid = 0; tid < nt; ++tid)
@@ -525,10 +572,13 @@ void Engine_CPU::InitKernels()
 					fs.aux += (uint32_t)upmlBase;
 				else if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML_PROFILE)
 					fs.aux += (uint32_t)profBase;
+				else if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML4)
+					fs.aux += (uint32_t)m_Upml4[f].size();
 			}
 			m_FastSegs[f].insert(m_FastSegs[f].end(), tb.segs.begin(), tb.segs.end());
 			m_FastUpml[f].insert(m_FastUpml[f].end(), tb.upml.begin(), tb.upml.end());
 			m_FastProf[f].insert(m_FastProf[f].end(), tb.prof.begin(), tb.prof.end());
+			m_Upml4[f].insert(m_Upml4[f].end(), tb.upml4.begin(), tb.upml4.end());
 			size_t cur = segBase;
 			for (size_t i = 0; i < tb.counts.size(); ++i)
 			{
@@ -545,6 +595,7 @@ void Engine_CPU::InitKernels()
 		k.fastFirst[f] = m_FastFirst[f].data();
 		k.fastUpml[f] = m_FastUpml[f].data();
 		k.fastProf[f] = m_FastProf[f].data();
+		k.upml4[f] = m_Upml4[f].data();
 	}
 
 	// the instruction set: AVX2 and FMA if the CPU has both (OPENEMS_CPU_ISA=generic overrides)

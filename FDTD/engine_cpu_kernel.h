@@ -54,7 +54,7 @@ struct Engine_CPU_Kernel
 	//! Compact per-line fused 3-component segment along fast axis F (cyclic components c0=(F+1)%3, c1=(F+2)%3, c2=F)
 	struct FastSeg
 	{
-		enum Class : uint8_t {NONE = 0, LOSSLESS = 1, LOSSY = 2, UPML = 3, UPML_PROFILE = 4, FALLBACK = 5, MIXED = 6};
+		enum Class : uint8_t {NONE = 0, LOSSLESS = 1, LOSSY = 2, UPML = 3, UPML_PROFILE = 4, FALLBACK = 5, MIXED = 6, UPML4 = 7};
 		uint32_t k0, k1;         //!< fast-axis range [k0, k1)
 		uint32_t aux;            //!< index into fastUpml[f] (UPML) or fastProf[f] (UPML_PROFILE)
 		uint8_t cls;             //!< FastSeg::Class
@@ -80,6 +80,13 @@ struct Engine_CPU_Kernel
 		bool constant[3];        //!< true for a constant component mixed with a UPML profile
 		uint8_t pad;
 	};
+	//! Four adjacent single-cell UPML runs, transposed for a contiguous SIMD load.
+	struct Upml4
+	{
+		float vv[3][4], ag[3][4], uvv[3][4], ufo[3][4], ufn[3][4];
+		uint64_t state[3];   //!< first state index in the group
+	};
+	const Upml4* upml4[2];
 	const FastSeg* fastSegs[2];   //!< [voltages, currents] packed fused segments
 	const uint64_t* fastFirst[2]; //!< [voltages, currents] first segment index per line (size nS*nM + 1)
 	const FastUpml* fastUpml[2];  //!< [voltages, currents] UPML aux data

@@ -140,6 +140,7 @@ protected:
 	std::vector<uint64_t> m_FastFirst[2];
 	std::vector<Engine_CPU_Kernel::FastUpml> m_FastUpml[2];
 	std::vector<Engine_CPU_Kernel::FastProf> m_FastProf[2];
+	std::vector<Engine_CPU_Kernel::Upml4> m_Upml4[2];
 
 	int m_FastAxis;
 	int m_SplitAxis;     //!< the slowest axis
