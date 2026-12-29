@@ -25,6 +25,7 @@
 #include <hdf5.h>
 #include <boost/algorithm/string.hpp>
 #include <clocale>
+#include <limits>
 #include <vector>
 #include <cmath>
 #include <complex>
@@ -48,6 +49,30 @@ struct H5FileGuard
 	H5FileGuard& operator=(const H5FileGuard&) = delete;
 };
 
+// H5Aread transfers the entire attribute, even when the destination is a scalar.
+static bool ReadSingleValue(hid_t attr, hid_t type, void* value)
+{
+	hid_t space = H5Aget_space(attr);
+	if (space < 0)
+		return false;
+	const bool single = H5Sget_simple_extent_npoints(space) == 1;
+	H5Sclose(space);
+	return single && H5Aread(attr, type, value) >= 0;
+}
+
+// Check extents before converting to ArrayNIJK indices or allocating storage.
+static bool VectorShapeFits(const hsize_t* dims)
+{
+	size_t remaining = std::numeric_limits<size_t>::max() / (3 * sizeof(std::complex<float>));
+	for (int n=1; n<4; ++n)
+	{
+		if (dims[n]==0 || dims[n]>std::numeric_limits<unsigned int>::max() || dims[n]>remaining)
+			return false;
+		remaining /= dims[n];
+	}
+	return dims[0]==3;
+}
+
 static bool IsNonLegacyH5(hid_t file)
 {
 	if (file < 0)
@@ -59,7 +84,7 @@ static bool IsNonLegacyH5(hid_t file)
 		return false;
 	hid_t type = H5Aget_type(attr);
 	double ver = 0.0;
-	bool ok = (type >= 0 && H5Tequal(type, H5T_NATIVE_DOUBLE) > 0 && H5Aread(attr, type, &ver) >= 0);
+	bool ok = (type >= 0 && H5Tequal(type, H5T_NATIVE_DOUBLE) > 0 && ReadSingleValue(attr, type, &ver));
 	if (type >= 0) H5Tclose(type);
 	H5Aclose(attr);
 	if (!ok)
@@ -72,8 +97,8 @@ static bool IsNonLegacyH5(hid_t file)
 	if (lattr < 0)
 		return false;
 	hid_t ltype = H5Aget_type(lattr);
-	bool legacy = true;
-	ok = (ltype >= 0 && H5Tequal(ltype, H5T_NATIVE_HBOOL) > 0 && H5Aread(lattr, ltype, &legacy) >= 0);
+	hbool_t legacy = true;
+	ok = (ltype >= 0 && H5Tequal(ltype, H5T_NATIVE_HBOOL) > 0 && ReadSingleValue(lattr, ltype, &legacy));
 	if (ltype >= 0) H5Tclose(ltype);
 	H5Aclose(lattr);
 	return ok && !legacy;
@@ -98,7 +123,7 @@ static bool ReadFDVectorFast(hid_t file, size_t idx, ArrayLib::ArrayNIJK<std::co
 	int ndims = H5Sget_simple_extent_ndims(space);
 	hsize_t dims[4] = {0, 0, 0, 0};
 	bool ok = false;
-	if (typeOk && ndims == 4 && H5Sget_simple_extent_dims(space, dims, NULL) == 4 && dims[0] == 3)
+	if (typeOk && ndims == 4 && H5Sget_simple_extent_dims(space, dims, NULL) == 4 && VectorShapeFits(dims))
 	{
 		unsigned int ui_dim[3] = {(unsigned int)dims[1], (unsigned int)dims[2], (unsigned int)dims[3]};
 		data.Init(ds_name, ui_dim);
@@ -162,7 +187,7 @@ static bool CalcFDVectorDataFast(const string& filename,
 			if (attr >= 0)
 			{
 				hid_t atype = H5Aget_type(attr);
-				ok = (atype >= 0 && H5Tequal(atype, H5T_NATIVE_FLOAT) > 0 && H5Aread(attr, atype, &tval) >= 0);
+				ok = (atype >= 0 && H5Tequal(atype, H5T_NATIVE_FLOAT) > 0 && ReadSingleValue(attr, atype, &tval));
 				if (atype >= 0) H5Tclose(atype);
 				H5Aclose(attr);
 			}
@@ -174,7 +199,7 @@ static bool CalcFDVectorDataFast(const string& filename,
 			hsize_t dims[4] = {0, 0, 0, 0};
 			ok = (type >= 0 && space >= 0 && H5Tequal(type, H5T_NATIVE_FLOAT) > 0 &&
 			      H5Sget_simple_extent_ndims(space) == 4 &&
-			      H5Sget_simple_extent_dims(space, dims, NULL) == 4 && dims[0] == 3);
+			      H5Sget_simple_extent_dims(space, dims, NULL) == 4 && VectorShapeFits(dims));
 			if (ok)
 			{
 				if (first)
