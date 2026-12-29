@@ -63,7 +63,8 @@ struct Engine_CPU_Kernel
 		uint32_t aux;            //!< index into fastUpml[f], fastProf[f], fastUpmlVec[f], or fastUpmlVec1[f]
 		uint8_t cls;             //!< FastSeg::Class
 		uint8_t mask;            //!< UPML: 3-bit UPML mask; MIXED: 2 bits/comp; UPML_1AXIS/UPML_VEC_1AXIS: lossy comp L in 0..2
-		uint16_t pad;
+		uint8_t slab;            //!< UPML with mask 7, UPML_VEC: 1+L of a PML slab graded along one axis only, else 0
+		uint8_t pad;
 		float a[4];              //!< pre-multiplied (float)(set.m * slow) * (gfUniformAll ? gfConst : 1.0f) for c0,c1,c2 (padded to 4 for SIMD)
 		float vv[4];             //!< vv for c0,c1,c2 (1.0f for LOSSLESS, padded to 4 for SIMD)
 	};
@@ -122,7 +123,8 @@ struct Engine_CPU_Kernel
 		uint32_t idxV, idxI;     //!< indices into fastSegs[0], fastSegs[1] (UINT32_MAX if absent)
 		uint8_t op;              //!< VISeg::Op
 		uint8_t aux;             //!< UPML1: flux comp; UPML1AXIS/UPMLVEC1: lossy comp L in 0..2
-		uint16_t pad;
+		uint8_t slab;            //!< UPML3/UPMLVEC: FastSeg::slab if both have the same, else 0
+		uint8_t pad;
 	};
 	const UpmlChunk* upmlChunks[2];
 	const Upml1AxisChunk* upml1AxisChunks[2];

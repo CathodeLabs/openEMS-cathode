@@ -222,7 +222,9 @@ void Engine_ThreadPool::Trial(unsigned int iterTS, double seconds)
 		double fastest = 0;
 		for (double speed : m_TrialSpeed)
 			fastest = std::max(fastest, speed);
-		if ((m_Trial<0) || (m_TrialSeconds < 0.1*m_Choice.trialSeconds) || (m_TrialTS/m_TrialSeconds > 0.78*fastest))
+		// and one less far behind later
+		const double slow = (m_TrialSeconds < 0.3*m_Choice.trialSeconds) ? 0.78 : 0.92;
+		if ((m_Trial<0) || (m_TrialSeconds < 0.1*m_Choice.trialSeconds) || (m_TrialTS/m_TrialSeconds > slow*fastest))
 			return;
 	}
 	const int n = m_Choice.candidates.size();   // the trials 0..n-1 the candidates, n the flat sweep
@@ -892,7 +894,8 @@ unsigned int Engine_ThreadPool::TrialChunk() const
 		// blocks at the start of a trial, where a single one on a large model times the switch more than the candidate
 		const double rate = ((m_TrialTS>0) && (m_TrialSeconds>0)) ? m_TrialTS/m_TrialSeconds : m_TrialRate;
 		const double rest = std::max(m_Choice.trialSeconds - m_TrialSeconds, 0.0);
-		n = (unsigned int)std::min(std::ceil(rest*rate), 1e6);
+		// in parts, so that Trial() can end one that is behind before its time is up
+		n = (unsigned int)std::min(std::ceil(std::min(rest, 0.31*m_Choice.trialSeconds)*rate), 1e6);
 		n = std::max(n, (m_TrialTS>0) ? step : 2*step);
 	}
 	// whole blocks: no flat step or short block at the end of each chunk

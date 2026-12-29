@@ -25,6 +25,9 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
+#if defined(__aarch64__)
+#include <arm_neon.h>   // CalcFastEnergy()
+#endif
 #ifdef OPENEMS_CPU_AVX2
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>   // __cpuid(), __cpuidex(), _xgetbv()
@@ -807,6 +810,40 @@ void Engine_CPU::InitKernels()
 						}
 						posK = nextK;
 					}
+					// the PML slabs graded along one axis: the kernels leave out their factors 1 (FastSeg::slab)
+					for (size_t i = lineStart; i < tb.segs.size(); ++i)
+					{
+						Engine_CPU_Kernel::FastSeg& fs = tb.segs[i];
+						if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML && fs.mask == 7)
+						{
+							const Engine_CPU_Kernel::FastUpml& u = tb.upml[fs.aux];
+							for (int L = 0; L < 3 && !fs.slab; ++L)
+							{
+								const int C1 = (L + 1) % 3, C2 = (L + 2) % 3;
+								if (u.uvv[L] == 1.0f && u.ufo[L] == u.ufn[L] && fs.vv[C1] == 1.0f && u.uvv[C1] == 1.0f &&
+								    fs.vv[C2] == 1.0f && u.ufo[C2] == u.ufn[C2])
+									fs.slab = (uint8_t)(1 + L);
+							}
+						}
+						else if (fs.cls == Engine_CPU_Kernel::FastSeg::UPML_VEC)
+						{
+							const Engine_CPU_Kernel::UpmlChunk* ch = &tb.chunkPool.chunks[tb.upmlVec[fs.aux].chunkOff];
+							for (int L = 0; L < 3 && !fs.slab; ++L)
+							{
+								const int C1 = (L + 1) % 3, C2 = (L + 2) % 3;
+								bool ok = true;
+								for (uint32_t c = 0; c < fs.k1 - fs.k0 && ok; ++c)
+								{
+									const Engine_CPU_Kernel::UpmlChunk& u = ch[c >> 2];
+									const uint32_t l = c & 3u;
+									ok = u.uvv[L][l] == 1.0f && u.ufo[L][l] == u.ufn[L][l] && u.vv[C1][l] == 1.0f && u.uvv[C1][l] == 1.0f &&
+									     u.vv[C2][l] == 1.0f && u.ufo[C2][l] == u.ufn[C2][l];
+								}
+								if (ok)
+									fs.slab = (uint8_t)(1 + L);
+							}
+						}
+					}
 					tb.counts[(s - s0) * nM + m] = (uint32_t)(tb.segs.size() - lineStart);
 				}
 			}
@@ -1003,6 +1040,8 @@ void Engine_CPU::InitKernels()
 								}
 							}
 						}
+						if (sv && si && sv->slab == si->slab)
+							vs.slab = sv->slab;
 						vb.segs.push_back(vs);
 						posK = nextK;
 					}
@@ -1411,7 +1450,47 @@ bool Engine_CPU::CalcFastEnergy(const unsigned int numNodes[3], double& E_energy
 	const size_t nodes = (size_t)nS*nM*nF;
 	const unsigned int numThreads = (unsigned int)std::max<size_t>(1, std::min<size_t>(SetupThreads(), nodes>>16));
 	ParallelFor(nS, numThreads, [&](unsigned int, size_t s0, size_t s1) {
-		for (size_t s=s0; s<s1; ++s)
+		size_t s = s0;
+#if defined(__aarch64__)
+		// four lines of the split axis side by side, each its own sums in its own order: the same results
+		for (; s+4<=s1; s+=4)
+		{
+			float64x2_t sum[2][2] = {{vdupq_n_f64(0), vdupq_n_f64(0)}, {vdupq_n_f64(0), vdupq_n_f64(0)}};
+			for (int n=0; n<3; ++n)
+				for (unsigned int m=0; m<nM; ++m)
+				{
+					const size_t off = n*sN + s*sS + m*sM;
+					const float* const X[2] = {V + off, I + off};
+					unsigned int f = 0;
+					for (; f+4<=nF; f+=4)
+						for (int x=0; x<2; ++x)
+						{
+							float32x4_t q[4];
+							for (int l=0; l<4; ++l)
+							{
+								q[l] = vld1q_f32(X[x] + l*sS + f);
+								q[l] = vmulq_f32(q[l], q[l]);
+							}
+							const float32x4_t a = vzip1q_f32(q[0], q[1]), b = vzip2q_f32(q[0], q[1]);
+							const float32x4_t c = vzip1q_f32(q[2], q[3]), d = vzip2q_f32(q[2], q[3]);
+							sum[x][0] = vaddq_f64(vaddq_f64(sum[x][0], vcvt_f64_f32(vget_low_f32(a))), vcvt_high_f64_f32(a));
+							sum[x][0] = vaddq_f64(vaddq_f64(sum[x][0], vcvt_f64_f32(vget_low_f32(b))), vcvt_high_f64_f32(b));
+							sum[x][1] = vaddq_f64(vaddq_f64(sum[x][1], vcvt_f64_f32(vget_low_f32(c))), vcvt_high_f64_f32(c));
+							sum[x][1] = vaddq_f64(vaddq_f64(sum[x][1], vcvt_f64_f32(vget_low_f32(d))), vcvt_high_f64_f32(d));
+						}
+					for (; f<nF; ++f)
+						for (int x=0; x<2; ++x)
+							for (int l=0; l<2; ++l)
+							{
+								float32x2_t q = {X[x][2*l*sS + f], X[x][(2*l+1)*sS + f]};
+								sum[x][l] = vaddq_f64(sum[x][l], vcvt_f64_f32(vmul_f32(q, q)));
+							}
+				}
+			vst1q_f64(&e[s], sum[0][0]); vst1q_f64(&e[s+2], sum[0][1]);
+			vst1q_f64(&h[s], sum[1][0]); vst1q_f64(&h[s+2], sum[1][1]);
+		}
+#endif
+		for (; s<s1; ++s)
 		{
 			double es = 0, hs = 0;
 			for (int n=0; n<3; ++n)
