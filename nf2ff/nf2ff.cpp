@@ -15,6 +15,7 @@
 *	along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#define _USE_MATH_DEFINES
 #include "nf2ff.h"
 #include "nf2ff_calc.h"
 #include "../tools/array_ops.h"

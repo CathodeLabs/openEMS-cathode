@@ -2792,7 +2792,7 @@ bool Operator::Calc_EC()
 	    std::any_of(cache->matPrims.begin(), cache->matPrims.end(), [](const PrimInfo& p) {
 		    return !p.isConstMat && p.propType==CSProperties::MATERIAL;
 	    }))
-		weights.resize(numThreads);
+		weights = std::vector<WeightCache>(numThreads);
 	auto buildLine = [&](unsigned int t, unsigned int x, EC_Table* table=nullptr) {
 		WeightScope scope(weights.empty() ? nullptr : &weights[t]);
 		Calc_EC_Range(x, x, table);

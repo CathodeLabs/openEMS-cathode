@@ -493,7 +493,7 @@ std::unique_ptr<GPU_CellModel> GPU_CellModel::Direct(const CellModel& model, con
 	const unsigned int nx = lines[0], ny = lines[1], nz = lines[2];
 	const size_t totalLines = (size_t)nx*ny, nodes = totalLines*nz;
 	// tiles of a few lines along x, which the UPML coefficients of the operator are contiguous along
-	const unsigned int TX = 8, TY = 64;
+	static constexpr unsigned int TX = 8, TY = 64;
 	const unsigned int tx = (nx+TX-1)/TX, ty = (ny+TY-1)/TY;
 	const size_t tiles = (size_t)tx*ty;
 	const unsigned int numThreads = (unsigned int)std::min<size_t>(AvailableThreads(), tiles);
