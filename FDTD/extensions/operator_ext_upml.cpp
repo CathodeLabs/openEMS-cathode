@@ -396,16 +396,19 @@ bool Operator_Ext_UPML::BuildExtension()
 			}
 	}
 
-	// the columns (x, y) of the PML on the build threads, each with its own parser of the grading
+	// Cartesian grading is already tabulated. Only the cylindrical workers evaluate it.
+	const EC_Table* table = (!m_Op_Cyl && m_Op->m_TableGeometry && m_Op->m_ECCoeffs) ? m_Op->m_ECTable : NULL;
+	const auto& dz = m_Op->m_EdgeLengthTable[0][2];
 	m_Op->ParallelFor((size_t)m_numLines[0]*m_numLines[1], [&](unsigned int, size_t begin, size_t end) {
 		FunctionParser grading;
-		grading.Parse(m_GradFunc.c_str(), "D,dl,W,Z,N");
+		if (m_Op_Cyl)
+			grading.Parse(m_GradFunc.c_str(), "D,dl,W,Z,N");
 		unsigned int pos[3];
 		unsigned int loc_pos[3];
 		int nP,nPP;
 		double kappa_v[3]={0,0,0};
 		double kappa_i[3]={0,0,0};
-		double eff_Mat[4];
+		double material[3][4];
 		for (size_t col=begin; col<end; ++col)
 		{
 			loc_pos[0] = col/m_numLines[1];
@@ -413,12 +416,26 @@ bool Operator_Ext_UPML::BuildExtension()
 			pos[0] = loc_pos[0] + m_StartPos[0];
 			pos[1] = loc_pos[1] + m_StartPos[1];
 			vector<CSPrimitives*> vPrims = m_Op->GetPrimitivesBoundBox(pos[0], pos[1], -1, CSProperties::MATERIAL);
+			// Calc_EC_Range stores the original double averages for populated columns.
+			// Empty columns can use the unaveraged background, with different rounding.
+			const bool reuse = table && !vPrims.empty();
 			for (loc_pos[2]=0; loc_pos[2]<m_numLines[2]; ++loc_pos[2])
 			{
 				pos[2] = loc_pos[2] + m_StartPos[2];
+				const EC_Table::Entry* entry = reuse ? &(*table)[m_Op->m_ECIndex(pos[0],pos[1],pos[2])] : NULL;
+				// In a background column the two material averages depend only on
+				// the widths at z and z-1. Keep the first evaluation's rounding.
+				const unsigned int z = pos[2];
+				const bool sameBackground = table && vPrims.empty() && loc_pos[2]>0 && z>=2
+				                            && z<dz.size() && dz[z]==dz[z-1] && dz[z-1]==dz[z-2];
 				for (int n=0; n<3; ++n)
 				{
-					m_Op->Calc_EffMatPos(n,pos,eff_Mat,vPrims);
+					// An extension may have replaced a material with an absolute circuit value.
+					const double* eff_Mat = material[n];
+					if (entry && !(entry->abs_mask & (0xfu << (4*n))))
+						eff_Mat = entry->v + 4*n;
+					else if (!sameBackground)
+						m_Op->Calc_EffMatPos(n,pos,material[n],vPrims);
 					if (m_Op_Cyl)
 						CalcGradingKappa(grading, n, pos,Z0 ,kappa_v ,kappa_i);
 					else
@@ -434,7 +451,9 @@ bool Operator_Ext_UPML::BuildExtension()
 					if (((kappa_v[0]+kappa_v[1]+kappa_v[2])!=0) && (eff_Mat[1]<1e3))
 					{
 						//check if pos is on PEC
-						if ( (m_Op->GetVV(n,pos[0],pos[1],pos[2]) + m_Op->GetVI(n,pos[0],pos[1],pos[2])) != 0 )
+						FDTD_FLOAT self, curl;
+						m_Op->GetCoeffPair(0,n,pos,self,curl);
+						if (self + curl != 0)
 						{
 							//modify the original operator to perform eq. (7.85) by the main engine (EC-FDTD: equation is multiplied by delta_n)
 							//the engine extension will replace the original voltages with the "voltage flux" (volt*eps0) prior to the voltage updates
@@ -461,7 +480,9 @@ bool Operator_Ext_UPML::BuildExtension()
 					if ((kappa_i[0]+kappa_i[1]+kappa_i[2])!=0)
 					{
 						//check if pos is on PMC
-						if ( (m_Op->GetII(n,pos[0],pos[1],pos[2]) + m_Op->GetIV(n,pos[0],pos[1],pos[2])) != 0 )
+						FDTD_FLOAT self, curl;
+						m_Op->GetCoeffPair(1,n,pos,self,curl);
+						if (self + curl != 0)
 						{
 							//modify the original operator to perform eq. (7.89) by the main engine (EC-FDTD: equation is multiplied by delta_n)
 							//the engine extension will replace the original currents with the "current flux" (curr*mu0) prior to the current updates
