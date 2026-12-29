@@ -59,13 +59,13 @@ class GPU_Extension;
 class Engine_GPU : public Engine
 {
 public:
-	//! Create the engine for \a op on \a backend (see GPU_Backend::New), which the engine takes over, or for a sub-grid on a backend sharing the work stream of \a parent
+	//! Create the engine for \a op on the backend of \a loader, or for a sub-grid on a backend sharing the work stream of \a parent
 	/*!
 	  \a modelBuilt is called once the engine no longer needs the coefficients of
 	  \a op: when the cell model is built, before the fields are allocated (the
 	  lower memory peak, as Engine_CPU::New()).
 	  */
-	static Engine_GPU* New(const Operator* op, GPU_Backend* backend, GPU_Backend* parent=NULL, const std::function<void()>& modelBuilt=nullptr);
+	static Engine_GPU* New(const Operator* op, GPU_BackendLoader* loader, GPU_Backend* parent=NULL, const std::function<void()>& modelBuilt=nullptr);
 	virtual ~Engine_GPU();
 
 	//! Create the backend and the device extensions
@@ -175,8 +175,9 @@ public:
 	virtual FDTD_FLOAT GetCurr(unsigned int n, const unsigned int pos[3]) const {return GetCurr(n, pos[0], pos[1], pos[2]);}
 
 protected:
-	Engine_GPU(const Operator* op, GPU_Backend* backend, GPU_Backend* parent);
+	Engine_GPU(const Operator* op, GPU_BackendLoader* loader, GPU_Backend* parent);
 
+	GPU_BackendLoader* m_Loader;   //!< until Init() has its backend
 	GPU_Backend* m_ParentBackend;
 	GPU_Backend* m_Backend;
 	bool m_SharedMemory; //!< the host mirror is the device memory

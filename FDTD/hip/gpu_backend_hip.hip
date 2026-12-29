@@ -500,6 +500,8 @@ size_t GPU_Backend_HIP::CacheBytes(std::string& source) const
 
 bool GPU_Backend_HIP::InitFields(const Operator* op)
 {
+	// New() may have run on another thread
+	HIP_Check(hipSetDevice(d->ctx->device), "hipSetDevice");
 	unsigned int numLines[3];
 	for (int n=0; n<3; ++n)
 		numLines[n] = op->GetNumberOfLines(n, true);

@@ -856,15 +856,10 @@ void openEMS::SetupOperator()
 		break;
 	}
 
-	// the GPU backend first: without a usable device the operator is not worth building
-	const bool gpu = (type==Engine::GPU);
-	GPU_Backend* gpu_backend = NULL;
-	if (gpu)
-	{
-		gpu_backend = GPU_Backend::New(m_engine == EngineType_GPU_Reference ? "reference" : "auto");
-		if (gpu_backend==NULL)
-			throw std::runtime_error("no GPU backend with a usable device is available for --engine=gpu");
-	}
+	// the GPU backend first: the device starts while the operator is built
+	std::unique_ptr<GPU_BackendLoader> gpu_backend;
+	if (type==Engine::GPU)
+		gpu_backend = std::make_unique<GPU_BackendLoader>(m_engine == EngineType_GPU_Reference ? "reference" : "auto");
 
 	// one line for every mesh, ending in the engine type (bench.py looks for "(GPU)")
 	const char* name = Engine::GetTypeName(type);
@@ -888,8 +883,7 @@ void openEMS::SetupOperator()
 		FDTD_Op = Operator::New(m_engine_numThreads);
 	}
 	FDTD_Op->SetEngineType(type);
-	if (gpu)
-		FDTD_Op->SetGPUBackend(gpu_backend);
+	FDTD_Op->SetGPUBackend(std::move(gpu_backend));
 }
 
 void openEMS::Set_BC_Type(int idx, int type)

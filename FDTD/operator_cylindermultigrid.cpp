@@ -84,7 +84,7 @@ Engine* Operator_CylinderMultiGrid::CreateEngine()
 	try
 	{
 		if (m_EngineType==Engine::GPU)
-			m_InnerOp->SetGPUBackend(NULL, static_cast<Engine_GPU*>(m_Engine)->GetBackend());
+			m_InnerOp->SetGPUParent(static_cast<Engine_GPU*>(m_Engine)->GetBackend());
 		sub = m_InnerOp->CreateEngine();
 		m_Engine->SetSubGrid(sub, Engine_SubGridCoupling::New(m_Engine, sub, this));
 	}

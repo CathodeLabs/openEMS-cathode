@@ -40,9 +40,9 @@ using std::endl;
 
 //! \brief construct an Engine_GPU instance
 //! it's the responsibility of the caller to free the returned pointer
-Engine_GPU* Engine_GPU::New(const Operator* op, GPU_Backend* backend, GPU_Backend* parent, const std::function<void()>& modelBuilt)
+Engine_GPU* Engine_GPU::New(const Operator* op, GPU_BackendLoader* loader, GPU_Backend* parent, const std::function<void()>& modelBuilt)
 {
-	Engine_GPU* e = new Engine_GPU(op, backend, parent);
+	Engine_GPU* e = new Engine_GPU(op, loader, parent);
 	e->m_ModelBuilt = modelBuilt;
 	try
 	{
@@ -56,12 +56,12 @@ Engine_GPU* Engine_GPU::New(const Operator* op, GPU_Backend* backend, GPU_Backen
 	return e;
 }
 
-Engine_GPU::Engine_GPU(const Operator* op, GPU_Backend* backend, GPU_Backend* parent) : Engine(op)
+Engine_GPU::Engine_GPU(const Operator* op, GPU_BackendLoader* loader, GPU_Backend* parent) : Engine(op)
 {
 	m_ParentBackend = parent;
 	m_type = GPU;
-	// ours from here on, Reset() frees it even if Init() fails
-	m_Backend = backend;
+	m_Loader = loader;
+	m_Backend = NULL;
 	m_SharedMemory = false;
 	m_SnapshotsUsed = false;
 	m_SnapshotGatherSet = false;
@@ -79,12 +79,6 @@ Engine_GPU::~Engine_GPU()
 
 void Engine_GPU::Init()
 {
-	// a sub-grid shares the device work stream of its parent grid
-	if (m_ParentBackend)
-		m_Backend = m_ParentBackend->NewSubGridBackend();
-	if (m_Backend==NULL)
-		throw std::runtime_error("Engine_GPU::Init: no GPU backend");
-	cout << "Create FDTD engine (GPU, backend: " << m_Backend->GetName() << ")" << endl;
 	m_DumpPath = 0;
 	if (const char* env = getenv("OPENEMS_GPU_DUMPS"))
 	{
@@ -158,6 +152,16 @@ void Engine_GPU::Init()
 			lap("expansion");
 		}
 		m_NodeBytes = expanded->NodeBytes();
+		// a sub-grid shares the device work stream of its parent grid; else the device may still be starting
+		if (m_ParentBackend)
+			m_Backend = m_ParentBackend->NewSubGridBackend();
+		else if (m_Loader)
+			m_Backend = m_Loader->Take();
+		m_Loader = NULL;
+		if (m_Backend==NULL)
+			throw std::runtime_error("Engine_GPU::Init: no GPU backend");
+		cout << "Create FDTD engine (GPU, backend: " << m_Backend->GetName() << ")" << endl;
+		lap("wait for the device");
 		if (!m_Backend->Init(Op, *expanded))
 			throw std::runtime_error("Engine_GPU::Init: GPU backend initialization failed");
 		lap("backend");

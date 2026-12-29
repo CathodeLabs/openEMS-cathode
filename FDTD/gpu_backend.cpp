@@ -58,7 +58,7 @@ std::string DeviceLine(size_t n, const GPU_Device& dev)
 }
 }
 
-GPU_Backend* GPU_Backend::New(const std::string& name)
+GPU_Backend* GPU_Backend::New(const std::string& name, std::ostream& log)
 {
 	if (name=="reference")
 		return new GPU_Backend_Reference();
@@ -97,9 +97,9 @@ GPU_Backend* GPU_Backend::New(const std::string& name)
 	const int chosen = g_settings.GetGPUDevice();
 	if (g_settings.GetVerboseLevel()>0)
 	{
-		std::cout << "GPU devices:" << std::endl;
+		log << "GPU devices:" << std::endl;
 		for (size_t n=0; n<devices.size(); ++n)
-			std::cout << "  " << DeviceLine(n, devices.at(n)) << std::endl;
+			log << "  " << DeviceLine(n, devices.at(n)) << std::endl;
 	}
 	if ((chosen<-1) || (chosen>=(int)devices.size()))
 	{
@@ -135,4 +135,32 @@ GPU_Backend* GPU_Backend::New(const std::string& name)
 		std::cerr << "GPU_Backend::New: Warning: " << msg << std::endl;
 	// not the reference backend: it is far slower than the CPU engines, the caller has to say so
 	return NULL;
+}
+
+GPU_BackendLoader::GPU_BackendLoader(const std::string& name)
+{
+	m_Backend = std::async(std::launch::async, [this, name]() {return GPU_Backend::New(name, m_Log);});
+}
+
+GPU_BackendLoader::~GPU_BackendLoader()
+{
+	if (!m_Backend.valid())
+		return;
+	try
+	{
+		delete m_Backend.get();
+	}
+	catch (const std::exception&)
+	{
+		// the setup failed already for another reason
+	}
+}
+
+GPU_Backend* GPU_BackendLoader::Take()
+{
+	GPU_Backend* backend = m_Backend.get();
+	std::cout << m_Log.str();
+	if (backend==NULL)
+		throw std::runtime_error("no GPU backend with a usable device is available for --engine=gpu");
+	return backend;
 }

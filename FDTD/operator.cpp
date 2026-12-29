@@ -77,7 +77,6 @@ Operator::Operator() : Operator_Base()
 	m_Coeffs = NULL;
 	m_ECCoeffs = NULL;
 	m_EngineType = Engine::UNKNOWN;   // SetEngineType() before the build
-	m_GPU_Backend = NULL;
 	m_GPU_Parent = NULL;
 }
 
@@ -89,7 +88,6 @@ Operator::~Operator()
 
 	Delete();
 	delete m_Coeffs;
-	delete m_GPU_Backend;
 }
 
 void Operator::SetEngineType(Engine_Types::EngineType type)
@@ -101,12 +99,9 @@ void Operator::SetEngineType(Engine_Types::EngineType type)
 	m_EngineType = type;
 }
 
-void Operator::SetGPUBackend(GPU_Backend* backend, GPU_Backend* parent)
+void Operator::SetGPUBackend(std::unique_ptr<GPU_BackendLoader> backend)
 {
-	if (backend!=m_GPU_Backend)
-		delete m_GPU_Backend;
-	m_GPU_Backend = backend;
-	m_GPU_Parent = parent;
+	m_GPU_Backend = std::move(backend);
 }
 
 Engine* Operator::CreateEngine()
@@ -117,7 +112,8 @@ Engine* Operator::CreateEngine()
 		// as the CPU engine: the coefficients and the circuit values they are computed from freed once
 		// the engine has its cell model, before it allocates its fields. GetVV() and friends are invalid
 		// after this.
-		m_Engine = Engine_GPU::New(this, TakeGPUBackend(), m_GPU_Parent, [this]() {FreeCoeffs();});
+		m_Engine = Engine_GPU::New(this, m_GPU_Backend.get(), m_GPU_Parent, [this]() {FreeCoeffs();});
+		m_GPU_Backend.reset();
 		break;
 	case Engine::SSE:
 		m_Engine = Engine_sse::New(this, m_numThreads);

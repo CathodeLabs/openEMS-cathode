@@ -21,6 +21,9 @@
 #include <complex>
 #include <cstdint>
 #include <functional>
+#include <future>
+#include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -138,9 +141,9 @@ public:
 	//! Create a backend by name: "reference" or "auto" (the best device backend available), as chosen by --engine=gpu-reference / --engine=gpu. It's the responsibility of the caller to free it.
 	/*!
 	  Returns NULL if "auto" finds no device backend: there is no silent fallback to the
-	  (slow) reference backend.
+	  (slow) reference backend. The list of devices goes to \a log.
 	  */
-	static GPU_Backend* New(const std::string& name);
+	static GPU_Backend* New(const std::string& name, std::ostream& log=std::cout);
 
 	virtual ~GPU_Backend() {}
 
@@ -256,6 +259,24 @@ public:
 
 	//! Create a backend for a sub-grid (e.g. a cylindrical multi-grid level) whose work is ordered with the work of this backend. It's the responsibility of the caller to free it.
 	virtual GPU_Backend* NewSubGridBackend() = 0;
+};
+
+//! Creates a backend (GPU_Backend::New()) in the background: starting a device can take longer than building a small operator
+class GPU_BackendLoader
+{
+public:
+	explicit GPU_BackendLoader(const std::string& name);
+	//! Waits for the backend, and deletes it if nobody took it
+	~GPU_BackendLoader();
+	GPU_BackendLoader(const GPU_BackendLoader&) = delete;
+	GPU_BackendLoader& operator=(const GPU_BackendLoader&) = delete;
+
+	//! Wait for the backend and hand it over to the caller, once; throws if there is none
+	GPU_Backend* Take();
+
+private:
+	std::ostringstream m_Log;   //!< of the background thread, printed by Take()
+	std::future<GPU_Backend*> m_Backend;
 };
 
 #endif // GPU_BACKEND_H

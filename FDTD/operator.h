@@ -40,6 +40,7 @@ class Operator_Extension;
 class Operator_Ext_Excitation;
 class Engine;
 class GPU_Backend;
+class GPU_BackendLoader;
 class TiXmlElement;
 class SurfaceSnap;
 
@@ -70,9 +71,10 @@ public:
 	//! Choose the engine the operator creates (CreateEngine()), Engine::BASIC, SSE, GPU or CPU (no default: building the operator without it throws), and with it the layout of the coefficients (Coeffs_SSE_Compressed for the SSE engine, Coeffs_Basic for the basic one, else Coeffs_EC); before the operator is built, throws after
 	virtual void SetEngineType(Engine_Types::EngineType type);
 	Engine_Types::EngineType GetEngineType() const {return m_EngineType;}
-	//! The backend of a GPU engine (see GPU_Backend::New), which the operator takes over and hands on to its engine
-	//! A multi-grid sub-grid passes the backend of its parent grid as \a parent instead (see GPU_Backend::NewSubGridBackend()).
-	void SetGPUBackend(GPU_Backend* backend, GPU_Backend* parent=NULL);
+	//! The backend of a GPU engine, which the operator hands on to its engine once it is ready
+	void SetGPUBackend(std::unique_ptr<GPU_BackendLoader> backend);
+	//! The backend of the parent grid instead, for a multi-grid sub-grid (see GPU_Backend::NewSubGridBackend())
+	void SetGPUParent(GPU_Backend* parent) {m_GPU_Parent = parent;}
 
 	virtual Engine* CreateEngine();
 	virtual Engine* GetEngine() const {return m_Engine;}
@@ -296,10 +298,8 @@ protected:
 	unsigned int m_numThreads; //!< see SetNumThreads()
 
 	Engine_Types::EngineType m_EngineType;  //!< see SetEngineType()
-	GPU_Backend* m_GPU_Backend;  //!< until CreateEngine()
+	std::unique_ptr<GPU_BackendLoader> m_GPU_Backend;  //!< until CreateEngine()
 	GPU_Backend* m_GPU_Parent;
-	//! hands the backend on to the engine
-	GPU_Backend* TakeGPUBackend() {GPU_Backend* b = m_GPU_Backend; m_GPU_Backend = NULL; return b;}
 	virtual void Init();
 	void Delete();
 	virtual void Reset();
