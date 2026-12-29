@@ -26,6 +26,7 @@
 #include "FDTD/engine_interface_gpu_fdtd.h"
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -65,8 +66,8 @@ struct FreqPack
 class FieldSums
 {
 public:
-	FieldSums(const Engine_Interface_FDTD* eng_if, const Field_Gather_FDTD* gather, const unsigned int* numLines, unsigned int* const* posLines)
-		: m_EngIf(eng_if), m_Op(eng_if->GetFDTDOperator()), m_Gather(gather), m_NumLines(numLines), m_PosLines(posLines)
+	FieldSums(const Engine_Interface_FDTD* eng_if, const Field_Gather_FDTD* gather, const unsigned int* numLines, unsigned int* const* posLines, double scale)
+		: m_EngIf(eng_if), m_Op(eng_if->GetFDTDOperator()), m_Gather(gather), m_NumLines(numLines), m_PosLines(posLines), m_Scale(scale)
 	{
 		size_t start = 0;
 		for (int n=0; n<3; ++n)
@@ -108,8 +109,8 @@ public:
 			const size_t idx = m_Start[n] + m_Pos[n][0][p[0]]*m_Stride[n][0] + m_Pos[n][1][p[1]]*m_Stride[n][1] + m_Pos[n][2][p[2]];
 			for (int w=0; w<W; ++w)
 			{
-				value.v[2*w] = src[w][idx].real();
-				value.v[2*w+1] = src[w][idx].imag();
+				value.v[2*w] = src[w][idx].real()*m_Scale;
+				value.v[2*w+1] = src[w][idx].imag()*m_Scale;
 			}
 			value /= delta;
 			return value;
@@ -137,6 +138,7 @@ protected:
 	const Field_Gather_FDTD* m_Gather;
 	const unsigned int* m_NumLines;
 	unsigned int* const* m_PosLines;
+	const double m_Scale;              //!< applied to the raw sums
 	std::vector<size_t> m_Pos[3][3];   //!< [n][direction][line]: position of the line in the region
 	size_t m_Start[3];
 	size_t m_Stride[3][2];
@@ -228,6 +230,10 @@ int ProcessFieldsFD::Process()
 	// summed by the engine with the same weights: the fields never leave the device
 	if (m_FieldDFT>=0)
 	{
+		// scaled to about one: the products with the timestep would be flushed to zero by the device
+		const float scale = 1.0/GetFieldDFTScale();
+		for (std::complex<float>& weight : weights)
+			weight *= scale;
 		m_Eng_Interface->AccumulateFieldDFT(m_FieldDFT, weights);
 		return GetNextInterval();
 	}
@@ -279,18 +285,35 @@ void ProcessFieldsFD::AddSample(const ArrayLib::ArrayNIJK<FDTD_FLOAT>& field, co
 	});
 }
 
+double ProcessFieldsFD::GetFieldDFTScale() const
+{
+	// a power of two, so scaling the sums changes no digit of them
+	const double weight = 2.0*Op->GetTimestep()*m_FD_Interval;
+	if (!(weight>0) || !std::isfinite(weight))
+		return 1.0;
+	return std::ldexp(1.0, std::max(-120, std::min(120, std::ilogb(weight))));
+}
+
 bool ProcessFieldsFD::ReadFieldDFT()
 {
+	const double scale = GetFieldDFTScale();
 	const Engine_Interface_GPU_FDTD* eng_if = dynamic_cast<const Engine_Interface_GPU_FDTD*>(m_Eng_Interface);
 	const Field_Gather_FDTD* gather = dynamic_cast<const Field_Gather_FDTD*>(m_Gather);
 	Engine_GPU* eng = eng_if ? dynamic_cast<Engine_GPU*>(eng_if->GetFDTDOperator()->GetEngine()) : NULL;
 	if (!eng || !gather || (eng!=eng_if->GetFDTDEngine()))
-		return m_Eng_Interface->ReadFieldDFT(m_FieldDFT, m_FD_Fields);
+	{
+		if (!m_Eng_Interface->ReadFieldDFT(m_FieldDFT, m_FD_Fields))
+			return false;
+		for (ArrayLib::ArrayNIJK<std::complex<float>>* field : m_FD_Fields)
+			for (size_t ijk=0; ijk<field->size(); ++ijk)
+				field->data()[ijk] *= (float)scale;
+		return true;
+	}
 
 	const size_t values = gather->region.Size();
 	const size_t lines = (size_t)numLines[0]*numLines[1];
 	const size_t num_threads = std::max<size_t>(1, std::min<size_t>(std::min<size_t>(AvailableThreads(), lines*numLines[2]/1024), lines));
-	const FieldSums eval(eng_if, gather, numLines, posLines);
+	const FieldSums eval(eng_if, gather, numLines, posLines, scale);
 	// up to eight frequencies at once, fewer for large dumps: at most 64 MiB of sums, or one frequency
 	size_t width = 8;
 	while ((width>1) && (width*values*sizeof(std::complex<float>) > ((size_t)64<<20)))
