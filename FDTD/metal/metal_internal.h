@@ -47,6 +47,7 @@ struct Metal_Context
 	id<MTLDevice> device;
 	id<MTLCommandQueue> queue;
 	id<MTLCommandBuffer> cmd;
+	id<MTLCommandBuffer> pending;   //!< last committed command buffer not yet waited on by the engine thread
 	id<MTLComputeCommandEncoder> enc;
 
 	std::map<std::string, id<MTLComputePipelineState>> pipelines;
@@ -99,7 +100,8 @@ struct GPU_Backend_Metal::Impl
 	id<MTLComputePipelineState> update_upml[2];
 	bool has_fast_x4 = false;
 	bool has_upml_x4[2] = {false, false};
-	bool packed_upml[2] = {false, false};  //!< cm_index points to packed coefficients, bit 15 signals flux
+	bool packed_upml[2] = {false, false};  //!< cm_index points to packed uniform coefficients, bit 15 marks UPML flux
+	bool packed_graded[2] = {false, false}; //!< cm_index points to packed graded coefficients, bit 15 marks UPML flux
 	bool has_line_slot[2] = {false, false};
 	uint32_t line_slot_split[2] = {0, 0};
 	bool field_stateless[2] = {false, false};

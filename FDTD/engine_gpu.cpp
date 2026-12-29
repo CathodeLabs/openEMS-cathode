@@ -703,9 +703,14 @@ void Engine_GPU::Reset()
 void Engine_GPU::VoltagesToHost()
 {
 	if (m_SharedMemory)
-		m_Backend->Synchronize();
-	else
-		m_Backend->Download(false, *volt_ptr);
+	{
+		if (m_StaleVolt.stale || m_StaleCurr.stale)
+			m_Backend->Synchronize();
+		m_StaleVolt.stale = false;
+		m_StaleCurr.stale = false;
+		return;
+	}
+	m_Backend->Download(false, *volt_ptr);
 	m_StaleVolt.stale = false;
 	m_StaleVolt.lines.clear();
 }
@@ -713,9 +718,14 @@ void Engine_GPU::VoltagesToHost()
 void Engine_GPU::CurrentsToHost()
 {
 	if (m_SharedMemory)
-		m_Backend->Synchronize();
-	else
-		m_Backend->Download(true, *curr_ptr);
+	{
+		if (m_StaleVolt.stale || m_StaleCurr.stale)
+			m_Backend->Synchronize();
+		m_StaleVolt.stale = false;
+		m_StaleCurr.stale = false;
+		return;
+	}
+	m_Backend->Download(true, *curr_ptr);
 	m_StaleCurr.stale = false;
 	m_StaleCurr.lines.clear();
 }
@@ -741,6 +751,13 @@ static const size_t MAX_STALE_LINES = 256;
 FDTD_FLOAT Engine_GPU::ReadStale(bool currents, unsigned int n, unsigned int x, unsigned int y, unsigned int z) const
 {
 	Engine_GPU* self = const_cast<Engine_GPU*>(this);   // the host mirror is a cache of the device fields
+	if (m_SharedMemory)
+	{
+		self->m_Backend->Synchronize();
+		self->m_StaleVolt.stale = false;
+		self->m_StaleCurr.stale = false;
+		return currents ? Engine::GetCurr(n, x, y, z) : Engine::GetVolt(n, x, y, z);
+	}
 	StaleField& field = currents ? m_StaleCurr : m_StaleVolt;
 	const size_t key = ((size_t)n*numLines[0] + x)*numLines[1] + y;
 	std::unordered_map<size_t, std::vector<FDTD_FLOAT>>::const_iterator it = field.lines.find(key);
@@ -960,7 +977,14 @@ void Engine_GPU::CurrentHalfStep()
 
 bool Engine_GPU::CalcFastEnergy(const unsigned int numNodes[3], double& E_energy, double& H_energy) const
 {
-	return m_Backend->CalcFastEnergy(numNodes, E_energy, H_energy);
+	const bool ok = m_Backend->CalcFastEnergy(numNodes, E_energy, H_energy);
+	if (ok && m_SharedMemory)
+	{
+		// CalcFastEnergy waits for the work stream, so shared host buffers are up to date too
+		m_StaleVolt.stale = false;
+		m_StaleCurr.stale = false;
+	}
+	return ok;
 }
 
 void Engine_GPU::NextTimestep()
@@ -980,9 +1004,11 @@ void Engine_GPU::FinishBatch()
 	}
 	if (m_SharedMemory)
 	{
-		// the host mirror is the device memory
-		VoltagesToHost();
-		CurrentsToHost();
+		// Both fields have pending device writes, including the interpolation
+		// above.
+		// The wait is deferred until the first host read.
+		m_StaleVolt.stale = true;
+		m_StaleCurr.stale = true;
 	}
 	else
 	{

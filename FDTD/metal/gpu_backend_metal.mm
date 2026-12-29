@@ -211,9 +211,13 @@ id<MTLCommandBuffer> Metal_Context::Commit()
 	id<MTLCommandBuffer> committed = cmd;
 	@autoreleasepool
 	{
-		[enc endEncoding];
+		if (enc)
+		{
+			[enc endEncoding];
+			enc = nil;
+		}
 		[cmd commit];
-		enc = nil;
+		pending = cmd;
 		cmd = nil;
 	}
 	return committed;
@@ -233,7 +237,10 @@ static void WaitForCommand(id<MTLCommandBuffer> cmd, const char* what)
 
 void Metal_Context::Flush()
 {
-	WaitForCommand(Commit(), "command buffer");
+	id<MTLCommandBuffer> committed = Commit();
+	id<MTLCommandBuffer> wait = committed ? committed : pending;
+	pending = nil;
+	WaitForCommand(wait, "command buffer");
 }
 
 id<MTLBuffer> GPU_Backend_Metal::Impl::NewBuffer(size_t bytes, const void* data)
@@ -396,89 +403,146 @@ std::string GPU_Backend_Metal::GetName() const
 	}
 }
 
-// A uniform mesh with three fluxes per stateful node needs just two types
-// of update. Fold the factors into the combinations once. A profile has a
-// different combination for each z, so build just those that occur and
-// remap the 16-bit indices. Preserve the order of the FP32 products.
+// A uniform mesh with three fluxes per stateful node needs just three compact
+// update paths (lossless, lossy/PEC, UPML). Pack into 4 aligned float4s (64B)
+// with bit 15 = flux and bit 14 = lossless (vv == 1). Graded meshes pack
+// per-(combo, z) profile parameters into 5 aligned float4s (80B), preserving
+// exact FP32 product order ((m * gxy) * prof.m) * gz.
 namespace
 {
 struct PackedUpml
 {
-	float scale[3], pad, vv[3], uvv[3], ufo[3], ufn[3];
+	float v0[4]; // scale0, scale1, scale2, vv0
+	float v1[4]; // vv1,    vv2,    uvv0,   uvv1
+	float v2[4]; // uvv2,   ufo0,   ufo1,   ufo2
+	float v3[4]; // ufn0,   ufn1,   ufn2,   0
 };
 static_assert(sizeof(PackedUpml)==64, "Metal PackedUpml layout");
 
-bool PackUpml(const GPU_CellModel::Field& src, uint16_t* index, std::vector<PackedUpml>& table)
+struct PackedGraded
+{
+	float v0[4]; // m0,   m1,   m2,   pm0
+	float v1[4]; // pm1,  pm2,  vv0,  vv1
+	float v2[4]; // vv2,  uvv0, uvv1, uvv2
+	float v3[4]; // ufo0, ufo1, ufo2, ufn0
+	float v4[4]; // ufn1, ufn2, 0,    0
+};
+static_assert(sizeof(PackedGraded)==80, "Metal PackedGraded layout");
+
+bool PackUpmlCommon(const GPU_CellModel::Field& src, uint16_t* index, bool uniform,
+                    std::vector<PackedUpml>& uTable, std::vector<PackedGraded>& gTable)
 {
 	const size_t nz = src.gz[0].size();
 	const size_t pairs = src.combos.size()*nz;
-	if (!nz || pairs>=32768 || src.slotFloats!=3)
+	if (!nz || pairs > 4*1024*1024 || src.slotFloats!=3)
 		return false;
-	for (int n=0; n<3; ++n)
+	if (uniform)
 	{
-		for (float g : src.gxy[n])
-			if (g!=src.gxy[n][0]) return false;
-		for (float g : src.gz[n])
-			if (g!=src.gz[n][0]) return false;
+		for (int n=0; n<3; ++n)
+		{
+			for (float g : src.gxy[n])
+				if (g!=src.gxy[n][0]) return false;
+			for (float g : src.gz[n])
+				if (g!=src.gz[n][0]) return false;
+		}
 	}
 
+	std::vector<std::atomic<uint8_t>> used(pairs);
+	for (size_t i=0; i<pairs; ++i)
+		used[i].store(0, std::memory_order_relaxed);
+	const size_t nLines = src.index.size()/nz;
+	ParallelFor(nLines, AvailableThreads(), [&](unsigned int, size_t b, size_t e) {
+		for (size_t l=b; l<e; ++l)
+		{
+			const uint16_t* row = index + l*nz;
+			for (size_t z=0; z<nz; ++z)
+				used[row[z]*nz+z].store(1, std::memory_order_relaxed);
+		}
+	});
+
 	std::vector<uint16_t> remap(pairs, UINT16_MAX);
-	for (size_t base=0; base<src.index.size(); base+=nz)
-		for (size_t z=0; z<nz; ++z)
-			remap[index[base+z]*nz+z] = 0;
 	for (size_t j=0; j<src.combos.size(); ++j)
 	{
 		const CM_Combo& c = src.combos[j];
 		const bool state = (c.state & CM_STATE)!=0;
 		bool profile = false;
+		bool lossless = !state;
 		for (int n=0; n<3; ++n)
 		{
 			if (state && ((c.cls[n]!=CM_UPML && c.cls[n]!=CM_UPML_PROFILE) || c.c[n].state!=n))
 				return false;
 			profile |= c.cls[n]==CM_UPML_PROFILE;
+			if (!state && c.cls[n]!=CM_LOSSLESS && c.cls[n]!=CM_SKIP)
+				lossless = false;
 		}
 		uint16_t first = UINT16_MAX;
 		for (size_t z=0; z<nz; ++z)
 		{
+			if (!used[j*nz+z].load(std::memory_order_relaxed))
+				continue;
 			uint16_t& id = remap[j*nz+z];
-			if (id==UINT16_MAX) continue;
 			if (!profile && first!=UINT16_MAX)
 			{
 				id = first;
 				continue;
 			}
-			first = id = (uint16_t)(table.size() | (state ? 0x8000u : 0u));
-			PackedUpml a = {};
+			const size_t nextId = uniform ? uTable.size() : gTable.size();
+			if (nextId >= 32768)
+				return false;
+			first = id = (uint16_t)(nextId | (state ? 0x8000u : 0u));
+			float m[3], pm[3] = {1.0f, 1.0f, 1.0f}, sc[3], vv[3], uvv[3] = {}, ufo[3] = {}, ufn[3] = {};
 			for (int n=0; n<3; ++n)
 			{
-				const float m = (c.cls[n]==CM_ZERO || c.cls[n]==CM_SKIP) ? 0.0f : c.m[n];
-				const float scale = m*src.gxy[n][0];
-				a.scale[n] = scale*src.gz[n][0];
-				a.vv[n] = c.cls[n]==CM_ZERO ? 0.0f : (c.cls[n]==CM_LOSSLESS || c.cls[n]==CM_SKIP ? 1.0f : c.vv[n]);
+				m[n] = (c.cls[n]==CM_ZERO || c.cls[n]==CM_SKIP) ? 0.0f : c.m[n];
+				vv[n] = c.cls[n]==CM_ZERO ? 0.0f : (c.cls[n]==CM_LOSSLESS || c.cls[n]==CM_SKIP ? 1.0f : c.vv[n]);
 				if (c.cls[n]==CM_UPML_PROFILE)
 				{
 					const int64_t q = (int64_t)c.c[n].p0 + (int64_t)z;
 					if (q<0 || (size_t)q>=src.profile[0].size()) return false;
-					a.scale[n] = (scale*src.profile[0][q])*src.gz[n][0];
-					a.vv[n] = src.profile[1][q];
-					a.uvv[n] = src.profile[2][q];
-					a.ufo[n] = src.profile[3][q];
-					a.ufn[n] = src.profile[4][q];
+					pm[n] = src.profile[0][q];
+					vv[n] = src.profile[1][q];
+					uvv[n] = src.profile[2][q];
+					ufo[n] = src.profile[3][q];
+					ufn[n] = src.profile[4][q];
 				}
 				else if (state)
 				{
-					a.uvv[n] = c.c[n].uvv;
-					a.ufo[n] = c.c[n].ufo;
-					a.ufn[n] = c.c[n].ufn;
+					uvv[n] = c.c[n].uvv;
+					ufo[n] = c.c[n].ufo;
+					ufn[n] = c.c[n].ufn;
+				}
+				if (uniform)
+				{
+					const float scale = m[n]*src.gxy[n][0];
+					sc[n] = (c.cls[n]==CM_UPML_PROFILE ? (scale*pm[n]) : scale)*src.gz[n][0];
 				}
 			}
-			table.push_back(a);
+			if (uniform)
+			{
+				PackedUpml a = {{sc[0], sc[1], sc[2], vv[0]},
+				                {vv[1], vv[2], uvv[0], uvv[1]},
+				                {uvv[2], ufo[0], ufo[1], ufo[2]},
+				                {ufn[0], ufn[1], ufn[2], 0.0f}};
+				uTable.push_back(a);
+			}
+			else
+			{
+				PackedGraded a = {{m[0], m[1], m[2], pm[0]},
+				                  {pm[1], pm[2], vv[0], vv[1]},
+				                  {vv[2], uvv[0], uvv[1], uvv[2]},
+				                  {ufo[0], ufo[1], ufo[2], ufn[0]},
+				                  {ufn[1], ufn[2], 0.0f, 0.0f}};
+				gTable.push_back(a);
+			}
 		}
 	}
-	ParallelFor(src.index.size()/nz, AvailableThreads(), [&](unsigned int, size_t b, size_t e) {
+	ParallelFor(nLines, AvailableThreads(), [&](unsigned int, size_t b, size_t e) {
 		for (size_t l=b; l<e; ++l)
+		{
+			uint16_t* row = index + l*nz;
 			for (size_t z=0; z<nz; ++z)
-				index[l*nz+z] = remap[index[l*nz+z]*nz+z];
+				row[z] = remap[row[z]*nz+z];
+		}
 	});
 	return true;
 }
@@ -572,83 +636,23 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 		d->field_has_disp[f] = false;
 		d->has_line_slot[f] = false;
 		d->packed_upml[f] = false;
+		d->packed_graded[f] = false;
 		d->line_slot_split[f] = 0;
 		bool canUpmlX4 = d->has_fast_x4 && (src.slotFloats <= 3);
-		std::vector<float> fast(std::max<size_t>(cbs.size(), 1) * 6, 0.0f);
-		const size_t nProfBase = src.profile[0].size();
-		std::vector<HostWFProf> profs;
-		profs.reserve(nProfBase + cbs.size() * 3 + 1);
-		for (size_t p=0; p<nProfBase; ++p)
-			profs.push_back(HostWFProf{src.profile[0][p], src.profile[1][p], src.profile[2][p], src.profile[3][p], src.profile[4][p]});
-		std::vector<HostWFUpmlCombo> ucombos(std::max<size_t>(cbs.size(), 1), HostWFUpmlCombo{1,1,1, 0,0,0, 0,0,0, 0,0,0, 0});
-
 		for (size_t i=0; i<cbs.size(); ++i)
 		{
-			float* dst = fast.data() + i * 6;
-			HostWFUpmlCombo& uc = ucombos[i];
-			float* uvv[3] = {&uc.vv0, &uc.vv1, &uc.vv2};
-			float* um[3]  = {&uc.m0,  &uc.m1,  &uc.m2};
-			int32_t* up[3] = {&uc.p0, &uc.p1, &uc.p2};
-			uint8_t* ufl[3] = {&uc.flags0, &uc.flags1, &uc.flags2};
-			uint32_t upmlCnt = 0;
-			bool exact012 = true;
 			for (int n=0; n<3; ++n)
 			{
 				const uint8_t cls = cbs[i].cls[n];
-				switch (cls)
+				if ((cls == CM_UPML || cls == CM_UPML_PROFILE) && cbs[i].c[n].state >= 3)
+					canUpmlX4 = false;
+				if (cls == CM_DISP)
 				{
-				case CM_LOSSLESS:
-					dst[n] = 1.0f; dst[3+n] = cbs[i].m[n];
-					*uvv[n] = 1.0f; *um[n] = cbs[i].m[n]; *up[n] = 0; *ufl[n] = 0;
-					exact012 = false;
-					break;
-				case CM_LOSSY:
-					dst[n] = cbs[i].vv[n]; dst[3+n] = cbs[i].m[n];
-					*uvv[n] = cbs[i].vv[n]; *um[n] = cbs[i].m[n]; *up[n] = 0; *ufl[n] = 0;
-					exact012 = false;
-					break;
-				case CM_ZERO:
-					dst[n] = 0.0f; dst[3+n] = 0.0f;
-					*uvv[n] = 0.0f; *um[n] = 0.0f; *up[n] = 0; *ufl[n] = 0;
-					exact012 = false;
-					break;
-				case CM_UPML:
-					dst[n] = 1.0f; dst[3+n] = 0.0f;
-					if (cbs[i].c[n].state >= 3) canUpmlX4 = false;
-					if (cbs[i].c[n].state != (uint16_t)n) exact012 = false;
-					*up[n] = (int32_t)profs.size();
-					profs.push_back(HostWFProf{1.0f, cbs[i].vv[n], cbs[i].c[n].uvv, cbs[i].c[n].ufo, cbs[i].c[n].ufn});
-					*uvv[n] = 1.0f; *um[n] = cbs[i].m[n];
-					*ufl[n] = (uint8_t)(1u | ((cbs[i].c[n].state & 3u) << 2));
-					++upmlCnt;
-					break;
-				case CM_UPML_PROFILE:
-					dst[n] = 1.0f; dst[3+n] = 0.0f;
-					if (cbs[i].c[n].state >= 3) canUpmlX4 = false;
-					if (cbs[i].c[n].state != (uint16_t)n) exact012 = false;
-					*up[n] = cbs[i].c[n].p0;
-					*uvv[n] = 1.0f; *um[n] = cbs[i].m[n];
-					*ufl[n] = (uint8_t)(3u | ((cbs[i].c[n].state & 3u) << 2));
-					++upmlCnt;
-					break;
-				case CM_DISP:
-					dst[n] = 1.0f; dst[3+n] = 0.0f;
 					d->field_has_disp[f] = true;
 					canUpmlX4 = false;
-					exact012 = false;
-					break;
-				default: // CM_SKIP
-					dst[n] = 1.0f; dst[3+n] = 0.0f;
-					*uvv[n] = 1.0f; *um[n] = 0.0f; *up[n] = 0; *ufl[n] = 0;
-					exact012 = false;
-					break;
 				}
 			}
-			uc.state = (uint8_t)((cbs[i].state & (CM_STATE | CM_LOSSLESS3)) | ((upmlCnt == 3 && exact012) ? 4u : 0u));
 		}
-		if (profs.empty())
-			profs.push_back(HostWFProf{0,0,0,0,0});
-		d->cm_fast[f] = d->NewBuffer(fast.size() * sizeof(float), fast.data());
 		d->has_upml_x4[f] = canUpmlX4;
 
 		const size_t stateBytes = src.numSlots*src.slotFloats*sizeof(float);
@@ -675,25 +679,6 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 				}
 			}
 			d->cm_state[f] = stBuf;
-			d->cm_upml_combos[f] = d->NewBuffer(ucombos.size() * sizeof(HostWFUpmlCombo), ucombos.data());
-			d->cm_upml_prof[f] = d->NewBuffer(profs.size() * sizeof(HostWFProf), profs.data());
-			// Pack exact double-rounded gxy[0..2] as float4 per (x,y) line (1 single 128-bit load, bit-exact on graded grids!)
-			const size_t nLines = (size_t)d->dim.nx * d->dim.ny;
-			std::vector<float> gxy4(nLines * 4, 0.0f);
-			for (size_t l = 0; l < nLines; ++l)
-			{
-				gxy4[4 * l + 0] = src.gxy[0][l];
-				gxy4[4 * l + 1] = src.gxy[1][l];
-				gxy4[4 * l + 2] = src.gxy[2][l];
-			}
-			d->cm_gxy[f] = d->NewBuffer(gxy4.size() * sizeof(float), gxy4.data());
-			std::vector<float> gz3;
-			gz3.reserve((size_t)3 * d->dim.nz);
-			for (int n = 0; n < 3; ++n)
-				gz3.insert(gz3.end(), src.gz[n].begin(), src.gz[n].end());
-			d->cm_gz[f] = d->NewBuffer(gz3.size() * sizeof(float), gz3.data());
-			total += ucombos.size() * sizeof(HostWFUpmlCombo) + profs.size() * sizeof(HostWFProf)
-			       + gxy4.size() * sizeof(float) + gz3.size() * sizeof(float);
 			if (src.numSlots > 0)
 			{
 				// Check whether 3D slot[x,y,z] compresses losslessly into 2D lineSlot[x,y] = {baseLo, baseHi}
@@ -737,13 +722,22 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 					d->line_slot_split[f] = split;
 					d->cm_line_slot[f] = d->NewBuffer(lineSlot.size() * sizeof(uint32_t), lineSlot.data());
 					total += lineSlot.size() * sizeof(uint32_t);
-					std::vector<PackedUpml> packed;
-					if (PackUpml(src, static_cast<uint16_t*>(BufferContents(d->cm_index[f])), packed))
+					std::vector<PackedUpml> uPacked;
+					std::vector<PackedGraded> gPacked;
+					uint16_t* idxPtr = static_cast<uint16_t*>(BufferContents(d->cm_index[f]));
+					if (PackUpmlCommon(src, idxPtr, true, uPacked, gPacked))
 					{
 						d->packed_upml[f] = true;
-						const size_t bytes = packed.size()*sizeof(PackedUpml);
-						d->cm_upml_combos[f] = d->NewBuffer(bytes, packed.data());
-						total += bytes - ucombos.size()*sizeof(HostWFUpmlCombo);
+						const size_t pbytes = uPacked.size()*sizeof(PackedUpml);
+						d->cm_upml_combos[f] = d->NewBuffer(pbytes, uPacked.data());
+						total += pbytes;
+					}
+					else if (PackUpmlCommon(src, idxPtr, false, uPacked, gPacked))
+					{
+						d->packed_graded[f] = true;
+						const size_t pbytes = gPacked.size()*sizeof(PackedGraded);
+						d->cm_upml_combos[f] = d->NewBuffer(pbytes, gPacked.data());
+						total += pbytes;
 					}
 				}
 				else
@@ -756,9 +750,115 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 			{
 				d->cm_slot[f] = d->NewBuffer(4);
 			}
+
+			if (!d->packed_upml[f])
+			{
+				// Pack exact double-rounded gxy[0..2] as float4 per (x,y) line (1 single 128-bit load, bit-exact on graded grids!)
+				const size_t nLines = (size_t)d->dim.nx * d->dim.ny;
+				std::vector<float> gxy4(nLines * 4, 0.0f);
+				for (size_t l = 0; l < nLines; ++l)
+				{
+					gxy4[4 * l + 0] = src.gxy[0][l];
+					gxy4[4 * l + 1] = src.gxy[1][l];
+					gxy4[4 * l + 2] = src.gxy[2][l];
+				}
+				d->cm_gxy[f] = d->NewBuffer(gxy4.size() * sizeof(float), gxy4.data());
+				std::vector<float> gz3;
+				gz3.reserve((size_t)3 * d->dim.nz);
+				for (int n = 0; n < 3; ++n)
+					gz3.insert(gz3.end(), src.gz[n].begin(), src.gz[n].end());
+				d->cm_gz[f] = d->NewBuffer(gz3.size() * sizeof(float), gz3.data());
+				total += gxy4.size() * sizeof(float) + gz3.size() * sizeof(float);
+			}
+			if (!d->packed_upml[f] && !d->packed_graded[f])
+			{
+				std::vector<float> fast(std::max<size_t>(cbs.size(), 1) * 6, 0.0f);
+				const size_t nProfBase = src.profile[0].size();
+				std::vector<HostWFProf> profs;
+				profs.reserve(nProfBase + cbs.size() * 3 + 1);
+				for (size_t p=0; p<nProfBase; ++p)
+					profs.push_back(HostWFProf{src.profile[0][p], src.profile[1][p], src.profile[2][p], src.profile[3][p], src.profile[4][p]});
+				std::vector<HostWFUpmlCombo> ucombos(std::max<size_t>(cbs.size(), 1), HostWFUpmlCombo{1,1,1, 0,0,0, 0,0,0, 0,0,0, 0});
+				for (size_t i=0; i<cbs.size(); ++i)
+				{
+					float* dst = fast.data() + i * 6;
+					HostWFUpmlCombo& uc = ucombos[i];
+					float* uvv[3] = {&uc.vv0, &uc.vv1, &uc.vv2};
+					float* um[3]  = {&uc.m0,  &uc.m1,  &uc.m2};
+					int32_t* up[3] = {&uc.p0, &uc.p1, &uc.p2};
+					uint8_t* ufl[3] = {&uc.flags0, &uc.flags1, &uc.flags2};
+					uint32_t upmlCnt = 0;
+					bool exact012 = true;
+					for (int n=0; n<3; ++n)
+					{
+						const uint8_t cls = cbs[i].cls[n];
+						switch (cls)
+						{
+						case CM_LOSSLESS:
+							dst[n] = 1.0f; dst[3+n] = cbs[i].m[n];
+							*uvv[n] = 1.0f; *um[n] = cbs[i].m[n]; *up[n] = 0; *ufl[n] = 0;
+							exact012 = false;
+							break;
+						case CM_LOSSY:
+							dst[n] = cbs[i].vv[n]; dst[3+n] = cbs[i].m[n];
+							*uvv[n] = cbs[i].vv[n]; *um[n] = cbs[i].m[n]; *up[n] = 0; *ufl[n] = 0;
+							exact012 = false;
+							break;
+						case CM_ZERO:
+							dst[n] = 0.0f; dst[3+n] = 0.0f;
+							*uvv[n] = 0.0f; *um[n] = 0.0f; *up[n] = 0; *ufl[n] = 0;
+							exact012 = false;
+							break;
+						case CM_UPML:
+							dst[n] = 1.0f; dst[3+n] = 0.0f;
+							if (cbs[i].c[n].state != (uint16_t)n) exact012 = false;
+							*up[n] = (int32_t)profs.size();
+							profs.push_back(HostWFProf{1.0f, cbs[i].vv[n], cbs[i].c[n].uvv, cbs[i].c[n].ufo, cbs[i].c[n].ufn});
+							*uvv[n] = 1.0f; *um[n] = cbs[i].m[n];
+							*ufl[n] = (uint8_t)(1u | ((cbs[i].c[n].state & 3u) << 2));
+							++upmlCnt;
+							break;
+						case CM_UPML_PROFILE:
+							dst[n] = 1.0f; dst[3+n] = 0.0f;
+							if (cbs[i].c[n].state != (uint16_t)n) exact012 = false;
+							*up[n] = cbs[i].c[n].p0;
+							*uvv[n] = 1.0f; *um[n] = cbs[i].m[n];
+							*ufl[n] = (uint8_t)(3u | ((cbs[i].c[n].state & 3u) << 2));
+							++upmlCnt;
+							break;
+						default: // CM_SKIP
+							dst[n] = 1.0f; dst[3+n] = 0.0f;
+							*uvv[n] = 1.0f; *um[n] = 0.0f; *up[n] = 0; *ufl[n] = 0;
+							exact012 = false;
+							break;
+						}
+					}
+					uc.state = (uint8_t)((cbs[i].state & (CM_STATE | CM_LOSSLESS3)) | ((upmlCnt == 3 && exact012) ? 4u : 0u));
+				}
+				if (profs.empty())
+					profs.push_back(HostWFProf{0,0,0,0,0});
+				d->cm_fast[f] = d->NewBuffer(fast.size() * sizeof(float), fast.data());
+				d->cm_upml_combos[f] = d->NewBuffer(ucombos.size() * sizeof(HostWFUpmlCombo), ucombos.data());
+				d->cm_upml_prof[f] = d->NewBuffer(profs.size() * sizeof(HostWFProf), profs.data());
+				total += ucombos.size() * sizeof(HostWFUpmlCombo) + profs.size() * sizeof(HostWFProf);
+			}
 		}
 		else
 		{
+			std::vector<float> fast(std::max<size_t>(cbs.size(), 1) * 6, 0.0f);
+			for (size_t i=0; i<cbs.size(); ++i)
+			{
+				float* dst = fast.data() + i * 6;
+				for (int n=0; n<3; ++n)
+				{
+					const uint8_t cls = cbs[i].cls[n];
+					if (cls == CM_LOSSLESS)      { dst[n] = 1.0f; dst[3+n] = cbs[i].m[n]; }
+					else if (cls == CM_LOSSY)    { dst[n] = cbs[i].vv[n]; dst[3+n] = cbs[i].m[n]; }
+					else if (cls == CM_ZERO)     { dst[n] = 0.0f; dst[3+n] = 0.0f; }
+					else                         { dst[n] = 1.0f; dst[3+n] = 0.0f; }
+				}
+			}
+			d->cm_fast[f] = d->NewBuffer(fast.size() * sizeof(float), fast.data());
 			auto res = [&](const auto& v) {total += v.size()*sizeof(v[0]); return d->NewResource(v.size()*sizeof(v[0]), v.empty() ? NULL : v.data());};
 			F.combos = (const CM_Combo*)res(src.combos);
 			F.slot = (const uint32_t*)res(src.slot);
@@ -781,7 +881,7 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 		if (g_settings.GetVerboseLevel()>0)
 			std::cout << "GPU_Backend_Metal: cell model, " << (f ? "currents" : "voltages") << ": " << src.combos.size() << " combinations, "
 			          << src.numSlots << " state slots of " << src.slotFloats << " floats, " << src.poles.size() << " poles"
-			          << (d->packed_upml[f] ? " (packed UPML)" : d->has_line_slot[f] ? " (2D lineSlot)" : "") << std::endl;
+			          << (d->packed_upml[f] ? " (packed UPML)" : d->packed_graded[f] ? " (packed graded UPML)" : d->has_line_slot[f] ? " (2D lineSlot)" : "") << std::endl;
 	}
 	if (g_settings.GetVerboseLevel()>0)
 		std::cout << "GPU_Backend_Metal: cell model on the device, " << (total + 2*d->numCells*(index16 ? 2 : 4))/1048576
@@ -801,7 +901,7 @@ void GPU_Backend_Metal::Impl::BuildPrefixes()
 	const size_t px = spx + 1, py = spy + 1, pz = spz + 1;
 	for (int f=0; f<2; ++f)
 	{
-		if (packed_upml[f]) continue;   // remapped indices use the packed kernel for every box
+		if (packed_upml[f] || packed_graded[f]) continue;   // remapped indices use the packed kernel for every box
 		const std::vector<CM_Combo>& cbs = wf_combos[f];
 		std::vector<uint8_t> isSt(cbs.size(), 0);
 		for (size_t i=0; i<cbs.size(); ++i)
@@ -952,9 +1052,10 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 		{
 			const bool useLS = d->has_line_slot[f];
 			if (!d->update_upml[f])
-				d->update_upml[f] = d->Pipeline(d->packed_upml[f] ? (f == 0 ? "packed_voltage" : "packed_current") : useLS
-					? (voltages ? "cm_voltages16_upml_ls_x4" : "cm_currents16_upml_ls_x4")
-					: (voltages ? "cm_voltages16_upml_x4"    : "cm_currents16_upml_x4"));
+				d->update_upml[f] = d->Pipeline(d->packed_upml[f] ? (f == 0 ? "packed_voltage" : "packed_current")
+					: d->packed_graded[f] ? (f == 0 ? "packed_graded_voltage" : "packed_graded_current")
+					: useLS ? (voltages ? "cm_voltages16_upml_ls_x4" : "cm_currents16_upml_ls_x4")
+					: (voltages ? "cm_voltages16_upml_x4" : "cm_currents16_upml_x4"));
 			[enc setComputePipelineState:d->update_upml[f]];
 			d->BindUpml(enc, f);
 			[enc setBytes:grid length:sizeof(grid) atIndex:3];
@@ -1086,7 +1187,9 @@ FDTD_FLOAT* GPU_Backend_Metal::GetShared(bool currents) const
 void GPU_Backend_Metal::Synchronize()
 {
 	id<MTLCommandBuffer> cmd = d->ctx->Commit();
-	if (cmd && d->wf.slc_upml)
+	id<MTLCommandBuffer> wait = cmd ? cmd : d->ctx->pending;
+	d->ctx->pending = nil;
+	if (wait && d->wf.slc_upml)
 	{
 		try
 		{
@@ -1095,11 +1198,11 @@ void GPU_Backend_Metal::Synchronize()
 		catch (...)
 		{
 			// The submitted batch still owns the shared fields on failure.
-			WaitForCommand(cmd, "command buffer");
+			WaitForCommand(wait, "command buffer");
 			throw;
 		}
 	}
-	WaitForCommand(cmd, "command buffer");
+	WaitForCommand(wait, "command buffer");
 }
 
 bool GPU_Backend_Metal::SetSnapshotGather(const std::vector<Engine_GatherRegion>& volt_regions, const std::vector<Engine_GatherRegion>& curr_regions)
@@ -1292,7 +1395,21 @@ bool GPU_Backend_Metal::CalcFastEnergy(const unsigned int numNodes[3], double& E
 	[enc setBytes:grid length:sizeof(grid) atIndex:3];
 	[enc setBytes:lines length:sizeof(lines) atIndex:4];
 	d->Dispatch(pso, L.nz, L.ny);
-	d->Flush();
+	id<MTLCommandBuffer> cmd = d->ctx->Commit();
+	d->ctx->pending = nil;
+	if (cmd && d->wf.slc_upml)
+	{
+		try
+		{
+			d->EncodeAhead();   // overlap next batch encoding with the energy+FDTD command buffer
+		}
+		catch (...)
+		{
+			WaitForCommand(cmd, "command buffer");
+			throw;
+		}
+	}
+	WaitForCommand(cmd, "command buffer");
 
 	const float* partial = static_cast<const float*>(BufferContents(d->energy));
 	for (size_t k=0; k<count; ++k)
@@ -1481,9 +1598,10 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 		{
 			const bool useLS = d->has_line_slot[f];
 			if (!d->update_upml[f])
-				d->update_upml[f] = d->Pipeline(d->packed_upml[f] ? (f == 0 ? "packed_voltage" : "packed_current") : useLS
-					? (f == 0 ? "cm_voltages16_upml_ls_x4" : "cm_currents16_upml_ls_x4")
-					: (f == 0 ? "cm_voltages16_upml_x4"    : "cm_currents16_upml_x4"));
+				d->update_upml[f] = d->Pipeline(d->packed_upml[f] ? (f == 0 ? "packed_voltage" : "packed_current")
+					: d->packed_graded[f] ? (f == 0 ? "packed_graded_voltage" : "packed_graded_current")
+					: useLS ? (f == 0 ? "cm_voltages16_upml_ls_x4" : "cm_currents16_upml_ls_x4")
+					: (f == 0 ? "cm_voltages16_upml_x4" : "cm_currents16_upml_x4"));
 		}
 		if (!wEV.empty() || !wEI.empty()) d->Pipeline("wf_slc_exc");
 		if (!wPr.empty()) d->Pipeline("wf_slc_prb");
@@ -1843,11 +1961,14 @@ void GPU_Backend_Metal::Impl::BindUpml(id<MTLComputeCommandEncoder> enc, int f)
 	[enc setBuffer:(f ? volt : curr) offset:0 atIndex:a+1];
 	[enc setBuffer:cm_index[f] offset:0 atIndex:a+2];
 	[enc setBuffer:cm_upml_combos[f] offset:0 atIndex:a+5];
-	[enc setBuffer:cm_upml_prof[f] offset:0 atIndex:a+6];
+	if (cm_upml_prof[f])
+		[enc setBuffer:cm_upml_prof[f] offset:0 atIndex:a+6];
 	[enc setBuffer:(has_line_slot[f] ? cm_line_slot[f] : cm_slot[f]) offset:0 atIndex:a+7];
 	[enc setBuffer:cm_state[f] offset:0 atIndex:a+8];
-	[enc setBuffer:cm_gxy[f] offset:0 atIndex:a+9];
-	[enc setBuffer:cm_gz[f] offset:0 atIndex:a+10];
+	if (cm_gxy[f])
+		[enc setBuffer:cm_gxy[f] offset:0 atIndex:a+9];
+	if (cm_gz[f])
+		[enc setBuffer:cm_gz[f] offset:0 atIndex:a+10];
 	[enc setBytes:&ns length:sizeof(ns) atIndex:a+11];
 	if (has_line_slot[f])
 		[enc setBytes:&line_slot_split[f] length:sizeof(uint32_t) atIndex:a+12];
@@ -1855,10 +1976,11 @@ void GPU_Backend_Metal::Impl::BindUpml(id<MTLComputeCommandEncoder> enc, int f)
 
 void GPU_Backend_Metal::Impl::DispatchUpml(id<MTLComputeCommandEncoder> enc, const CM_Box& b)
 {
-	const size_t ni = b.z1 - b.z0, nj = b.y1 - b.y0, nk = ((b.x1 - b.x0) + 3u) / 4u;
-	const NSUInteger h = std::min<NSUInteger>(8, nj);
-	[enc dispatchThreadgroups:MTLSizeMake((ni + 15u) / 16u, (nj + h - 1u) / h, nk)
-	    threadsPerThreadgroup:MTLSizeMake(16, h, 1)];
+	const size_t ni = b.z1 - b.z0, nj = b.y1 - b.y0, nk = ((b.x1 - b.x0) + 7u) / 8u;
+	const NSUInteger w = (ni <= 16u) ? 16u : 32u;
+	const NSUInteger h = std::min<NSUInteger>(8u, nj);
+	[enc dispatchThreadgroups:MTLSizeMake((ni + w - 1u) / w, (nj + h - 1u) / h, nk)
+	    threadsPerThreadgroup:MTLSizeMake(w, h, 1)];
 }
 
 id<MTLCommandBuffer> GPU_Backend_Metal::Impl::TakeAhead(unsigned int ts, unsigned int steps)
