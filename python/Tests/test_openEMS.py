@@ -759,6 +759,43 @@ class Test_FDDumpRequest(unittest.TestCase):
         self.assertEqual(len(ids), 2)
 
 
+class Test_WeakFrequencyDump(unittest.TestCase):
+    def test_gpu_sums_do_not_underflow(self):
+        # a weak source at optical scale: field * timestep is below the smallest float a GPU keeps
+        def dump(tmp, engine, amp):
+            fdtd = openEMS(NrTS=400, EndCriteria=0)
+            fdtd.SetGaussExcite(3e14, 2.4e14)
+            fdtd.SetBoundaryCond(['PEC'] * 6)
+            csx = ContinuousStructure()
+            fdtd.SetCSX(csx)
+            grid = csx.GetGrid()
+            grid.SetDeltaUnit(20e-9)
+            for d in 'xyz':
+                grid.SetLines(d, np.arange(-8, 9))
+            csx.AddExcitation('ex', 0, [0, 0, amp]).AddBox([0, 0, 0], [0, 0, 1])
+            csx.AddDump('Hf', dump_type=11, frequency=[1.5e14, 3e14], file_type=1).AddBox([-8] * 3, [8] * 3)
+            sim = os.path.join(tmp, '{}_{}'.format(engine, amp))
+            fdtd.Run(sim, engine=engine, verbose=0)
+            with h5py.File(os.path.join(sim, 'Hf.h5'), 'r') as h:
+                return np.array([h['/FieldData/FD/f0'], h['/FieldData/FD/f1']], dtype=np.complex128)
+
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                for amp in (1, 1e-12):
+                    ref = dump(tmp, 'basic', amp)
+                    try:
+                        val = dump(tmp, 'gpu', amp)
+                    except Exception as e:
+                        if 'no GPU backend with a usable device' not in str(e):
+                            raise
+                        self.skipTest('no GPU')
+                    self.assertGreater(np.abs(ref).max(), 0)
+                    np.testing.assert_allclose(val, ref, rtol=0, atol=1e-4*np.abs(ref).max())
+            finally:
+                os.chdir(cwd)
+
+
 _GPU_ENGINE_SCRIPT = """
 import ast, sys
 from CSXCAD import ContinuousStructure
