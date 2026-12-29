@@ -498,6 +498,7 @@ inline float wf_upml_v2_comp(const float vv, const float m, const int p0, const 
 		} \
 	}
 
+// The current updates bind their arguments from 13 on (METAL_CURRENTS_ARGS), except the grid and the box
 kernel void cm_voltages16_upml_x4(device float* V [[buffer(0)]], device const float* I [[buffer(1)]],
                                   device const ushort* index [[buffer(2)]],
                                   constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
@@ -513,16 +514,16 @@ kernel void cm_voltages16_upml_x4(device float* V [[buffer(0)]], device const fl
 	CM_UPML_BODY_V(slotBuf[i])
 }
 
-kernel void cm_currents16_upml_x4(device float* I [[buffer(0)]], device const float* V [[buffer(1)]],
-                                  device const ushort* index [[buffer(2)]],
+kernel void cm_currents16_upml_x4(device float* I [[buffer(13)]], device const float* V [[buffer(14)]],
+                                  device const ushort* index [[buffer(15)]],
                                   constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
-                                  device const WF_UpmlCombo* combos [[buffer(5)]],
-                                  device const WF_Prof* prof [[buffer(6)]],
-                                  device const uint* slotBuf [[buffer(7)]],
-                                  device float* stateBuf [[buffer(8)]],
-                                  device const float4* gxyBuf [[buffer(9)]],
-                                  device const float* gz [[buffer(10)]],
-                                  constant ulong& numSlots [[buffer(11)]],
+                                  device const WF_UpmlCombo* combos [[buffer(18)]],
+                                  device const WF_Prof* prof [[buffer(19)]],
+                                  device const uint* slotBuf [[buffer(20)]],
+                                  device float* stateBuf [[buffer(21)]],
+                                  device const float4* gxyBuf [[buffer(22)]],
+                                  device const float* gz [[buffer(23)]],
+                                  constant ulong& numSlots [[buffer(24)]],
                                   uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
 {
 	CM_UPML_BODY_I(slotBuf[i])
@@ -544,17 +545,17 @@ kernel void cm_voltages16_upml_ls_x4(device float* V [[buffer(0)]], device const
 	CM_UPML_BODY_V((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz))
 }
 
-kernel void cm_currents16_upml_ls_x4(device float* I [[buffer(0)]], device const float* V [[buffer(1)]],
-                                     device const ushort* index [[buffer(2)]],
+kernel void cm_currents16_upml_ls_x4(device float* I [[buffer(13)]], device const float* V [[buffer(14)]],
+                                     device const ushort* index [[buffer(15)]],
                                      constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
-                                     device const WF_UpmlCombo* combos [[buffer(5)]],
-                                     device const WF_Prof* prof [[buffer(6)]],
-                                     device const uint2* lineSlot [[buffer(7)]],
-                                     device float* stateBuf [[buffer(8)]],
-                                     device const float4* gxyBuf [[buffer(9)]],
-                                     device const float* gz [[buffer(10)]],
-                                     constant ulong& numSlots [[buffer(11)]],
-                                     constant uint& slotSplit [[buffer(12)]],
+                                     device const WF_UpmlCombo* combos [[buffer(18)]],
+                                     device const WF_Prof* prof [[buffer(19)]],
+                                     device const uint2* lineSlot [[buffer(20)]],
+                                     device float* stateBuf [[buffer(21)]],
+                                     device const float4* gxyBuf [[buffer(22)]],
+                                     device const float* gz [[buffer(23)]],
+                                     constant ulong& numSlots [[buffer(24)]],
+                                     constant uint& slotSplit [[buffer(25)]],
                                      uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
 {
 	CM_UPML_BODY_I((((cz < slotSplit) ? lineSlot[cx * G.ny + cy].x : lineSlot[cx * G.ny + cy].y) + cz))
@@ -1247,9 +1248,9 @@ struct WF_SlcPointParams
 	uint count, compBase;
 };
 
-kernel void wf_slc_exc(device float* F [[buffer(0)]],
-                       device const WF_Excite* excites [[buffer(1)]],
-                       constant WF_SlcPointParams& P [[buffer(2)]],
+kernel void wf_slc_exc(device float* F [[buffer(26)]],
+                       device const WF_Excite* excites [[buffer(27)]],
+                       constant WF_SlcPointParams& P [[buffer(28)]],
                        uint gid [[thread_position_in_grid]])
 {
 	if (gid > 0u) return;
@@ -1266,9 +1267,9 @@ kernel void wf_slc_exc(device float* F [[buffer(0)]],
 	}
 }
 
-kernel void wf_slc_prb(device const float* V [[buffer(0)]],
-                       device const WF_Probe* probes [[buffer(1)]],
-                       constant WF_SlcPointParams& P [[buffer(2)]],
+kernel void wf_slc_prb(device const float* V [[buffer(26)]],
+                       device const WF_Probe* probes [[buffer(27)]],
+                       constant WF_SlcPointParams& P [[buffer(28)]],
                        uint gid [[thread_position_in_grid]])
 {
 	if (gid >= P.count) return;

@@ -163,6 +163,25 @@ id<MTLComputePipelineState> Metal_Context::Pipeline(const char* function)
 	}
 }
 
+id<MTLCommandBuffer> Metal_Context::NewCommandBuffer()
+{
+	@autoreleasepool
+	{
+		id<MTLCommandBuffer> buffer = [queue commandBuffer];
+		if (!buffer)
+			throw std::runtime_error("GPU_Backend_Metal: command buffer allocation failed");
+		return buffer;
+	}
+}
+
+void Metal_Context::UseResources(id<MTLComputeCommandEncoder> encoder)
+{
+	if (resources.empty())
+		return;
+	std::vector<__unsafe_unretained id<MTLResource>> list(resources.begin(), resources.end());
+	[encoder useResources:list.data() count:list.size() usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
+}
+
 id<MTLComputeCommandEncoder> Metal_Context::Encoder()
 {
 	if (enc)
@@ -171,11 +190,7 @@ id<MTLComputeCommandEncoder> Metal_Context::Encoder()
 	@autoreleasepool
 	{
 		if (!cmd)
-		{
-			cmd = [queue commandBuffer];
-			if (!cmd)
-				throw std::runtime_error("GPU_Backend_Metal: command buffer allocation failed");
-		}
+			cmd = NewCommandBuffer();
 		// Each half step reads the previous one's results, in dispatch order.
 		enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
 		if (!enc)
@@ -184,11 +199,7 @@ id<MTLComputeCommandEncoder> Metal_Context::Encoder()
 			throw std::runtime_error("GPU_Backend_Metal: compute encoder allocation failed");
 		}
 		// the buffers the kernels reach through pointers in their arguments, in one call
-		if (!resources.empty())
-		{
-			std::vector<__unsafe_unretained id<MTLResource>> list(resources.begin(), resources.end());
-			[enc useResources:list.data() count:list.size() usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
-		}
+		UseResources(enc);
 	}
 	return enc;
 }
@@ -776,6 +787,12 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 	CM_Box b;
 	if (!GPU_UpdateBox(box, d->dim.nx, d->dim.ny, d->dim.nz, b))
 		return;
+	if (voltages && d->wf.slc_upml)
+	{
+		// a single timestep between the calls of RunWavefront()
+		++d->wf.now;
+		++d->wf.batch;
+	}
 	if (!d->prefix_built)
 		d->BuildPrefixes();
 	const int f = voltages ? 0 : 1;
@@ -840,29 +857,11 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 				d->update_upml[f] = d->Pipeline(useLS
 					? (voltages ? "cm_voltages16_upml_ls_x4" : "cm_currents16_upml_ls_x4")
 					: (voltages ? "cm_voltages16_upml_x4"    : "cm_currents16_upml_x4"));
-			const uint64_t ns = d->cm_field[f].numSlots;
 			[enc setComputePipelineState:d->update_upml[f]];
-			[enc setBuffer:(voltages ? d->volt : d->curr) offset:0 atIndex:0];
-			[enc setBuffer:(voltages ? d->curr : d->volt) offset:0 atIndex:1];
-			[enc setBuffer:d->cm_index[f] offset:0 atIndex:2];
+			d->BindUpml(enc, f);
 			[enc setBytes:grid length:sizeof(grid) atIndex:3];
 			[enc setBytes:&sb length:sizeof(CM_Box) atIndex:4];
-			[enc setBuffer:d->cm_upml_combos[f] offset:0 atIndex:5];
-			[enc setBuffer:d->cm_upml_prof[f] offset:0 atIndex:6];
-			[enc setBuffer:(useLS ? d->cm_line_slot[f] : d->cm_slot[f]) offset:0 atIndex:7];
-			[enc setBuffer:d->cm_state[f] offset:0 atIndex:8];
-			[enc setBuffer:d->cm_gxy[f] offset:0 atIndex:9];
-			[enc setBuffer:d->cm_gz[f] offset:0 atIndex:10];
-			[enc setBytes:&ns length:sizeof(ns) atIndex:11];
-			if (useLS)
-			{
-				const uint32_t sp = d->line_slot_split[f];
-				[enc setBytes:&sp length:sizeof(sp) atIndex:12];
-			}
-			const size_t ni = sb.z1 - sb.z0, nj = sb.y1 - sb.y0, nk = ((sb.x1 - sb.x0) + 3u) / 4u;
-			const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(8, nj));
-			[enc dispatchThreadgroups:MTLSizeMake((ni + 15u) / 16u, (nj + h - 1u) / h, nk)
-			    threadsPerThreadgroup:MTLSizeMake(16, h, 1)];
+			d->DispatchUpml(enc, sb);
 			return;
 		}
 		if (!d->update[f])
@@ -988,7 +987,10 @@ FDTD_FLOAT* GPU_Backend_Metal::GetShared(bool currents) const
 // the host reads the shared buffers directly, so it has to wait for the encoded batch
 void GPU_Backend_Metal::Synchronize()
 {
-	d->Flush();
+	id<MTLCommandBuffer> cmd = d->ctx->Commit();
+	if (cmd && d->wf.slc_upml)
+		d->EncodeAhead();   // while the device runs this batch
+	WaitForCommand(cmd, "command buffer");
 }
 
 bool GPU_Backend_Metal::SetSnapshotGather(const std::vector<Engine_GatherRegion>& volt_regions, const std::vector<Engine_GatherRegion>& curr_regions)
@@ -1612,6 +1614,182 @@ unsigned int GPU_Backend_Metal::PrepareWavefront(const std::vector<GPU_Wavefront
 	return kmax;
 }
 
+void GPU_Backend_Metal::Impl::EncodeSlabs(id<MTLCommandBuffer> cmd, unsigned int ts, unsigned int steps)
+{
+	const uint32_t nx = dim.nx, ny = dim.ny, nz = dim.nz;
+	const uint32_t grid[3] = {nx, ny, nz};
+	const uint32_t nxT = (uint32_t)wf.slc_bx.size() - 1u;
+	const uint32_t nyT = (uint32_t)wf.slc_by.size() - 1u;
+	uint32_t minW = UINT32_MAX;
+	if (nxT > 1)
+		for (uint32_t i = 0; i < nxT; ++i) minW = std::min(minW, wf.slc_bx[i+1] - wf.slc_bx[i]);
+	if (nyT > 1)
+		for (uint32_t i = 0; i < nyT; ++i) minW = std::min(minW, wf.slc_by[i+1] - wf.slc_by[i]);
+	const unsigned int maxK = (nxT == 1 && nyT == 1) ? steps : std::max(2u, std::min(minW - 1u, 20u));
+
+	id<MTLComputePipelineState> psoExc = (wf.slc_exc_v_buf || wf.slc_exc_i_buf) ? Pipeline("wf_slc_exc") : nil;
+	id<MTLComputePipelineState> psoPrb = wf.slc_prb_buf ? Pipeline("wf_slc_prb") : nil;
+
+	struct WF_SlcPointParams { uint32_t nx, ny, nz, ts, x0, x1, y0, y1, count, compBase; };
+
+	@autoreleasepool
+	{
+		const bool useConc = (nxT > 1 && nyT > 1);
+		id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoderWithDispatchType:(useConc ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial)];
+		if (!enc)
+			throw std::runtime_error("GPU_Backend_Metal: compute encoder allocation failed");
+		ctx->UseResources(enc);
+
+		// The arguments of the two updates and of the point kernels have binding points of their own
+		// (METAL_CURRENTS_ARGS, METAL_POINT_ARGS): bound once, a dispatch only sets its pipeline and box.
+		[enc setBytes:grid length:sizeof(grid) atIndex:3];
+		for (int f = 0; f < 2; ++f)
+			BindUpml(enc, f);
+
+		// The nodes of tile (ix, iy) updated at step t of a pass: the tiles drift down one line per half step
+		auto tileBox = [&](uint32_t ix, uint32_t iy, unsigned int t, bool currents) {
+			const uint32_t shift = t + (currents ? 1u : 0u);
+			CM_Box b;
+			b.x0 = (wf.slc_bx[ix] > 0)    ? (wf.slc_bx[ix] - shift)   : 0u;
+			b.x1 = (wf.slc_bx[ix+1] < nx) ? (wf.slc_bx[ix+1] - shift) : (currents ? nx - 1u : nx);
+			b.y0 = (wf.slc_by[iy] > 0)    ? (wf.slc_by[iy] - shift)   : 0u;
+			b.y1 = (wf.slc_by[iy+1] < ny) ? (wf.slc_by[iy+1] - shift) : (currents ? ny - 1u : ny);
+			b.z0 = 0u;
+			b.z1 = currents ? nz - 1u : nz;
+			return b;
+		};
+		auto hit = [](const auto& points, const CM_Box& b) {
+			for (const auto& p : points)
+				if (p.x >= b.x0 && p.x < b.x1 && p.y >= b.y0 && p.y < b.y1)
+					return true;
+			return false;
+		};
+
+		for (unsigned int done = 0; done < steps; )
+		{
+			const unsigned int k = std::min(steps - done, maxK);
+			for (uint32_t diag = 0; diag < nxT + nyT - 1u; ++diag)
+			{
+				const uint32_t ixMin = (diag >= nyT) ? (diag - nyT + 1u) : 0u;
+				const uint32_t ixMax = std::min(diag, nxT - 1u);
+				for (unsigned int half = 0; half < 2u*k; ++half)
+				{
+					const unsigned int t = half/2u;
+					const bool currents = half & 1u;
+					[enc setComputePipelineState:update_upml[currents]];
+					for (uint32_t ix = ixMin; ix <= ixMax; ++ix)
+					{
+						const CM_Box b = tileBox(ix, diag - ix, t, currents);
+						if (b.x1 <= b.x0 || b.y1 <= b.y0)
+							continue;
+						[enc setBytes:&b length:sizeof(b) atIndex:4];
+						DispatchUpml(enc, b);
+					}
+					if (useConc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+					// the point operations of the tiles that hold any: the excitations, then the steady-state records
+					auto points = [&](const auto& list, id<MTLBuffer> buffer, id<MTLComputePipelineState> pso, uint32_t compBase, bool perPoint) {
+						bool any = false;
+						for (uint32_t ix = ixMin; ix <= ixMax && !list.empty(); ++ix)
+						{
+							CM_Box b = tileBox(ix, diag - ix, t, currents);
+							if (currents)
+							{
+								// the hooks see the last lines, which have no current update
+								if (b.x1 + 1u == nx) b.x1 = nx;
+								if (b.y1 + 1u == ny) b.y1 = ny;
+							}
+							if (!hit(list, b))
+								continue;
+							if (!any)
+							{
+								[enc setComputePipelineState:pso];
+								[enc setBuffer:(currents ? curr : volt) offset:0 atIndex:METAL_POINT_ARGS];
+								[enc setBuffer:buffer offset:0 atIndex:METAL_POINT_ARGS+1];
+								any = true;
+							}
+							const WF_SlcPointParams pp = {nx, ny, nz, ts + done + t, b.x0, b.x1, b.y0, b.y1, (uint32_t)list.size(), compBase};
+							[enc setBytes:&pp length:sizeof(pp) atIndex:METAL_POINT_ARGS+2];
+							[enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(perPoint ? list.size() : 1, 1, 1)];
+						}
+						return any;
+					};
+					if (points(currents ? wf.slc_exc_i : wf.slc_exc_v, currents ? wf.slc_exc_i_buf : wf.slc_exc_v_buf, psoExc, currents ? 3u : 0u, false) && useConc)
+						[enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+					if (!currents)
+						points(wf.slc_prb, wf.slc_prb_buf, psoPrb, 0u, true);   // reads the voltages, as the current update
+				}
+			}
+			done += k;
+		}
+		[enc endEncoding];
+	}
+}
+
+void GPU_Backend_Metal::Impl::BindUpml(id<MTLComputeCommandEncoder> enc, int f)
+{
+	const NSUInteger a = f ? METAL_CURRENTS_ARGS : 0;
+	const uint64_t ns = cm_field[f].numSlots;
+	[enc setBuffer:(f ? curr : volt) offset:0 atIndex:a+0];
+	[enc setBuffer:(f ? volt : curr) offset:0 atIndex:a+1];
+	[enc setBuffer:cm_index[f] offset:0 atIndex:a+2];
+	[enc setBuffer:cm_upml_combos[f] offset:0 atIndex:a+5];
+	[enc setBuffer:cm_upml_prof[f] offset:0 atIndex:a+6];
+	[enc setBuffer:(has_line_slot[f] ? cm_line_slot[f] : cm_slot[f]) offset:0 atIndex:a+7];
+	[enc setBuffer:cm_state[f] offset:0 atIndex:a+8];
+	[enc setBuffer:cm_gxy[f] offset:0 atIndex:a+9];
+	[enc setBuffer:cm_gz[f] offset:0 atIndex:a+10];
+	[enc setBytes:&ns length:sizeof(ns) atIndex:a+11];
+	if (has_line_slot[f])
+		[enc setBytes:&line_slot_split[f] length:sizeof(uint32_t) atIndex:a+12];
+}
+
+void GPU_Backend_Metal::Impl::DispatchUpml(id<MTLComputeCommandEncoder> enc, const CM_Box& b)
+{
+	const size_t ni = b.z1 - b.z0, nj = b.y1 - b.y0, nk = ((b.x1 - b.x0) + 3u) / 4u;
+	const NSUInteger h = std::min<NSUInteger>(8, nj);
+	[enc dispatchThreadgroups:MTLSizeMake((ni + 15u) / 16u, (nj + h - 1u) / h, nk)
+	    threadsPerThreadgroup:MTLSizeMake(16, h, 1)];
+}
+
+id<MTLCommandBuffer> GPU_Backend_Metal::Impl::TakeAhead(unsigned int ts, unsigned int steps)
+{
+	if (!wf.ahead)
+		return nil;
+	const bool fits = (wf.ahead_ts==ts) && (wf.ahead_steps==steps);
+	id<MTLCommandBuffer> cmd = fits ? wf.ahead : nil;
+	wf.ahead = nil;   // never committed if it does not fit
+	wf.misses = fits ? 0 : wf.misses+1;
+	return cmd;
+}
+
+void GPU_Backend_Metal::Impl::EncodeAhead()
+{
+	// The host stops the device at the next sample of a probe, dump or end criterion, each of them periodic.
+	// Two periods, the longest batch and the first stop off its grid, predict nearly all batches. A wrong
+	// guess costs the encoding only: the batch is used just for the timesteps it was encoded for.
+	const unsigned int length = wf.batch;
+	wf.batch = 0;
+	if (length > wf.period[0])
+	{
+		wf.period[0] = length;
+		wf.period[1] = 0;
+	}
+	else if (!wf.period[1] && (wf.now % wf.period[0]))
+		wf.period[1] = wf.now;
+	if (!wf.period[0] || wf.misses>=8)
+		return;
+	unsigned int steps = wf.period[0] - wf.now % wf.period[0];
+	if (wf.period[1])
+		steps = std::min(steps, wf.period[1] - wf.now % wf.period[1]);
+	if (steps < 4)   // Engine_GPU runs these as single timesteps
+		return;
+	wf.ahead = ctx->NewCommandBuffer();
+	EncodeSlabs(wf.ahead, wf.now, steps);
+	wf.ahead_ts = wf.now;
+	wf.ahead_steps = steps;
+}
+
 void GPU_Backend_Metal::RunWavefront(unsigned int ts, unsigned int steps)
 {
 	const Impl::Wavefront& wf = d->wf;
@@ -1621,232 +1799,27 @@ void GPU_Backend_Metal::RunWavefront(unsigned int ts, unsigned int steps)
 	// Fast path 1: Concurrent Anti-Diagonal SLC-Parallelogram UPML Engine
 	if (wf.slc_upml)
 	{
-		const uint32_t nx = d->dim.nx, ny = d->dim.ny, nz = d->dim.nz;
-		const uint32_t grid[3] = {nx, ny, nz};
-		const uint32_t nxT = (uint32_t)wf.slc_bx.size() - 1u;
-		const uint32_t nyT = (uint32_t)wf.slc_by.size() - 1u;
-		uint32_t minW = UINT32_MAX;
-		if (nxT > 1)
-			for (uint32_t i = 0; i < nxT; ++i) minW = std::min(minW, wf.slc_bx[i+1] - wf.slc_bx[i]);
-		if (nyT > 1)
-			for (uint32_t i = 0; i < nyT; ++i) minW = std::min(minW, wf.slc_by[i+1] - wf.slc_by[i]);
-		const unsigned int maxK = (nxT == 1 && nyT == 1) ? steps : std::max(2u, std::min(minW - 1u, 20u));
-
-		id<MTLComputePipelineState> psoV = d->update_upml[0];
-		id<MTLComputePipelineState> psoI = d->update_upml[1];
-		id<MTLComputePipelineState> psoExc = (wf.slc_exc_v_buf || wf.slc_exc_i_buf) ? d->Pipeline("wf_slc_exc") : nil;
-		id<MTLComputePipelineState> psoPrb = wf.slc_prb_buf ? d->Pipeline("wf_slc_prb") : nil;
-		const bool lsV = d->has_line_slot[0], lsI = d->has_line_slot[1];
-		const uint64_t nsV = d->cm_field[0].numSlots, nsI = d->cm_field[1].numSlots;
-
-		struct WF_SlcPointParams { uint32_t nx, ny, nz, ts, x0, x1, y0, y1, count, compBase; };
-
-		@autoreleasepool
+		Metal_Context& c = *d->ctx;
+		id<MTLCommandBuffer> ready = d->TakeAhead(ts, steps);
+		if (ready)
 		{
-			if (d->ctx->enc)
-			{
-				[d->ctx->enc endEncoding];
-				d->ctx->enc = nil;
-			}
-			if (!d->ctx->cmd)
-			{
-				d->ctx->cmd = [d->ctx->queue commandBuffer];
-				if (!d->ctx->cmd)
-					throw std::runtime_error("GPU_Backend_Metal: command buffer allocation failed");
-			}
-			const bool useConc = (nxT > 1 && nyT > 1);
-			id<MTLComputeCommandEncoder> enc = useConc
-				? [d->ctx->cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
-				: [d->ctx->cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-			if (!enc)
-				throw std::runtime_error("GPU_Backend_Metal: compute encoder allocation failed");
-			if (!d->ctx->resources.empty())
-			{
-				std::vector<__unsafe_unretained id<MTLResource>> list(d->ctx->resources.begin(), d->ctx->resources.end());
-				[enc useResources:list.data() count:list.size() usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
-			}
-
-			unsigned int done = 0;
-			while (done < steps)
-			{
-				const unsigned int k = std::min(steps - done, maxK);
-				const unsigned int baseTS = ts + done;
-				const uint32_t numDiag = nxT + nyT - 1u;
-
-				for (uint32_t diag = 0; diag < numDiag; ++diag)
-				{
-					const uint32_t ixMin = (diag >= nyT) ? (diag - nyT + 1u) : 0u;
-					const uint32_t ixMax = std::min(diag, nxT - 1u);
-
-					for (unsigned int t = 0; t < k; ++t)
-					{
-						// 1. Concurrent V(t) across all tiles on this anti-diagonal!
-						[enc setComputePipelineState:psoV];
-						[enc setBuffer:d->volt offset:0 atIndex:0];
-						[enc setBuffer:d->curr offset:0 atIndex:1];
-						[enc setBuffer:d->cm_index[0] offset:0 atIndex:2];
-						[enc setBytes:grid length:sizeof(grid) atIndex:3];
-						[enc setBuffer:d->cm_upml_combos[0] offset:0 atIndex:5];
-						[enc setBuffer:d->cm_upml_prof[0] offset:0 atIndex:6];
-						[enc setBuffer:(lsV ? d->cm_line_slot[0] : d->cm_slot[0]) offset:0 atIndex:7];
-						[enc setBuffer:d->cm_state[0] offset:0 atIndex:8];
-						[enc setBuffer:d->cm_gxy[0] offset:0 atIndex:9];
-						[enc setBuffer:d->cm_gz[0] offset:0 atIndex:10];
-						[enc setBytes:&nsV length:sizeof(nsV) atIndex:11];
-						if (lsV)
-						{
-							const uint32_t sp = d->line_slot_split[0];
-							[enc setBytes:&sp length:sizeof(sp) atIndex:12];
-						}
-
-						bool anyExcV = false, anyPrb = false;
-						for (uint32_t ix = ixMin; ix <= ixMax; ++ix)
-						{
-							const uint32_t iy = diag - ix;
-							const uint32_t x0 = (wf.slc_bx[ix] > 0) ? (wf.slc_bx[ix] - t) : 0u;
-							const uint32_t x1 = (wf.slc_bx[ix+1] < nx) ? (wf.slc_bx[ix+1] - t) : nx;
-							const uint32_t y0 = (wf.slc_by[iy] > 0) ? (wf.slc_by[iy] - t) : 0u;
-							const uint32_t y1 = (wf.slc_by[iy+1] < ny) ? (wf.slc_by[iy+1] - t) : ny;
-							if (x1 <= x0 || y1 <= y0) continue;
-							const CM_Box sb = {x0, x1, y0, y1, 0u, nz};
-							[enc setBytes:&sb length:sizeof(CM_Box) atIndex:4];
-							const size_t nj = y1 - y0, nk = ((x1 - x0) + 3u) / 4u;
-							const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(8, nj));
-							[enc dispatchThreadgroups:MTLSizeMake((nz + 15u) / 16u, (nj + h - 1u) / h, nk)
-							    threadsPerThreadgroup:MTLSizeMake(16, h, 1)];
-							if (!anyExcV && !wf.slc_exc_v.empty())
-								for (const auto& e : wf.slc_exc_v)
-									if (e.x >= x0 && e.x < x1 && e.y >= y0 && e.y < y1) { anyExcV = true; break; }
-							if (!anyPrb && !wf.slc_prb.empty())
-								for (const auto& p : wf.slc_prb)
-									if (p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1) { anyPrb = true; break; }
-						}
-						if (useConc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-						// 2. Inline V excitations (only on exact tiles containing them)
-						if (anyExcV)
-						{
-							[enc setComputePipelineState:psoExc];
-							[enc setBuffer:d->volt offset:0 atIndex:0];
-							[enc setBuffer:wf.slc_exc_v_buf offset:0 atIndex:1];
-							for (uint32_t ix = ixMin; ix <= ixMax; ++ix)
-							{
-								const uint32_t iy = diag - ix;
-								const uint32_t x0 = (wf.slc_bx[ix] > 0) ? (wf.slc_bx[ix] - t) : 0u;
-								const uint32_t x1 = (wf.slc_bx[ix+1] < nx) ? (wf.slc_bx[ix+1] - t) : nx;
-								const uint32_t y0 = (wf.slc_by[iy] > 0) ? (wf.slc_by[iy] - t) : 0u;
-								const uint32_t y1 = (wf.slc_by[iy+1] < ny) ? (wf.slc_by[iy+1] - t) : ny;
-								bool hit = false;
-								for (const auto& e : wf.slc_exc_v)
-									if (e.x >= x0 && e.x < x1 && e.y >= y0 && e.y < y1) { hit = true; break; }
-								if (!hit) continue;
-								const WF_SlcPointParams pp = {nx, ny, nz, baseTS + t, x0, x1, y0, y1, (uint32_t)wf.slc_exc_v.size(), 0u};
-								[enc setBytes:&pp length:sizeof(pp) atIndex:2];
-								[enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-							}
-							if (useConc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-						}
-
-						// 3. Inline steady-state probes (read-only on V, concurrent with I!)
-						if (anyPrb)
-						{
-							[enc setComputePipelineState:psoPrb];
-							[enc setBuffer:d->volt offset:0 atIndex:0];
-							[enc setBuffer:wf.slc_prb_buf offset:0 atIndex:1];
-							for (uint32_t ix = ixMin; ix <= ixMax; ++ix)
-							{
-								const uint32_t iy = diag - ix;
-								const uint32_t x0 = (wf.slc_bx[ix] > 0) ? (wf.slc_bx[ix] - t) : 0u;
-								const uint32_t x1 = (wf.slc_bx[ix+1] < nx) ? (wf.slc_bx[ix+1] - t) : nx;
-								const uint32_t y0 = (wf.slc_by[iy] > 0) ? (wf.slc_by[iy] - t) : 0u;
-								const uint32_t y1 = (wf.slc_by[iy+1] < ny) ? (wf.slc_by[iy+1] - t) : ny;
-								bool hit = false;
-								for (const auto& p : wf.slc_prb)
-									if (p.x >= x0 && p.x < x1 && p.y >= y0 && p.y < y1) { hit = true; break; }
-								if (!hit) continue;
-								const WF_SlcPointParams pp = {nx, ny, nz, baseTS + t, x0, x1, y0, y1, (uint32_t)wf.slc_prb.size(), 0u};
-								[enc setBytes:&pp length:sizeof(pp) atIndex:2];
-								[enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(wf.slc_prb.size(), 1, 1)];
-							}
-						}
-
-						// 4. Concurrent I(t) across all tiles on this anti-diagonal!
-						[enc setComputePipelineState:psoI];
-						[enc setBuffer:d->curr offset:0 atIndex:0];
-						[enc setBuffer:d->volt offset:0 atIndex:1];
-						[enc setBuffer:d->cm_index[1] offset:0 atIndex:2];
-						[enc setBytes:grid length:sizeof(grid) atIndex:3];
-						[enc setBuffer:d->cm_upml_combos[1] offset:0 atIndex:5];
-						[enc setBuffer:d->cm_upml_prof[1] offset:0 atIndex:6];
-						[enc setBuffer:(lsI ? d->cm_line_slot[1] : d->cm_slot[1]) offset:0 atIndex:7];
-						[enc setBuffer:d->cm_state[1] offset:0 atIndex:8];
-						[enc setBuffer:d->cm_gxy[1] offset:0 atIndex:9];
-						[enc setBuffer:d->cm_gz[1] offset:0 atIndex:10];
-						[enc setBytes:&nsI length:sizeof(nsI) atIndex:11];
-						if (lsI)
-						{
-							const uint32_t sp = d->line_slot_split[1];
-							[enc setBytes:&sp length:sizeof(sp) atIndex:12];
-						}
-
-						bool anyExcI = false;
-						for (uint32_t ix = ixMin; ix <= ixMax; ++ix)
-						{
-							const uint32_t iy = diag - ix;
-							const uint32_t x0 = (wf.slc_bx[ix] > 0) ? (wf.slc_bx[ix] - t - 1u) : 0u;
-							const uint32_t x1 = (wf.slc_bx[ix+1] < nx) ? (wf.slc_bx[ix+1] - t - 1u) : (nx - 1u);
-							const uint32_t y0 = (wf.slc_by[iy] > 0) ? (wf.slc_by[iy] - t - 1u) : 0u;
-							const uint32_t y1 = (wf.slc_by[iy+1] < ny) ? (wf.slc_by[iy+1] - t - 1u) : (ny - 1u);
-							if (x1 > x0 && y1 > y0)
-							{
-								const CM_Box sb = {x0, x1, y0, y1, 0u, nz - 1u};
-								[enc setBytes:&sb length:sizeof(CM_Box) atIndex:4];
-								const size_t nj = y1 - y0, nk = ((x1 - x0) + 3u) / 4u;
-								const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(8, nj));
-								[enc dispatchThreadgroups:MTLSizeMake(((nz - 1u) + 15u) / 16u, (nj + h - 1u) / h, nk)
-								    threadsPerThreadgroup:MTLSizeMake(16, h, 1)];
-							}
-							if (!anyExcI && !wf.slc_exc_i.empty())
-							{
-								const uint32_t hx1 = (x1 + 1u == nx) ? nx : x1;
-								const uint32_t hy1 = (y1 + 1u == ny) ? ny : y1;
-								for (const auto& e : wf.slc_exc_i)
-									if (e.x >= x0 && e.x < hx1 && e.y >= y0 && e.y < hy1) { anyExcI = true; break; }
-							}
-						}
-						if (useConc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-						// 5. Inline I excitations (if any)
-						if (anyExcI)
-						{
-							[enc setComputePipelineState:psoExc];
-							[enc setBuffer:d->curr offset:0 atIndex:0];
-							[enc setBuffer:wf.slc_exc_i_buf offset:0 atIndex:1];
-							for (uint32_t ix = ixMin; ix <= ixMax; ++ix)
-							{
-								const uint32_t iy = diag - ix;
-								const uint32_t x0 = (wf.slc_bx[ix] > 0) ? (wf.slc_bx[ix] - t - 1u) : 0u;
-								const uint32_t x1 = (wf.slc_bx[ix+1] < nx) ? (wf.slc_bx[ix+1] - t - 1u) : (nx - 1u);
-								const uint32_t y0 = (wf.slc_by[iy] > 0) ? (wf.slc_by[iy] - t - 1u) : 0u;
-								const uint32_t y1 = (wf.slc_by[iy+1] < ny) ? (wf.slc_by[iy+1] - t - 1u) : (ny - 1u);
-								const uint32_t hx1 = (x1 + 1u == nx) ? nx : x1;
-								const uint32_t hy1 = (y1 + 1u == ny) ? ny : y1;
-								bool hit = false;
-								for (const auto& e : wf.slc_exc_i)
-									if (e.x >= x0 && e.x < hx1 && e.y >= y0 && e.y < hy1) { hit = true; break; }
-								if (!hit) continue;
-								const WF_SlcPointParams pp = {nx, ny, nz, baseTS + t, x0, hx1, y0, hy1, (uint32_t)wf.slc_exc_i.size(), 3u};
-								[enc setBytes:&pp length:sizeof(pp) atIndex:2];
-								[enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-							}
-							if (useConc) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-						}
-					}
-				}
-				done += k;
-			}
-			[enc endEncoding];
+			// what is encoded so far runs first, then the batch encoded in advance
+			c.Commit();
+			c.cmd = ready;
 		}
+		else
+		{
+			if (c.enc)
+			{
+				[c.enc endEncoding];
+				c.enc = nil;
+			}
+			if (!c.cmd)
+				c.cmd = c.NewCommandBuffer();
+			d->EncodeSlabs(c.cmd, ts, steps);
+		}
+		d->wf.now = ts + steps;
+		d->wf.batch += steps;
 		return;
 	}
 

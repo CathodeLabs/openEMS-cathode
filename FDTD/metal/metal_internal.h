@@ -31,6 +31,10 @@
 #include "gpu_backend_metal.h"
 #include "FDTD/kernels/cell_update.h"
 
+//! The first binding points of the current update of the UPML kernels and of the point kernels of its
+//! blocks, after those of the voltage update: a block binds everything once (see metal_kernels.metal)
+enum {METAL_CURRENTS_ARGS = 13, METAL_POINT_ARGS = 26};
+
 //! Grid size (number of mesh lines)
 struct Metal_GridDim
 {
@@ -61,6 +65,11 @@ struct Metal_Context
 
 	//! The encoder of the current batch, created on demand
 	id<MTLComputeCommandEncoder> Encoder();
+
+	id<MTLCommandBuffer> NewCommandBuffer();
+
+	//! Declare the buffers the kernels reach through pointers resident in \a encoder
+	void UseResources(id<MTLComputeCommandEncoder> encoder);
 
 	//! Commit the current batch and wait for it to finish
 	void Flush();
@@ -155,6 +164,12 @@ struct GPU_Backend_Metal::Impl
 		std::vector<GPU_WavefrontExcite> slc_exc_v, slc_exc_i;
 		std::vector<GPU_WavefrontProbe> slc_prb;
 		id<MTLBuffer> slc_exc_v_buf, slc_exc_i_buf, slc_prb_buf;
+		//! The next batch, encoded while the device runs the current one (see EncodeAhead())
+		id<MTLCommandBuffer> ahead;
+		unsigned int ahead_ts = 0, ahead_steps = 0;
+		unsigned int misses = 0;           //!< wrong guesses in a row
+		unsigned int now = 0, batch = 0;   //!< the next timestep, and those encoded since the last Synchronize()
+		unsigned int period[2] = {0, 0};   //!< of the stops of the host
 		id<MTLBuffer> volt2, curr2;           //!< ping-pong secondary fields (Private storage!)
 		id<MTLBuffer> stateV2, stateI2;       //!< ping-pong secondary UPML/dispersive state (Private storage!)
 		id<MTLBuffer> g_axes;                 //!< packed 1D gx/gy/gz for V and I
@@ -184,6 +199,15 @@ struct GPU_Backend_Metal::Impl
 	bool wf_index16 = false;
 	bool wf_has_state = false;
 	void BuildPrefixes();
+
+	//! Encode \a steps timesteps from \a ts of the UPML slabs into \a cmd
+	void EncodeSlabs(id<MTLCommandBuffer> cmd, unsigned int ts, unsigned int steps);
+	//! Bind the arguments of the UPML kernel of field \a f, except the grid and the box
+	void BindUpml(id<MTLComputeCommandEncoder> enc, int f);
+	void DispatchUpml(id<MTLComputeCommandEncoder> enc, const CM_Box& b);
+	//! Encode the batch that probably follows, to be committed by RunWavefront() if it does
+	void EncodeAhead();
+	id<MTLCommandBuffer> TakeAhead(unsigned int ts, unsigned int steps);
 
 	id<MTLComputePipelineState> Pipeline(const char* function) {return ctx->Pipeline(function);}
 	id<MTLComputeCommandEncoder> Encoder() {return ctx->Encoder();}
