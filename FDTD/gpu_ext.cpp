@@ -254,6 +254,8 @@ public:
 			numLines[a] = lines[a];
 	}
 
+	virtual bool CanReplayBlock() const override {return m_StartTS==0;}   // else its launches change with the time
+
 	//! the points of field \a f: (i, j) in [0, ni) x [0, nj) at p0 + (i, j) along nyP and nyPP, K1 and K2 by \a K(c, i, j)
 	typedef std::function<float(int, unsigned int, unsigned int)> KFunc;
 	void Setup(int f, unsigned int line, unsigned int shift, unsigned int p0P, unsigned int p0PP, unsigned int ni, unsigned int nj,
@@ -371,8 +373,7 @@ public:
 class GPU_Ext_LumpedRLC : public GPU_Extension
 {
 public:
-	// Pure resistive ports are already part of the cell model, with no rotating RLC state.
-	virtual bool CanReplayBlock() const override {return m_List.Size()==0;}
+	virtual bool CanReplayBlock() const override {return true;}
 	virtual bool CollectWavefront(std::vector<GPU_WavefrontExcite>&, std::vector<GPU_WavefrontProbe>&) const override {return m_List.Size()==0;}
 
 	GPU_Ext_LumpedRLC(Operator_Ext_LumpedRLC* op, GPU_Backend* b, const unsigned int numLines[3]) : m_B(b)
@@ -451,6 +452,8 @@ protected:
 class GPU_Ext_TFSF : public GPU_Extension
 {
 public:
+	virtual bool CanReplayBlock() const override {return true;}
+
 	GPU_Ext_TFSF(Operator_Ext_TFSF* op, GPU_Backend* b, const unsigned int numLines[3]) : m_Op(op), m_B(b)
 	{
 		for (int f=0; f<2; ++f)
@@ -719,6 +722,8 @@ protected:
 class GPU_Ext_Dispersive : public GPU_Extension
 {
 public:
+	virtual bool CanReplayBlock() const override {return true;}
+
 	GPU_Ext_Dispersive(Operator_Ext_LorentzMaterial* op, GPU_Backend* b, const unsigned int lines[3]) : m_B(b), m_Debye(false)
 	{
 		Init(lines);
