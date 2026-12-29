@@ -71,6 +71,8 @@ public:
 	  on the flat sweep.
 	  */
 	virtual bool SupportsBoxes() const {return false;}
+	//! Conservative check whether this extension has any work inside \a box (false allows skipping hooks and L1 V+I pipelining)
+	virtual bool TouchesBox(const Engine_Box& box) const {(void)box; return true;}
 	//! The bytes of the extension's per-cell state a timestep touches, for the tile size of the blocked plans
 	virtual size_t BoxBytes() const {return 0;}
 	//! Called once, single-threaded, before the first box hook, e.g. to index the extension's cells by box

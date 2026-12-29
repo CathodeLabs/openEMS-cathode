@@ -36,6 +36,7 @@ public:
 	virtual void Apply2Current();
 
 	virtual bool SupportsBoxes() const {return true;}
+	virtual bool TouchesBox(const Engine_Box& box) const {return m_Index[0].MayTouch(box) || m_Index[1].MayTouch(box);}
 	virtual void PrepareBoxes(const unsigned int numLines[3]);
 	virtual void Apply2VoltagesBox(const Engine_Box& box, unsigned int ts);
 	virtual void Apply2CurrentBox(const Engine_Box& box, unsigned int ts);

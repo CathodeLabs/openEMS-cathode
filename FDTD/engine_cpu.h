@@ -97,6 +97,7 @@ protected:
 	using Engine::UpdateCurrents;
 	virtual void UpdateVoltages(const Engine_Box& box);
 	virtual void UpdateCurrents(const Engine_Box& box);
+	virtual void UpdateVoltagesAndCurrents(const Engine_Box& boxV, const Engine_Box& boxI);
 	//! Any box: the kernels walk the runs of each line clipped to it
 	virtual bool CanUpdateBox(const Engine_Box& box, bool currents) const {(void)box; (void)currents; return true;}
 	virtual int GetSplitAxis() const {return m_SplitAxis;}

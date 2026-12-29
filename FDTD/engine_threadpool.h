@@ -188,6 +188,8 @@ protected:
 	unsigned long long m_TS_blocked, m_TS_flat;   //!< the timesteps run blocked and flat, for the log
 	//! one step of the blocked plan at timestep \a ts, with the box hooks of the extensions
 	void BlockedStep(const Engine_Step& step, unsigned int ts);
+	//! execute all steps of a piece, pipelining V+I in L1d when no extension touches the box
+	void BlockedPiece(const std::vector<Engine_Step>& steps, unsigned int ts);
 	//! throws if \a eng cannot update \a box (Engine::CanUpdateBox())
 	static void CheckPlanBox(const Engine* eng, const Engine_Box& box, bool currents);
 	//! the timesteps of the next block from timestep \a ts on, at most \a left; below 2: a flat step

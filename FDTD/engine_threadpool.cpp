@@ -88,8 +88,7 @@ void Engine_ThreadPool_Worker::operator()()
 								const size_t idx = cursor.fetch_add(1, std::memory_order_relaxed);
 								if (idx >= nPieces)
 									break;
-								for (const Engine_Step& step : phasePieces[idx])
-									m_pool->BlockedStep(step, ts + step.t);
+								m_pool->BlockedPiece(phasePieces[idx], ts);
 							}
 							if (m_threadID == 0)
 								m_pool->m_PhaseCursor[(phaseSeq + 8u) & 15u].store(0, std::memory_order_relaxed);
@@ -271,6 +270,39 @@ unsigned int Engine_ThreadPool::BlockLength(unsigned int ts, unsigned int left) 
 		++k;
 	}
 	return k;
+}
+
+void Engine_ThreadPool::BlockedPiece(const std::vector<Engine_Step>& steps, unsigned int ts)
+{
+	const std::vector<Engine_Extension*>& exts = m_Eng->m_Eng_exts;
+	const size_t nSteps = steps.size();
+	for (size_t i = 0; i < nSteps; )
+	{
+		if (i + 1 < nSteps && steps[i].volt && !steps[i + 1].volt && steps[i].t == steps[i + 1].t)
+		{
+			const Engine_Box& boxV = steps[i].box;
+			const Engine_Box& boxI = steps[i + 1].box;
+			Engine_Box hookI = boxI;
+			for (int a = 0; a < 3; ++a)
+				if (hookI.stop[a] + 1 == m_Eng->numLines[a])
+					hookI.stop[a] = m_Eng->numLines[a];
+			bool touched = false;
+			for (size_t n = 0; n < exts.size(); ++n)
+				if (exts[n]->TouchesBox(boxV) || exts[n]->TouchesBox(hookI))
+				{
+					touched = true;
+					break;
+				}
+			if (!touched)
+			{
+				m_Eng->UpdateVoltagesAndCurrents(boxV, boxI);
+				i += 2;
+				continue;
+			}
+		}
+		BlockedStep(steps[i], ts + steps[i].t);
+		++i;
+	}
 }
 
 void Engine_ThreadPool::BlockedStep(const Engine_Step& step, unsigned int ts)

@@ -170,6 +170,12 @@ protected:
 	virtual void UpdateCurrents(unsigned int startX, unsigned int numX);
 	//! The current update of \a box, see UpdateVoltages(const Engine_Box&)
 	virtual void UpdateCurrents(const Engine_Box& box);
+	//! Combined L1-pipelined V(s)+I(s-1) update when no extension touches boxV/boxI; default runs them sequentially
+	virtual void UpdateVoltagesAndCurrents(const Engine_Box& boxV, const Engine_Box& boxI)
+	{
+		UpdateVoltages(boxV);
+		UpdateCurrents(boxI);
+	}
 
 	//! Whether UpdateVoltages(const Engine_Box&) (\a currents false) or UpdateCurrents(const Engine_Box&) takes \a box
 	/*!

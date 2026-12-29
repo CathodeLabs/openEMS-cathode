@@ -116,6 +116,16 @@ bool Engine_Ext_SteadyState::NeedsFlatStep(unsigned int ts) const
 	return (ts%p==0) && (ts>=2*p);
 }
 
+bool Engine_Ext_SteadyState::TouchesBox(const Engine_Box& box) const
+{
+	for (size_t n=0; n<m_E_records.size(); ++n)
+	{
+		if (box.Contains(m_Op_SS->m_E_probe_pos[0].at(n), m_Op_SS->m_E_probe_pos[1].at(n), m_Op_SS->m_E_probe_pos[2].at(n)))
+			return true;
+	}
+	return false;
+}
+
 void Engine_Ext_SteadyState::Apply2VoltagesBox(const Engine_Box& box, unsigned int ts)
 {
 	const unsigned int rel_pos = ts%(2*m_Op_SS->m_TS_period);

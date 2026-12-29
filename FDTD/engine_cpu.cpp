@@ -635,12 +635,11 @@ bool Engine_CPU::BuildBlockedPlans(unsigned int numThreads, Engine_BlockedChoice
 	for (size_t n=0; n<m_Eng_exts.size(); ++n)
 		m_Eng_exts[n]->PrepareBoxes(numLines);
 	// a set of plans per tile, every k down to 2: the processing between two calls of IterateTS() may leave fewer timesteps
+	// 3D blocking (8 phases) is opt-in via OPENEMS_CPU_TBLOCK3D=1; default 2D (4 phases) + L1-pipelined V+I is faster
 	const char* env3d = std::getenv("OPENEMS_CPU_TBLOCK3D");
-	const bool enable3D = canSplitF && (!env3d || std::string(env3d)!="0");
+	const bool enable3D = canSplitF && (env3d && std::string(env3d)=="1");
 	auto add = [&](unsigned int kmax, unsigned int width) {
 		std::vector<Engine_BlockedPlan> plans;
-		// When the fast axis is long (>= 192 lines, e.g. 200^3 / 311^3), 3D tiling along S x M x F keeps
-		// every 3D brick inside private L2 / L1d cache and generates ample pieces for dynamic work-stealing!
 		const unsigned int widthF = std::max(64u, 2*kmax+1);
 		const bool use3D = !explicitTile && enable3D && (numLines[m_FastAxis] >= 2*widthF);
 		for (unsigned int kk=kmax; kk>=2; --kk)
@@ -743,4 +742,37 @@ void Engine_CPU::UpdateVoltages(const Engine_Box& box)
 void Engine_CPU::UpdateCurrents(const Engine_Box& box)
 {
 	m_UpdateCurrents(m_Kernel, box.start, box.stop);
+}
+
+void Engine_CPU::UpdateVoltagesAndCurrents(const Engine_Box& boxV, const Engine_Box& boxI)
+{
+	const int S = m_SplitAxis;
+	const unsigned int vs0 = boxV.start[S], vs1 = boxV.stop[S];
+	const unsigned int is0 = boxI.start[S], is1 = boxI.stop[S];
+	// Pipeline plane-by-plane along S: update V(s) then immediately I(s-1) while V(s-1) and V(s) sit hot in L1d cache!
+	if (vs0 < vs1 && is0 < is1 && (is0 + 1 >= vs0) && (is1 <= vs1))
+	{
+		unsigned int sv0[3] = {boxV.start[0], boxV.start[1], boxV.start[2]};
+		unsigned int sv1[3] = {boxV.stop[0],  boxV.stop[1],  boxV.stop[2]};
+		unsigned int si0[3] = {boxI.start[0], boxI.start[1], boxI.start[2]};
+		unsigned int si1[3] = {boxI.stop[0],  boxI.stop[1],  boxI.stop[2]};
+		for (unsigned int s = vs0; s < vs1; ++s)
+		{
+			sv0[S] = s; sv1[S] = s + 1;
+			m_UpdateVoltages(m_Kernel, sv0, sv1);
+			if (s > 0 && (s - 1) >= is0 && (s - 1) < is1)
+			{
+				si0[S] = s - 1; si1[S] = s;
+				m_UpdateCurrents(m_Kernel, si0, si1);
+			}
+		}
+		if (vs1 > 0 && (vs1 - 1) < is1)
+		{
+			si0[S] = std::max(is0, vs1 - 1); si1[S] = is1;
+			m_UpdateCurrents(m_Kernel, si0, si1);
+		}
+		return;
+	}
+	m_UpdateVoltages(m_Kernel, boxV.start, boxV.stop);
+	m_UpdateCurrents(m_Kernel, boxI.start, boxI.stop);
 }

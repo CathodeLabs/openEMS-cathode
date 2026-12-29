@@ -39,6 +39,7 @@ public:
 
 	//! In blocks the probes are recorded per box; the timesteps of a period check, which takes the energy of the whole grid, run flat
 	virtual bool SupportsBoxes() const {return true;}
+	virtual bool TouchesBox(const Engine_Box& box) const;
 	virtual bool NeedsFlatStep(unsigned int ts) const;
 	virtual void Apply2VoltagesBox(const Engine_Box& box, unsigned int ts);
 

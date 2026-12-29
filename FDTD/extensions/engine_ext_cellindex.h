@@ -69,6 +69,19 @@ public:
 
 	bool IsReady() const {return m_Ready;}
 
+	//! Quick O(1) conservative check: returns false if guaranteed no element lies in \a box
+	bool MayTouch(const Engine_Box& box) const
+	{
+		if (m_Count == 0)
+			return false;
+		if (!m_Ready)
+			return true;
+		for (int a=0; a<3; ++a)
+			if (Range(a, box.start[a], box.stop[a], NULL) == 0)
+				return false;
+		return true;
+	}
+
 	//! f(i) for the elements in \a box, all in list order if \a box is NULL
 	template <typename F>
 	void ForEach(const Engine_Box* box, F f) const
