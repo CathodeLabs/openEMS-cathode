@@ -300,7 +300,29 @@ void LineFromEC(double v0, double v1, double area, const double* __restrict area
 
 void Coeffs_EC::GetLine(const EC_Lines& ec, int f, unsigned int x, unsigned int y, unsigned int count, size_t stride, float* out) const
 {
-	const size_t i = Index(x, y, 0);
+	ReadLine(ec, f, x, y, 0, count, stride, 2*stride, out);
+}
+
+float* Coeffs_EC::InitBoxLine(const EC_Lines& ec, unsigned int x, unsigned int y, unsigned int z0, unsigned int count)
+{
+	if (m_Boxes.empty())
+		return NULL;
+	Box& box = m_Boxes.back();
+	if (x-box.start[0]>=box.lines[0] || y-box.start[1]>=box.lines[1] || z0!=box.start[2] || count!=box.lines[2])
+		return NULL;
+	// Both reads see the old flags, including any prior overrides.
+	float* out = &box.values[box.First(x, y, z0)];
+	const size_t stride = count;
+	for (int f=0; f<2; ++f)
+		ReadLine(ec, f, x, y, z0, count, stride, 4*stride, out + 2*f*stride);
+	std::fill_n(m_Flags.data()+Index(x,y,z0), count, (uint16_t)(OWN | (m_Boxes.size()<<BOX_SHIFT)));
+	return out;
+}
+
+void Coeffs_EC::ReadLine(const EC_Lines& ec, int f, unsigned int x, unsigned int y, unsigned int z0,
+                         unsigned int count, size_t stride, size_t componentStride, float* out) const
+{
+	const size_t i = Index(x, y, z0);
 	const uint16_t* flags = m_Flags.data() + i;
 	const bool table = (ec.table!=NULL) && (x>=ec.zeroLines);
 	for (unsigned int z=0; z<count; )
@@ -311,10 +333,10 @@ void Coeffs_EC::GetLine(const EC_Lines& ec, int f, unsigned int x, unsigned int 
 		{
 			while ((z1<count) && (flags[z1]==fl))
 				++z1;
-			const OwnRef own = Own(i+z, x, y, z);
+			const OwnRef own = Own(i+z, x, y, z0+z);
 			for (int n=0; n<3; ++n)
 				for (int c=0; c<2; ++c)
-					std::memcpy(out + (2*n+c)*stride + z, &own[4*n + 2*f + c], (z1-z)*sizeof(float));
+					std::memmove(out + n*componentStride + c*stride + z, &own[4*n + 2*f + c], (z1-z)*sizeof(float));
 			z = z1;
 			continue;
 		}
@@ -327,31 +349,31 @@ void Coeffs_EC::GetLine(const EC_Lines& ec, int f, unsigned int x, unsigned int 
 			const double* const* W = ec.length[1-f];   // across them
 			for (int n=0; n<3; ++n)
 			{
-				float *self = out + 2*n*stride + z, *curl = self + stride;
+				float *self = out + n*componentStride + z, *curl = self + stride;
 				const double v0 = e->v[4*n + 2*f], v1 = e->v[4*n + 2*f + 1];
 				const size_t len = z1-z;
 				if (n==2)
 				{
 					const double area = W[0][x]*W[1][y];
 					if (v1==0)
-						LineFromEC<true, false>(v0, v1, area, NULL, 0, L[2]+z, m_dT, len, self, curl);
+						LineFromEC<true, false>(v0, v1, area, NULL, 0, L[2]+z0+z, m_dT, len, self, curl);
 					else
-						LineFromEC<true, true>(v0, v1, area, NULL, 0, L[2]+z, m_dT, len, self, curl);
+						LineFromEC<true, true>(v0, v1, area, NULL, 0, L[2]+z0+z, m_dT, len, self, curl);
 				}
 				else
 				{
 					const double area = (n==0) ? W[1][y] : W[0][x], delta = (n==0) ? L[0][x] : L[1][y];
 					if (v1==0)
-						LineFromEC<false, false>(v0, v1, area, W[2]+z, delta, NULL, m_dT, len, self, curl);
+						LineFromEC<false, false>(v0, v1, area, W[2]+z0+z, delta, NULL, m_dT, len, self, curl);
 					else
-						LineFromEC<false, true>(v0, v1, area, W[2]+z, delta, NULL, m_dT, len, self, curl);
+						LineFromEC<false, true>(v0, v1, area, W[2]+z0+z, delta, NULL, m_dT, len, self, curl);
 				}
 			}
 			z = z1;
 			continue;
 		}
 		for (int n=0; n<3; ++n)
-			GetPair(f, n, x, y, z, out[2*n*stride + z], out[(2*n+1)*stride + z]);
+			GetPair(f, n, x, y, z0+z, out[n*componentStride + z], out[n*componentStride + stride + z]);
 		++z;
 	}
 }

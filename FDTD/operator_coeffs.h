@@ -177,6 +177,9 @@ public:
 	virtual void GetPair(int f, unsigned int n, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT& self, FDTD_FLOAT& curl) const;
 	//! GetPair() of all three edges at the nodes z < \a count of the line (\a x, \a y) into \a out: [n][self, curl][z], \a stride floats per z line
 	void GetLine(const EC_Lines& ec, int f, unsigned int x, unsigned int y, unsigned int count, size_t stride, float* out) const;
+	//! Materialize a column of the last reserved box for the UPML. Returns [4*n + coefficient][z] or NULL.
+	float* InitBoxLine(const EC_Lines& ec, unsigned int x, unsigned int y, unsigned int z0, unsigned int count);
+
 
 	inline virtual FDTD_FLOAT GetVV(unsigned int n, unsigned int x, unsigned int y, unsigned int z) const {return Get(4*n+VV, x, y, z);}
 	inline virtual FDTD_FLOAT GetVI(unsigned int n, unsigned int x, unsigned int y, unsigned int z) const {return Get(4*n+VI, x, y, z);}
@@ -187,6 +190,10 @@ public:
 	inline virtual void SetVI(unsigned int n, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT value) {Set(4*n+VI, x, y, z, value);}
 	inline virtual void SetII(unsigned int n, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT value) {Set(4*n+II, x, y, z, value);}
 	inline virtual void SetIV(unsigned int n, unsigned int x, unsigned int y, unsigned int z, FDTD_FLOAT value) {Set(4*n+IV, x, y, z, value);}
+
+private:
+	void ReadLine(const EC_Lines& ec, int f, unsigned int x, unsigned int y, unsigned int z0,
+	              unsigned int count, size_t stride, size_t componentStride, float* out) const;
 
 protected:
 	//! the coefficient k = 4*n + c of a node

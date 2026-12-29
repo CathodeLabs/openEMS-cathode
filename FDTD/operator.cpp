@@ -22,6 +22,7 @@
 #include <map>
 #include <limits>
 #include <type_traits>
+#include <typeinfo>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -51,6 +52,7 @@
 
 #include "CSPropExcitation.h"
 #include "CSPropMaterial.h"
+#include "CSFunctionParser.h"
 #include "CSPropLumpedElement.h"
 
 using std::cout;
@@ -1387,6 +1389,44 @@ struct ColumnIndex
 	}
 };
 
+// CSXCAD reparses a weight for every sample. Reuse a parser on the owning
+// worker only (Eval has mutable state), for plain Cartesian materials only.
+struct MaterialWeights
+{
+	std::unique_ptr<CSFunctionParser> parser[3][4];
+
+	explicit MaterialWeights(CSPropMaterial* mat)
+	{
+		if (typeid(*mat)!=typeid(CSPropMaterial) || mat->GetCoordInputType()!=CARTESIAN)
+			return;
+		for (int n=0; n<(mat->GetIsotropy() ? 1 : 3); ++n)
+		{
+			const std::string terms[] = {mat->GetEpsilonWeightFunction(n), mat->GetKappaWeightFunction(n),
+			                             mat->GetMueWeightFunction(n), mat->GetSigmaWeightFunction(n)};
+			for (int k=0; k<4; ++k)
+			{
+				if (terms[k].empty())
+					continue;
+				auto p = std::make_unique<CSFunctionParser>();
+				// The first three variables in CSProperties::InitCoordParameter.
+				// Weights using derived coordinates stay with CSXCAD.
+				if (p->Parse(terms[k], "x,y,z")==-1)
+					parser[n][k] = std::move(p);
+			}
+		}
+	}
+};
+
+using WeightCache = std::unordered_map<CSPropMaterial*, MaterialWeights>;
+thread_local WeightCache* activeWeights = nullptr;
+
+struct WeightScope
+{
+	WeightCache* previous = activeWeights;
+	explicit WeightScope(WeightCache* cache) { activeWeights = cache; }
+	~WeightScope() { activeWeights = previous; }
+};
+
 struct GeoCache
 {
 	ContinuousStructure* csx = NULL;
@@ -1995,6 +2035,25 @@ double Operator::GetMaterialValue(CSProperties* prop, int ny, const double* coor
 	CSPropMaterial* mat = (prop && (prop->GetType() & CSProperties::MATERIAL)) ? static_cast<CSPropMaterial*>(prop) : NULL;
 	if (mat)
 	{
+		if (activeWeights && MatType>=0 && MatType<4 && ny>=0 && ny<3)
+		{
+			auto& weights = activeWeights->try_emplace(mat, mat).first->second;
+			if (auto& p = weights.parser[mat->GetIsotropy() ? 0 : ny][MatType])
+			{
+				const double w = p->Eval(coords);
+				if (!p->EvalError())
+				{
+					switch (MatType)
+					{
+					case 0: return w*mat->GetEpsilon(ny);
+					case 1: return w*mat->GetKappa(ny);
+					case 2: return w*mat->GetMue(ny);
+					case 3: return w*mat->GetSigma(ny);
+					}
+				}
+				// Let CSXCAD report evaluation errors as usual.
+			}
+		}
 		switch (MatType)
 		{
 		case 0:
@@ -2727,16 +2786,27 @@ bool Operator::Calc_EC()
 		for (unsigned int x=start.at(n); x<=stop.at(n); ++x)
 			lines.push_back(x);
 
+	const GeoCache* cache = FindGeoCache(this);
+	std::vector<WeightCache> weights;
+	if (cache && m_MeshType==CARTESIAN &&
+	    std::any_of(cache->matPrims.begin(), cache->matPrims.end(), [](const PrimInfo& p) {
+		    return !p.isConstMat && p.propType==CSProperties::MATERIAL;
+	    }))
+		weights.resize(numThreads);
+	auto buildLine = [&](unsigned int t, unsigned int x, EC_Table* table=nullptr) {
+		WeightScope scope(weights.empty() ? nullptr : &weights[t]);
+		Calc_EC_Range(x, x, table);
+	};
+
 	if (m_ECTable==NULL)
 	{
-		ParallelForEach(lines.size(), numThreads, [&](unsigned int, size_t i) {
-			Calc_EC_Range(lines[i], lines[i]);
+		ParallelForEach(lines.size(), numThreads, [&](unsigned int t, size_t i) {
+			buildLine(t, lines[i]);
 		});
 		return true;
 	}
 
 	const bool noMatArrays = (!m_epsR_ptr && !m_kappa_ptr && !m_mueR_ptr && !m_sigma_ptr);
-	const GeoCache* cache = FindGeoCache(this);
 	if (cache && noMatArrays && m_TableGeometry && (m_MeshType==CARTESIAN) &&
 	    cache->allMatExactConstBox && (lines.size()==numLines[0]) &&
 	    ((m_MatAverageMethod==QuarterCell) || (m_MatAverageMethod==CentralCell)))
@@ -2926,8 +2996,8 @@ bool Operator::Calc_EC()
 					cout << "Operator: more than " << limit << " distinct materials, more than the material table is worth: the circuit values go dense" << endl;
 				Init_EC(true);
 				InitDataStorage();
-				ParallelForEach(lines.size(), numThreads, [&](unsigned int, size_t i) {
-					Calc_EC_Range(lines[i], lines[i]);
+				ParallelForEach(lines.size(), numThreads, [&](unsigned int t, size_t i) {
+					buildLine(t, lines[i]);
 				});
 				return true;
 			}
@@ -2984,7 +3054,7 @@ bool Operator::Calc_EC()
 			local[t].reset(new EC_Table());
 		lineThread[lines[i]] = t;
 		const size_t before = local[t]->Size();
-		Calc_EC_Range(lines[i], lines[i], local[t].get());
+		buildLine(t, lines[i], local[t].get());
 		if ((entries += local[t]->Size()-before) > limit)
 			tooMany = true;
 	});
@@ -2997,8 +3067,8 @@ bool Operator::Calc_EC()
 			cout << "Operator: more than " << limit << " distinct materials, more than the material table is worth: the circuit values go dense" << endl;
 		Init_EC(true);
 		InitDataStorage();   // the dumps' material in arrays, as Calc_EC_Range() fills them
-		ParallelForEach(lines.size(), numThreads, [&](unsigned int, size_t i) {
-			Calc_EC_Range(lines[i], lines[i]);
+		ParallelForEach(lines.size(), numThreads, [&](unsigned int t, size_t i) {
+			buildLine(t, lines[i]);
 		});
 		return true;
 	}

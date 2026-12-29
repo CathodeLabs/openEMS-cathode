@@ -427,6 +427,7 @@ bool Operator_Ext_UPML::BuildExtension()
 
 	// Cartesian grading is already tabulated. Only the cylindrical workers evaluate it.
 	const EC_Table* table = (!m_Op_Cyl && m_Op->m_TableGeometry && m_Op->m_ECCoeffs) ? m_Op->m_ECTable : NULL;
+	const EC_Lines ec = GetECLines(m_Op);
 	const auto& dz = m_Op->m_EdgeLengthTable[0][2];
 	m_Op->ParallelFor((size_t)m_numLines[0]*m_numLines[1], [&](unsigned int, size_t begin, size_t end) {
 		FunctionParser grading;
@@ -445,6 +446,8 @@ bool Operator_Ext_UPML::BuildExtension()
 			pos[0] = loc_pos[0] + m_StartPos[0];
 			pos[1] = loc_pos[1] + m_StartPos[1];
 			vector<CSPrimitives*> vPrims = m_Op->GetPrimitivesBoundBox(pos[0], pos[1], -1, CSProperties::MATERIAL);
+			const size_t stride = m_numLines[2];
+			float* line = (table && ec.table) ? m_Op->m_ECCoeffs->InitBoxLine(ec, pos[0], pos[1], m_StartPos[2], m_numLines[2]) : NULL;
 			// Calc_EC_Range stores the original double averages for populated columns.
 			// Empty columns can use the unaveraged background, with different rounding.
 			const bool reuse = table && !vPrims.empty();
@@ -459,6 +462,7 @@ bool Operator_Ext_UPML::BuildExtension()
 				                            && z<dz.size() && dz[z]==dz[z-1] && dz[z-1]==dz[z-2];
 				for (int n=0; n<3; ++n)
 				{
+					float* edge = line ? line + 4*n*stride + loc_pos[2] : NULL;
 					// An extension may have replaced a material with an absolute circuit value.
 					const double* eff_Mat = material[n];
 					if (entry && !(entry->abs_mask & (0xfu << (4*n))))
@@ -475,22 +479,46 @@ bool Operator_Ext_UPML::BuildExtension()
 						}
 					nP = (n+1)%3;
 					nPP = (n+2)%3;
+					// The main engine updates the fluxes by (7.85) and (7.89).
+					// A zero pair marks PEC or PMC and must stay zero.
+					auto setFlux = [&](int f, double kappa) {
+						FDTD_FLOAT self, curl;
+						if (edge)
+						{
+							self = edge[2*f*stride];
+							curl = edge[(2*f+1)*stride];
+						}
+						else
+							m_Op->GetCoeffPair(f,n,pos,self,curl);
+						if (self + curl == 0)
+							return false;
+						const double length = edge ? ec.length[f][n][pos[n]] : m_Op->GetEdgeLength(n,pos,f==1);
+						const double area = edge ? ec.length[1-f][nP][pos[nP]] * ec.length[1-f][nPP][pos[nPP]] : m_Op->GetEdgeArea(n,pos,f==1);
+						self = (2*EPS0 - kappa*dT) / (2*EPS0 + kappa*dT);
+						curl = (2*EPS0*dT) / (2*EPS0 + kappa*dT) * length / area;
+						if (edge)
+						{
+							edge[2*f*stride] = self;
+							edge[(2*f+1)*stride] = curl;
+						}
+						else if (f==0)
+						{
+							m_Op->SetVV(n,pos[0],pos[1],pos[2],self);
+							m_Op->SetVI(n,pos[0],pos[1],pos[2],curl);
+						}
+						else
+						{
+							m_Op->SetII(n,pos[0],pos[1],pos[2],self);
+							m_Op->SetIV(n,pos[0],pos[1],pos[2],curl);
+						}
+						return true;
+					};
 					// if eff_Mat[1] > 1e3 assume a metal and disable PML to continue a signal layer
 					// sigma > 1000 S/m is "very lossy" already...
 					if (((kappa_v[0]+kappa_v[1]+kappa_v[2])!=0) && (eff_Mat[1]<1e3))
 					{
-						//check if pos is on PEC
-						FDTD_FLOAT self, curl;
-						m_Op->GetCoeffPair(0,n,pos,self,curl);
-						if (self + curl != 0)
+						if (setFlux(0, kappa_v[nP]))
 						{
-							//modify the original operator to perform eq. (7.85) by the main engine (EC-FDTD: equation is multiplied by delta_n)
-							//the engine extension will replace the original voltages with the "voltage flux" (volt*eps0) prior to the voltage updates
-							//after the updates are done the extension will calculate the new voltages (see below) and place them back into the main field domain
-							m_Op->SetVV(n,pos[0],pos[1],pos[2], (2*EPS0 - kappa_v[nP]*dT) / (2*EPS0 + kappa_v[nP]*dT) );
-							m_Op->SetVI(n,pos[0],pos[1],pos[2], (2*EPS0*dT) / (2*EPS0 + kappa_v[nP]*dT) * m_Op->GetEdgeLength(n,pos) / m_Op->GetEdgeArea(n,pos) );
-
-
 							//operators needed by eq. (7.88) to calculate new voltages from old voltages and old and new "voltage fluxes"
 							GetVV(n,loc_pos)   = (2*EPS0 - kappa_v[nPP]*dT) / (2*EPS0 + kappa_v[nPP]*dT);
 							GetVVFN(n,loc_pos) = (2*EPS0 + kappa_v[n]*dT)   / (2*EPS0 + kappa_v[nPP]*dT)/eff_Mat[0];
@@ -500,25 +528,19 @@ bool Operator_Ext_UPML::BuildExtension()
 					else
 					{
 						//disable upml
-						GetVV(n,loc_pos) = m_Op->GetVV(n,pos[0],pos[1],pos[2]);
-						m_Op->SetVV(n,pos[0],pos[1],pos[2], 0 );
+						GetVV(n,loc_pos) = edge ? edge[0] : m_Op->GetVV(n,pos[0],pos[1],pos[2]);
+						if (edge)
+							edge[0] = 0;
+						else
+							m_Op->SetVV(n,pos[0],pos[1],pos[2], 0 );
 						GetVVFO(n,loc_pos) = 0;
 						GetVVFN(n,loc_pos) = 1;
 					}
 
 					if ((kappa_i[0]+kappa_i[1]+kappa_i[2])!=0)
 					{
-						//check if pos is on PMC
-						FDTD_FLOAT self, curl;
-						m_Op->GetCoeffPair(1,n,pos,self,curl);
-						if (self + curl != 0)
+						if (setFlux(1, kappa_i[nP]))
 						{
-							//modify the original operator to perform eq. (7.89) by the main engine (EC-FDTD: equation is multiplied by delta_n)
-							//the engine extension will replace the original currents with the "current flux" (curr*mu0) prior to the current updates
-							//after the updates are done the extension will calculate the new currents (see below) and place them back into the main field domain
-							m_Op->SetII(n,pos[0],pos[1],pos[2], (2*EPS0 - kappa_i[nP]*dT) / (2*EPS0 + kappa_i[nP]*dT) );
-							m_Op->SetIV(n,pos[0],pos[1],pos[2], (2*EPS0*dT) / (2*EPS0 + kappa_i[nP]*dT) * m_Op->GetEdgeLength(n,pos,true) / m_Op->GetEdgeArea(n,pos,true) );
-
 							//operators needed by eq. (7.90) to calculate new currents from old currents and old and new "current fluxes"
 							GetII(n,loc_pos)   = (2*EPS0 - kappa_i[nPP]*dT) / (2*EPS0 + kappa_i[nPP]*dT);
 							GetIIFN(n,loc_pos) = (2*EPS0 + kappa_i[n]*dT)   / (2*EPS0 + kappa_i[nPP]*dT)/eff_Mat[2];
@@ -528,8 +550,11 @@ bool Operator_Ext_UPML::BuildExtension()
 					else
 					{
 						//disable upml
-						GetII(n,loc_pos) = m_Op->GetII(n,pos[0],pos[1],pos[2]);
-						m_Op->SetII(n,pos[0],pos[1],pos[2], 0 );
+						GetII(n,loc_pos) = edge ? edge[2*stride] : m_Op->GetII(n,pos[0],pos[1],pos[2]);
+						if (edge)
+							edge[2*stride] = 0;
+						else
+							m_Op->SetII(n,pos[0],pos[1],pos[2], 0 );
 						GetIIFO(n,loc_pos) = 0;
 						GetIIFN(n,loc_pos) = 1;
 					}
