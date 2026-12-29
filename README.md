@@ -1,4 +1,20 @@
-# openEMS
+<h1 align="center">openEMS-cathode</h1>
+
+<p align="center">
+  <img src="resources/openems-speed.png" alt="openEMS-cathode compared with openEMS on CPU, CUDA and Metal" width="100%">
+</p>
+
+<p align="center">
+  <a href="#building">Build</a> ·
+  <a href="#gpu-builds">GPU setup</a> ·
+  <a href="#getting-started">Getting started</a>
+</p>
+
+openEMS-cathode runs your existing openEMS models and scripts, only faster. Circuit boards
+simulate 2.4 to 3 times faster, and a 3D antenna pattern that took 5 seconds takes 0.04.
+
+It is built by [Cathode](https://cathode.ai) on top of [openEMS](https://github.com/thliebig/openEMS),
+by Thorsten Liebig and contributors.
 
 **openEMS** is a free, open-source FDTD (Finite-Difference Time-Domain) electromagnetic field solver.
 It is the core simulation engine of the [openEMS-Project](https://github.com/thliebig/openEMS-Project)
