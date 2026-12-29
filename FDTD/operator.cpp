@@ -17,8 +17,12 @@
 
 #include <fstream>
 #include <atomic>
+#include <cmath>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <utility>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -243,9 +247,20 @@ double Operator::GetDiscDelta(int n, unsigned int pos, bool dualMesh) const
 
 bool Operator::GetYeeCoords(int ny, unsigned int pos[3], double* coords, bool dualMesh) const
 {
-	for (int n=0;n<3;++n)
-		coords[n]=GetDiscLine(n,pos[n],dualMesh);
-	coords[ny]=GetDiscLine(ny,pos[ny],!dualMesh);
+	if (!m_LineTable[0][0].empty())
+	{
+		const int nP = (ny+1)%3;
+		const int nPP = (ny+2)%3;
+		coords[ny]  = m_LineTable[!dualMesh][ny][pos[ny]];
+		coords[nP]  = m_LineTable[dualMesh][nP][pos[nP]];
+		coords[nPP] = m_LineTable[dualMesh][nPP][pos[nPP]];
+	}
+	else
+	{
+		for (int n=0;n<3;++n)
+			coords[n]=GetDiscLine(n,pos[n],dualMesh);
+		coords[ny]=GetDiscLine(ny,pos[ny],!dualMesh);
+	}
 
 	//check if position is inside the FDTD domain
 	if (dualMesh==false) //main grid
@@ -330,6 +345,13 @@ double Operator::GetNodeArea(int ny, const unsigned int pos[3], bool dualMesh) c
 {
 	int nyP = (ny+1)%3;
 	int nyPP = (ny+2)%3;
+	if (m_TableGeometry)
+	{
+		const std::vector<double>& wP = m_EdgeLengthTable[!dualMesh][nyP];
+		const std::vector<double>& wPP = m_EdgeLengthTable[!dualMesh][nyPP];
+		if ((pos[nyP]<wP.size()) && (pos[nyPP]<wPP.size()))
+			return wP[pos[nyP]] * wPP[pos[nyPP]];
+	}
 	return GetNodeWidth(nyP,pos,dualMesh) * GetNodeWidth(nyPP,pos,dualMesh);
 }
 
@@ -1220,12 +1242,28 @@ void Operator::GetECPair(int f, int n, const unsigned int pos[3], FDTD_FLOAT& a,
 		return;
 	}
 	// GetEC() of both, the entry and the geometry once
-	const EC_Table::Entry& e = (*m_ECTable)[m_ECIndex(pos[0], pos[1], pos[2])];
+	const EC_Table::Entry& e = (*m_ECTable)[m_ECIndex.data(GetECIndex(pos))];
 	const int s = 4*n + 2*f;
 	double area, delta;
 	ECGeometry(n, (f==1), pos, area, delta);
-	a = (e.abs_mask & (1u<<s)) ? (FDTD_FLOAT)e.v[s] : ((delta==0) ? 0 : (FDTD_FLOAT)(e.v[s] * area/delta));
-	b = (e.abs_mask & (1u<<(s+1))) ? (FDTD_FLOAT)e.v[s+1] : ((delta==0) ? 0 : (FDTD_FLOAT)(e.v[s+1] * area/delta));
+	const double v0 = e.v[s];
+	const double v1 = e.v[s+1];
+	if (e.abs_mask==0)
+	{
+		if (delta==0)
+		{
+			a = 0;
+			b = 0;
+		}
+		else
+		{
+			a = (v0==0.0) ? (FDTD_FLOAT)0 : (FDTD_FLOAT)(v0 * area/delta);
+			b = (v1==0.0) ? (FDTD_FLOAT)0 : (FDTD_FLOAT)(v1 * area/delta);
+		}
+		return;
+	}
+	a = (e.abs_mask & (1u<<s)) ? (FDTD_FLOAT)v0 : ((delta==0 || v0==0.0) ? (FDTD_FLOAT)0 : (FDTD_FLOAT)(v0 * area/delta));
+	b = (e.abs_mask & (1u<<(s+1))) ? (FDTD_FLOAT)v1 : ((delta==0 || v1==0.0) ? (FDTD_FLOAT)0 : (FDTD_FLOAT)(v1 * area/delta));
 }
 
 void Operator::SetEC(int n, const unsigned int pos[3], unsigned int mask, const double values[4], bool keepMaterial)
@@ -1261,11 +1299,371 @@ void Operator::SetEC(int n, const unsigned int pos[3], unsigned int mask, const 
 		ECTableToDense();
 }
 
+namespace
+{
+struct PrimInfo
+{
+	CSPrimitives* prim;
+	CSProperties* prop;
+	int propType;
+	int priority;
+	bool isMetal;
+	bool hasValidAABB;
+	bool isCartesianAABB;
+	bool isExactBox;
+	bool isConstMat;
+	double bb[6];
+	unsigned int zEcLo, zEcHi;
+	unsigned int zPecMainLo, zPecMainHi;
+	unsigned int zPecDualLo, zPecDualHi;
+};
+
+struct GeoCache
+{
+	ContinuousStructure* csx = NULL;
+	CoordinateSystem meshType = CARTESIAN;
+	unsigned int numLines[3] = {0, 0, 0};
+	double tol = 0.0;
+	std::vector<PrimInfo> matPrims;
+	std::vector<PrimInfo> solidPrims;
+	bool allMatExactConstBox = true;
+	bool allSolidExactBox = true;
+	bool hasAnyMetal = false;
+	bool matHasPotentialTie = false;
+	bool solidHasPotentialTie = false;
+
+	static bool IsConstMaterial(CSProperties* prop)
+	{
+		if (!prop || !(prop->GetType() & CSProperties::MATERIAL) || (prop->GetType() & CSProperties::DISCRETE_MATERIAL))
+			return false;
+		CSPropMaterial* mat = static_cast<CSPropMaterial*>(prop);
+		for (int ny=0; ny<3; ++ny)
+		{
+			if (!mat->GetEpsilonWeightFunction(ny).empty() ||
+			    !mat->GetMueWeightFunction(ny).empty() ||
+			    !mat->GetKappaWeightFunction(ny).empty() ||
+			    !mat->GetSigmaWeightFunction(ny).empty())
+				return false;
+		}
+		return true;
+	}
+
+	static bool CheckPotentialTie(const std::vector<PrimInfo>& list)
+	{
+		const int types = CSProperties::METAL | CSProperties::MATERIAL;
+		for (size_t i=0; i<list.size(); ++i)
+		{
+			const int type = list[i].propType & types;
+			if (!type)
+				continue;
+			for (size_t j=i+1; j<list.size() && list[j].priority==list[i].priority; ++j)
+			{
+				if (list[j].prop==list[i].prop)
+					continue;
+				const int otherType = list[j].propType & types;
+				if (!otherType || (type & otherType & CSProperties::METAL))
+					continue;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void PopulateList(const Operator* op, CSProperties::PropertyType type,
+	                  const std::vector<double>& zEcMin, const std::vector<double>& zEcMax,
+	                  const std::vector<double>& zMain, const std::vector<double>& zDual,
+	                  std::vector<PrimInfo>& out, bool& allExactBoxOut, bool& allConstMatOut, bool& anyMetalOut)
+	{
+		std::vector<CSPrimitives*> prims = csx->GetAllPrimitives(true, type);
+		out.reserve(prims.size());
+		allExactBoxOut = true;
+		allConstMatOut = true;
+		anyMetalOut = false;
+		const unsigned int nz = numLines[2];
+		for (CSPrimitives* prim : prims)
+		{
+			PrimInfo pi;
+			pi.prim = prim;
+			pi.prop = prim->GetProperty();
+			pi.propType = pi.prop ? pi.prop->GetType() : 0;
+			pi.priority = prim->GetPriority();
+			pi.isMetal = (pi.prop && (pi.propType==CSProperties::METAL));
+			anyMetalOut |= pi.isMetal;
+			for (int k=0; k<6; ++k)
+				pi.bb[k] = 0.0;
+			const bool bbValid = prim->GetBoundBox(pi.bb, false);
+			const CoordinateSystem bbCS = prim->GetBoundBoxCoordSystem();
+			const CoordinateSystem inCS = prim->GetCoordInputType();
+			pi.hasValidAABB = bbValid && !prim->HasTransform() &&
+			                  ((bbCS==UNDEFINED_CS) || (bbCS==inCS));
+			pi.isCartesianAABB = pi.hasValidAABB && (meshType==CARTESIAN) && (bbCS!=CYLINDRICAL);
+			const CoordinateSystem primCS = prim->GetCoordinateSystem();
+			pi.isExactBox = pi.isCartesianAABB && (prim->GetType()==CSPrimitives::BOX) &&
+			                (inCS==CARTESIAN) && ((primCS==CARTESIAN) || (primCS==UNDEFINED_CS));
+			pi.isConstMat = IsConstMaterial(pi.prop);
+			allExactBoxOut &= pi.isExactBox;
+			allConstMatOut &= pi.isConstMat;
+
+			if (pi.hasValidAABB && nz>0)
+			{
+				const double tolSafe = tol + 1e-12*(1.0 + std::fabs(pi.bb[4]) + std::fabs(pi.bb[5])) + 1e-15;
+				const double zlo = pi.bb[4] - tolSafe;
+				const double zhi = pi.bb[5] + tolSafe;
+				pi.zEcLo = nz; pi.zEcHi = 0;
+				pi.zPecMainLo = nz; pi.zPecMainHi = 0;
+				pi.zPecDualLo = nz; pi.zPecDualHi = 0;
+				for (unsigned int z=0; z<nz; ++z)
+				{
+					if ((zEcMax[z]>=zlo) && (zEcMin[z]<=zhi))
+					{
+						if (pi.zEcLo==nz) pi.zEcLo = z;
+						pi.zEcHi = z;
+					}
+					if ((zMain[z]>=zlo) && (zMain[z]<=zhi))
+					{
+						if (pi.zPecMainLo==nz) pi.zPecMainLo = z;
+						pi.zPecMainHi = z;
+					}
+					if ((zDual[z]>=zlo) && (zDual[z]<=zhi))
+					{
+						if (pi.zPecDualLo==nz) pi.zPecDualLo = z;
+						pi.zPecDualHi = z;
+					}
+				}
+			}
+			else
+			{
+				pi.zEcLo = 0; pi.zEcHi = nz ? (nz-1) : 0;
+				pi.zPecMainLo = 0; pi.zPecMainHi = nz ? (nz-1) : 0;
+				pi.zPecDualLo = 0; pi.zPecDualHi = nz ? (nz-1) : 0;
+			}
+			out.push_back(pi);
+		}
+		(void)op;
+	}
+
+	void Build(const Operator* op, ContinuousStructure* geo, CoordinateSystem mType,
+	           const unsigned int nLines[3], Operator::MatAverageMethods avgMethod)
+	{
+		csx = geo;
+		meshType = mType;
+		for (int n=0; n<3; ++n)
+			numLines[n] = nLines[n];
+		tol = csx ? csx->GetDrawingTolerance() : 0.0;
+		const unsigned int nz = numLines[2];
+		std::vector<double> zEcMin(nz), zEcMax(nz), zMain(nz), zDual(nz);
+		for (unsigned int z=0; z<nz; ++z)
+		{
+			zMain[z] = op->GetDiscLine(2, z, false);
+			zDual[z] = op->GetDiscLine(2, z, true);
+			if (avgMethod==Operator::QuarterCell)
+			{
+				const double cz = zMain[z];
+				const double dz = (z+1<nz) ? (op->GetDiscLine(2, z+1, false) - cz) : (op->GetDiscLine(2, nz-2, false) - cz);
+				const double dzM = (z>0) ? (cz - op->GetDiscLine(2, z-1, false)) : (cz - op->GetDiscLine(2, 1, false));
+				const double s0 = cz + dz*0.5;
+				const double s1 = cz + dz*0.25;
+				const double s2 = cz - dzM*0.25;
+				zEcMin[z] = std::min(s0, std::min(s1, s2));
+				zEcMax[z] = std::max(s0, std::max(s1, s2));
+			}
+			else
+			{
+				const double d0 = zDual[z];
+				const double d1 = (z>0) ? zDual[z-1] : d0;
+				zEcMin[z] = std::min(d0, d1);
+				zEcMax[z] = std::max(d0, d1);
+			}
+		}
+		if (csx)
+		{
+			bool matExact = true, matConst = true, matMetal = false;
+			PopulateList(op, CSProperties::MATERIAL, zEcMin, zEcMax, zMain, zDual, matPrims, matExact, matConst, matMetal);
+			allMatExactConstBox = matExact && matConst;
+			matHasPotentialTie = CheckPotentialTie(matPrims);
+
+			bool solidExact = true, solidConst = true, solidMetal = false;
+			PopulateList(op, (CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL),
+			             zEcMin, zEcMax, zMain, zDual, solidPrims, solidExact, solidConst, solidMetal);
+			allSolidExactBox = solidExact;
+			hasAnyMetal = solidMetal;
+			solidHasPotentialTie = CheckPotentialTie(solidPrims);
+		}
+	}
+
+	void FilterBoxIndices(const double boundBox[6], const std::vector<PrimInfo>& list, std::vector<uint32_t>& outIdx) const
+	{
+		outIdx.clear();
+		if (list.empty())
+			return;
+		double t[3] = {tol, tol, tol};
+		if (meshType==CYLINDRICAL)
+		{
+			double r = (boundBox[0]*boundBox[1]>0) ? std::min(std::fabs(boundBox[0]), std::fabs(boundBox[1])) : 0.0;
+			t[1] = (r>tol) ? (tol/r) : (2.0*PI);
+		}
+		double box[6];
+		for (int n=0; n<3; ++n)
+		{
+			box[2*n]   = std::min(boundBox[2*n], boundBox[2*n+1]) - t[n];
+			box[2*n+1] = std::max(boundBox[2*n], boundBox[2*n+1]) + t[n];
+		}
+		for (uint32_t j=0; j<list.size(); ++j)
+		{
+			const PrimInfo& pi = list[j];
+			if (pi.isCartesianAABB)
+			{
+				if ((pi.bb[1]<box[0]) || (pi.bb[0]>box[1]) ||
+				    (pi.bb[3]<box[2]) || (pi.bb[2]>box[3]) ||
+				    (pi.bb[5]<box[4]) || (pi.bb[4]>box[5]))
+					continue;
+				outIdx.push_back(j);
+			}
+			else if (pi.prim->IsInsideBox(box)>=0)
+				outIdx.push_back(j);
+		}
+	}
+
+	void FilterBoxPrims(const double boundBox[6], const std::vector<PrimInfo>& list, std::vector<CSPrimitives*>& out) const
+	{
+		out.clear();
+		if (list.empty())
+			return;
+		double t[3] = {tol, tol, tol};
+		if (meshType==CYLINDRICAL)
+		{
+			double r = (boundBox[0]*boundBox[1]>0) ? std::min(std::fabs(boundBox[0]), std::fabs(boundBox[1])) : 0.0;
+			t[1] = (r>tol) ? (tol/r) : (2.0*PI);
+		}
+		double box[6];
+		for (int n=0; n<3; ++n)
+		{
+			box[2*n]   = std::min(boundBox[2*n], boundBox[2*n+1]) - t[n];
+			box[2*n+1] = std::max(boundBox[2*n], boundBox[2*n+1]) + t[n];
+		}
+		for (const PrimInfo& pi : list)
+		{
+			if (pi.isCartesianAABB)
+			{
+				if ((pi.bb[1]<box[0]) || (pi.bb[0]>box[1]) ||
+				    (pi.bb[3]<box[2]) || (pi.bb[2]>box[3]) ||
+				    (pi.bb[5]<box[4]) || (pi.bb[4]>box[5]))
+					continue;
+				out.push_back(pi.prim);
+			}
+			else if (pi.prim->IsInsideBox(box)>=0)
+				out.push_back(pi.prim);
+		}
+	}
+};
+
+std::mutex g_GeoCacheMutex;
+std::unordered_map<const Operator*, GeoCache*> g_GeoCacheMap;
+std::atomic<uint64_t> g_GeoCacheEpoch(1);
+
+GeoCache* FindGeoCache(const Operator* op)
+{
+	const uint64_t epoch = g_GeoCacheEpoch.load(std::memory_order_acquire);
+	thread_local uint64_t tl_epoch = 0;
+	thread_local const Operator* tl_op = NULL;
+	thread_local GeoCache* tl_cache = NULL;
+	if ((tl_epoch==epoch) && (tl_op==op))
+		return tl_cache;
+	std::lock_guard<std::mutex> lock(g_GeoCacheMutex);
+	const uint64_t epoch2 = g_GeoCacheEpoch.load(std::memory_order_relaxed);
+	auto it = g_GeoCacheMap.find(op);
+	GeoCache* res = (it!=g_GeoCacheMap.end()) ? it->second : NULL;
+	tl_epoch = epoch2;
+	tl_op = op;
+	tl_cache = res;
+	return res;
+}
+
+struct GeoCacheGuard
+{
+	const Operator* op;
+	GeoCache cache;
+	GeoCache* prev = NULL;
+	bool active = false;
+
+	GeoCacheGuard(const Operator* o, ContinuousStructure* geo, CoordinateSystem mType,
+	              const unsigned int nLines[3], Operator::MatAverageMethods avgMethod) : op(o)
+	{
+		if (geo)
+		{
+			cache.Build(o, geo, mType, nLines, avgMethod);
+			std::lock_guard<std::mutex> lock(g_GeoCacheMutex);
+			auto it = g_GeoCacheMap.find(op);
+			if (it!=g_GeoCacheMap.end())
+				prev = it->second;
+			g_GeoCacheMap[op] = &cache;
+			g_GeoCacheEpoch.fetch_add(1, std::memory_order_release);
+			active = true;
+		}
+	}
+
+	~GeoCacheGuard()
+	{
+		if (active)
+		{
+			std::lock_guard<std::mutex> lock(g_GeoCacheMutex);
+			if (prev)
+				g_GeoCacheMap[op] = prev;
+			else
+				g_GeoCacheMap.erase(op);
+			g_GeoCacheEpoch.fetch_add(1, std::memory_order_release);
+		}
+	}
+};
+
+void MergeIntervals(std::vector<std::pair<unsigned int, unsigned int> >& ivs)
+{
+	if (ivs.size()<=1)
+		return;
+	std::sort(ivs.begin(), ivs.end());
+	size_t w = 0;
+	for (size_t r=1; r<ivs.size(); ++r)
+	{
+		if (ivs[r].first <= ivs[w].second + 1)
+		{
+			if (ivs[r].second > ivs[w].second)
+				ivs[w].second = ivs[r].second;
+		}
+		else
+			ivs[++w] = ivs[r];
+	}
+	ivs.resize(w+1);
+}
+
+inline uint64_t DoubleBits(double v)
+{
+	uint64_t b = 0;
+	std::memcpy(&b, &v, sizeof(b));
+	return b;
+}
+
+struct AxisClassKey
+{
+	uint8_t bnd;
+	uint64_t wPrev;
+	uint64_t wCurr;
+	std::vector<std::pair<uint32_t, uint8_t> > masks;
+	bool operator<(const AxisClassKey& o) const
+	{
+		if (bnd!=o.bnd) return bnd<o.bnd;
+		if (wPrev!=o.wPrev) return wPrev<o.wPrev;
+		if (wCurr!=o.wCurr) return wCurr<o.wCurr;
+		return masks<o.masks;
+	}
+};
+}
+
 int Operator::CalcECOperator( DebugFlags debugFlags )
 {
 	m_DebugFlags = debugFlags;
 	Init_EC();
 	InitDataStorage();
+	GeoCacheGuard geoGuard(this, CSX, m_MeshType, numLines, m_MatAverageMethod);
 
 	if (Calc_EC()==0)
 		return -1;
@@ -1586,6 +1984,77 @@ double Operator::GetMaterialValue(CSProperties* prop, int ny, const double* coor
 
 bool Operator::AverageMatCellCenter(int ny, const unsigned int* pos, double* EffMat, const std::vector<CSPrimitives*>& vPrims) const
 {
+	if (vPrims.empty() && m_TableGeometry && !m_EdgeLengthTable[0][0].empty())
+	{
+		const int n = ny;
+		const int nP = (n+1)%3;
+		const int nPP = (n+2)%3;
+		const double* wN = m_EdgeLengthTable[0][n].data();
+		const double* wP = m_EdgeLengthTable[0][nP].data();
+		const double* wPP = m_EdgeLengthTable[0][nPP].data();
+		const double eps = GetBackgroundEpsR();
+		const double kappa = GetBackgroundKappa();
+		const double mue = GetBackgroundMueR();
+		const double sigma = GetBackgroundSigma();
+		double area = 0;
+		EffMat[0] = 0; EffMat[1] = 0; EffMat[2] = 0; EffMat[3] = 0;
+		const bool ok = (pos[0]<numLines[0]) && (pos[1]<numLines[1]) && (pos[2]<numLines[2]);
+		if (ok)
+		{
+			const double wp0 = wP[pos[nP]];
+			const double wpp0 = wPP[pos[nPP]];
+			double A_n = wp0 * wpp0;
+			EffMat[0] += eps*A_n; EffMat[1] += kappa*A_n; area += A_n;
+			if (pos[nP]>0)
+			{
+				A_n = wP[pos[nP]-1] * wpp0;
+				EffMat[0] += eps*A_n; EffMat[1] += kappa*A_n; area += A_n;
+			}
+			if (pos[nPP]>0)
+			{
+				const double wppm = wPP[pos[nPP]-1];
+				A_n = wp0 * wppm;
+				EffMat[0] += eps*A_n; EffMat[1] += kappa*A_n; area += A_n;
+				if (pos[nP]>0)
+				{
+					A_n = wP[pos[nP]-1] * wppm;
+					EffMat[0] += eps*A_n; EffMat[1] += kappa*A_n; area += A_n;
+				}
+			}
+		}
+		EffMat[0]*=EPS0/area;
+		EffMat[1]/=area;
+
+		double length = 0;
+		if (ok && pos[n]>0)
+		{
+			const double delta_ny = wN[pos[n]-1];
+			EffMat[2] += delta_ny / mue;
+			if (sigma) EffMat[3] += delta_ny / sigma;
+			else EffMat[3] = 0;
+			length += delta_ny;
+		}
+		if (ok)
+		{
+			const double delta_ny = wN[pos[n]];
+			EffMat[2] += delta_ny / mue;
+			if (sigma) EffMat[3] += delta_ny / sigma;
+			else EffMat[3] = 0;
+			length += delta_ny;
+		}
+		EffMat[2] = length * MUE0 / EffMat[2];
+		if (EffMat[3]) EffMat[3] = length / EffMat[3];
+
+		for (int k=0; k<4; ++k)
+			if (std::isnan(EffMat[k]) || std::isinf(EffMat[k]))
+			{
+				cerr << "Operator::" << __func__ << ": Error, an effective material parameter is not a valid result, this should NOT have happened..." << endl;
+				cerr << ny << "@" << k << " : " << pos[0] << "," << pos[1] << ","  << pos[2] << endl;
+				throw std::runtime_error("Operator: effective material parameter is NaN/Inf");
+			}
+		return true;
+	}
+
 	double eps, kappa, mue;   // GetMaterials()
 	int n=ny;
 	double coord[3];
@@ -1697,6 +2166,65 @@ bool Operator::AverageMatCellCenter(int ny, const unsigned int* pos, double* Eff
 
 bool Operator::AverageMatQuarterCell(int ny, const unsigned int* pos, double* EffMat, const std::vector<CSPrimitives*>& vPrims) const
 {
+	if (vPrims.empty() && m_TableGeometry && !m_EdgeLengthTable[0][0].empty())
+	{
+		const int n = ny;
+		const int nP = (n+1)%3;
+		const int nPP = (n+2)%3;
+		const double* wN = m_EdgeLengthTable[0][n].data();
+		const double* wP = m_EdgeLengthTable[0][nP].data();
+		const double* wPP = m_EdgeLengthTable[0][nPP].data();
+		const double wp0 = wP[pos[nP]];
+		const double wpm = (pos[nP]>0) ? wP[pos[nP]-1] : 0.0;
+		const double wpp0 = wPP[pos[nPP]];
+		const double wppm = (pos[nPP]>0) ? wPP[pos[nPP]-1] : 0.0;
+		const double eps = GetBackgroundEpsR();
+		const double kappa = GetBackgroundKappa();
+		double A_n = wp0 * wpp0;
+		EffMat[0] = eps*A_n;
+		EffMat[1] = kappa*A_n;
+		double area = A_n;
+		A_n = wpm * wpp0;
+		EffMat[0] += eps*A_n;
+		EffMat[1] += kappa*A_n;
+		area += A_n;
+		A_n = wp0 * wppm;
+		EffMat[0] += eps*A_n;
+		EffMat[1] += kappa*A_n;
+		area += A_n;
+		A_n = wpm * wppm;
+		EffMat[0] += eps*A_n;
+		EffMat[1] += kappa*A_n;
+		area += A_n;
+		EffMat[0] *= EPS0/area;
+		EffMat[1] /= area;
+
+		const double mue = GetBackgroundMueR();
+		const double sigma = GetBackgroundSigma();
+		double delta_ny = (pos[n]>0) ? wN[pos[n]-1] : 0.0;
+		EffMat[2] = delta_ny / mue;
+		EffMat[3] = sigma ? (delta_ny / sigma) : 0.0;
+		double length = delta_ny;
+		delta_ny = wN[pos[n]];
+		EffMat[2] += delta_ny / mue;
+		if (sigma)
+			EffMat[3] += delta_ny / sigma;
+		else
+			EffMat[3] = 0;
+		length += delta_ny;
+		EffMat[2] = length * MUE0 / EffMat[2];
+		if (EffMat[3]) EffMat[3] = length / EffMat[3];
+
+		for (int k=0; k<4; ++k)
+			if (std::isnan(EffMat[k]) || std::isinf(EffMat[k]))
+			{
+				cerr << "Operator::" << __func__ << ": Error, An effective material parameter is not a valid result, this should NOT have happened..." << endl;
+				cerr << ny << "@" << k << " : " << pos[0] << "," << pos[1] << ","  << pos[2] << endl;
+				throw std::runtime_error("Operator: effective material parameter is NaN/Inf");
+			}
+		return true;
+	}
+
 	double eps, kappa, mue;   // GetMaterials()
 	int n=ny;
 	double coord[3];
@@ -2158,6 +2686,241 @@ bool Operator::Calc_EC()
 		return true;
 	}
 
+	const bool noMatArrays = (!m_epsR_ptr && !m_kappa_ptr && !m_mueR_ptr && !m_sigma_ptr);
+	const GeoCache* cache = FindGeoCache(this);
+	if (cache && noMatArrays && m_TableGeometry && (m_MeshType==CARTESIAN) &&
+	    cache->allMatExactConstBox && (lines.size()==numLines[0]) &&
+	    ((m_MatAverageMethod==QuarterCell) || (m_MatAverageMethod==CentralCell)))
+	{
+		// Exact separable column equivalence: columns with identical edge-width stencil and
+		// identical per-box 1D sample membership along X and Y produce bit-exact Z columns.
+		const double tol = cache->tol;
+		std::vector<uint32_t> axisClass[2];
+		std::vector<unsigned int> repAxis[2];
+		for (int a=0; a<2; ++a)
+		{
+			const unsigned int na = numLines[a];
+			axisClass[a].resize(na);
+			std::map<AxisClassKey, uint32_t> classMap;
+			for (unsigned int idx=0; idx<na; ++idx)
+			{
+				AxisClassKey key;
+				key.bnd = (uint8_t)((idx==0 ? 1 : 0) | ((idx+1==na) ? 2 : 0));
+				key.wPrev = DoubleBits((idx>0) ? m_EdgeLengthTable[0][a][idx-1] : 0.0);
+				key.wCurr = DoubleBits(m_EdgeLengthTable[0][a][idx]);
+				if (!cache->matPrims.empty())
+				{
+					if (m_MatAverageMethod==QuarterCell)
+					{
+						const double c = discLines[a][idx];
+						const double d = GetRawDiscDelta(a, (int)idx);
+						const double dM = GetRawDiscDelta(a, (int)idx - 1);
+						const double s0 = c + d*0.5;
+						const double s1 = c + d*0.25;
+						const double s2 = c - dM*0.25;
+						for (uint32_t p=0; p<cache->matPrims.size(); ++p)
+						{
+							const double lo = cache->matPrims[p].bb[2*a] - tol;
+							const double hi = cache->matPrims[p].bb[2*a+1] + tol;
+							uint8_t mask = 0;
+							if (!(s0<lo || s0>hi)) mask |= 1;
+							if (!(s1<lo || s1>hi)) mask |= 2;
+							if (!(s2<lo || s2>hi)) mask |= 4;
+							if (mask)
+								key.masks.emplace_back(p, mask);
+						}
+					}
+					else
+					{
+						const double s0 = m_LineTable[1][a][idx];
+						const double s1 = (idx>0) ? m_LineTable[1][a][idx-1] : 0.0;
+						for (uint32_t p=0; p<cache->matPrims.size(); ++p)
+						{
+							const double lo = cache->matPrims[p].bb[2*a] - tol;
+							const double hi = cache->matPrims[p].bb[2*a+1] + tol;
+							uint8_t mask = 0;
+							if (!(s0<lo || s0>hi)) mask |= 1;
+							if ((idx>0) && !(s1<lo || s1>hi)) mask |= 2;
+							if (mask)
+								key.masks.emplace_back(p, mask);
+						}
+					}
+				}
+				auto ins = classMap.emplace(std::move(key), (uint32_t)repAxis[a].size());
+				if (ins.second)
+					repAxis[a].push_back(idx);
+				axisClass[a][idx] = ins.first->second;
+			}
+		}
+
+		const size_t nXC = repAxis[0].size();
+		const size_t nYC = repAxis[1].size();
+		const size_t nCols = nXC * nYC;
+		const size_t nz = numLines[2];
+		if ((nCols <= ((size_t)numLines[0]*numLines[1])/2) && (nCols*nz <= (4u<<20)))
+		{
+			const size_t limit = m_ECTableLimit;
+			std::vector<std::unique_ptr<EC_Table> > local(numThreads);
+			std::vector<uint32_t> colIds(nCols * nz);
+			std::vector<unsigned int> colThread(nCols, 0);
+			std::atomic<size_t> entries(0);
+			std::atomic<bool> tooMany(false);
+			const double* dzTable = m_EdgeLengthTable[0][2].data();
+
+			ParallelForEach(nCols, numThreads, [&](unsigned int t, size_t pairIdx) {
+				if (tooMany)
+					return;
+				if (!local[t])
+					local[t].reset(new EC_Table());
+				EC_Table* tbl = local[t].get();
+				colThread[pairIdx] = t;
+				const size_t before = tbl->Size();
+
+				const unsigned int x = repAxis[0][pairIdx / nYC];
+				const unsigned int y = repAxis[1][pairIdx % nYC];
+				uint32_t* dst = &colIds[pairIdx * nz];
+
+				double boundBox[6];
+				const int BBpos[3] = {(int)x, (int)y, -1};
+				for (int n=0; n<3; ++n)
+				{
+					if (BBpos[n]<0)
+					{
+						boundBox[2*n]   = GetDiscLine(n, 0);
+						boundBox[2*n+1] = GetDiscLine(n, numLines[n]-1);
+					}
+					else
+					{
+						boundBox[2*n]   = GetDiscLine(n, std::max(0, BBpos[n]-1));
+						boundBox[2*n+1] = GetDiscLine(n, std::min((int)numLines[n]-1, BBpos[n]+1));
+					}
+					int last = (int)numLines[n]-1;
+					if (BBpos[n]<=0)
+						boundBox[2*n]   -= GetDiscLine(n, 1) - GetDiscLine(n, 0);
+					if ((BBpos[n]<0) || (BBpos[n]==last))
+						boundBox[2*n+1] += GetDiscLine(n, last) - GetDiscLine(n, last-1);
+				}
+
+				std::vector<uint32_t> colIdx;
+				cache->FilterBoxIndices(boundBox, cache->matPrims, colIdx);
+				std::vector<std::pair<unsigned int, unsigned int> > activeZ;
+				activeZ.reserve(colIdx.size());
+				for (uint32_t pi : colIdx)
+				{
+					const PrimInfo& info = cache->matPrims[pi];
+					if (info.zEcLo <= info.zEcHi)
+						activeZ.emplace_back(info.zEcLo, info.zEcHi);
+				}
+				MergeIntervals(activeZ);
+
+				static const std::vector<CSPrimitives*> emptyPrims;
+				std::vector<CSPrimitives*> zPrims;
+				zPrims.reserve(colIdx.size());
+				EC_Table::Entry entry;
+				std::memset(&entry, 0, sizeof(entry));
+				unsigned int pos[3] = {x, y, 0};
+
+				auto fillBgRun = [&](unsigned int zStart, unsigned int zEnd) {
+					bool hasPrev = false;
+					uint32_t prevId = 0;
+					for (unsigned int z=zStart; z<=zEnd; ++z)
+					{
+						if (hasPrev && (z>=2) && (z+1<nz) &&
+						    (dzTable[z]==dzTable[z-1]) && (dzTable[z-1]==dzTable[z-2]))
+						{
+							dst[z] = prevId;
+							continue;
+						}
+						pos[2] = z;
+						for (int n=0; n<3; ++n)
+							Calc_EffMatPos(n, pos, entry.v+4*n, emptyPrims);
+						prevId = tbl->Intern(entry);
+						dst[z] = prevId;
+						hasPrev = true;
+					}
+				};
+
+				unsigned int zCur = 0;
+				for (const auto& iv : activeZ)
+				{
+					if (zCur < iv.first)
+						fillBgRun(zCur, iv.first - 1);
+					for (unsigned int z=iv.first; z<=iv.second; ++z)
+					{
+						zPrims.clear();
+						for (uint32_t pi : colIdx)
+						{
+							const PrimInfo& info = cache->matPrims[pi];
+							if ((info.zEcLo<=z) && (z<=info.zEcHi))
+								zPrims.push_back(info.prim);
+						}
+						pos[2] = z;
+						for (int n=0; n<3; ++n)
+							Calc_EffMatPos(n, pos, entry.v+4*n, zPrims);
+						dst[z] = tbl->Intern(entry);
+					}
+					zCur = iv.second + 1;
+				}
+				if (zCur < nz)
+					fillBgRun(zCur, (unsigned int)nz - 1);
+
+				if ((entries += tbl->Size() - before) > limit)
+					tooMany = true;
+			});
+
+			if (tooMany)
+			{
+				local.clear();
+				colIds.clear();
+				ReleaseFreedMemory();
+				if (g_settings.GetVerboseLevel()>0)
+					cout << "Operator: more than " << limit << " distinct materials, more than the material table is worth: the circuit values go dense" << endl;
+				Init_EC(true);
+				InitDataStorage();
+				ParallelForEach(lines.size(), numThreads, [&](unsigned int, size_t i) {
+					Calc_EC_Range(lines[i], lines[i]);
+				});
+				return true;
+			}
+
+			std::vector<std::vector<uint32_t> > remap(numThreads);
+			for (unsigned int t=0; t<numThreads; ++t)
+			{
+				if (!local[t])
+					continue;
+				remap[t].resize(local[t]->Size());
+				for (size_t j=0; j<local[t]->Size(); ++j)
+					remap[t][j] = m_ECTable->Intern((*local[t])[j]);
+				local[t].reset();
+			}
+			ReleaseFreedMemory();
+
+			for (size_t pairIdx=0; pairIdx<nCols; ++pairIdx)
+			{
+				const std::vector<uint32_t>& r = remap[colThread[pairIdx]];
+				uint32_t* row = &colIds[pairIdx * nz];
+				for (size_t z=0; z<nz; ++z)
+					row[z] = r[row[z]];
+			}
+
+			const size_t colBytes = nz * sizeof(uint32_t);
+			ParallelFor(numLines[0], [&](unsigned int, size_t begin, size_t end) {
+				for (size_t x=begin; x<end; ++x)
+				{
+					const size_t xcOff = (size_t)axisClass[0][x] * nYC;
+					for (unsigned int y=0; y<numLines[1]; ++y)
+					{
+						const uint32_t* src = &colIds[(xcOff + axisClass[1][y]) * nz];
+						std::memcpy(&m_ECIndex((unsigned int)x, y, 0), src, colBytes);
+					}
+				}
+			});
+			if (g_settings.GetVerboseLevel()>0)
+				cout << "Operator: " << m_ECTable->Size() << " distinct materials for " << MainOp->GetSize() << " nodes (" << entries << " in the tables of the build threads)" << endl;
+			return true;
+		}
+	}
+
 	// the material table: each thread finds the materials of its lines in a table of its own, the
 	// tables are merged and the index of each node mapped to the merged one
 	const size_t limit = m_ECTableLimit;
@@ -2275,6 +3038,22 @@ std::vector<CSPrimitives*> Operator::GetPrimitivesBoundBox(int posX, int posY, i
 			boundBox[2*n+1] += this->GetDiscLine(n,last) - this->GetDiscLine(n,last-1);
 	}
 
+	if (const GeoCache* cache = FindGeoCache(this))
+	{
+		if (type==CSProperties::MATERIAL)
+		{
+			std::vector<CSPrimitives*> vPrim;
+			cache->FilterBoxPrims(boundBox, cache->matPrims, vPrim);
+			return vPrim;
+		}
+		if (type==(CSProperties::PropertyType)(CSProperties::MATERIAL | CSProperties::METAL))
+		{
+			std::vector<CSPrimitives*> vPrim;
+			cache->FilterBoxPrims(boundBox, cache->solidPrims, vPrim);
+			return vPrim;
+		}
+	}
+
 	std::vector<CSPrimitives*> vPrim = this->CSX->GetPrimitivesByBoundBox(boundBox, true, type);
 	return vPrim;
 }
@@ -2286,12 +3065,223 @@ void Operator::Calc_EC_Range(unsigned int xStart, unsigned int xStop, EC_Table* 
 	double inEC[4];
 	EC_Table::Entry entry;
 	std::memset(&entry, 0, sizeof(entry));
-	bool hasBgId = false;
-	uint32_t bgId = 0;
 	const bool noMatArrays = (!m_epsR_ptr && !m_kappa_ptr && !m_mueR_ptr && !m_sigma_ptr);
-	const bool bgValid = (GetBackgroundMueR()!=0) && std::isfinite(GetBackgroundEpsR())
-	                     && std::isfinite(GetBackgroundKappa()) && std::isfinite(GetBackgroundMueR())
-	                     && std::isfinite(GetBackgroundSigma());
+	const GeoCache* cache = FindGeoCache(this);
+	const unsigned int nz = numLines[2];
+	const bool hasDzTable = (m_EdgeLengthTable[0][2].size()==nz);
+	const double* dzTable = hasDzTable ? m_EdgeLengthTable[0][2].data() : NULL;
+	static const std::vector<CSPrimitives*> emptyPrims;
+
+	if (cache)
+	{
+		std::vector<uint32_t> colIdx;
+		std::vector<std::pair<unsigned int, unsigned int> > activeZ;
+		std::vector<CSPrimitives*> zPrims;
+		colIdx.reserve(cache->matPrims.size());
+		activeZ.reserve(cache->matPrims.size());
+		zPrims.reserve(cache->matPrims.size());
+
+		for (pos[0]=xStart; pos[0]<=xStop; ++pos[0])
+		{
+			double xLo = GetDiscLine(0, std::max(0, (int)pos[0]-1));
+			double xHi = GetDiscLine(0, std::min((int)numLines[0]-1, (int)pos[0]+1));
+			if (pos[0]==0)
+				xLo -= GetDiscLine(0, 1) - GetDiscLine(0, 0);
+			if (pos[0]+1==numLines[0])
+				xHi += GetDiscLine(0, numLines[0]-1) - GetDiscLine(0, numLines[0]-2);
+			const double zLo = GetDiscLine(2, 0) - (GetDiscLine(2, 1) - GetDiscLine(2, 0));
+			const double zHi = GetDiscLine(2, nz-1) + (GetDiscLine(2, nz-1) - GetDiscLine(2, nz-2));
+
+			for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+			{
+				double yLo = GetDiscLine(1, std::max(0, (int)pos[1]-1));
+				double yHi = GetDiscLine(1, std::min((int)numLines[1]-1, (int)pos[1]+1));
+				if (pos[1]==0)
+					yLo -= GetDiscLine(1, 1) - GetDiscLine(1, 0);
+				if (pos[1]+1==numLines[1])
+					yHi += GetDiscLine(1, numLines[1]-1) - GetDiscLine(1, numLines[1]-2);
+				const double boundBox[6] = {xLo, xHi, yLo, yHi, zLo, zHi};
+
+				cache->FilterBoxIndices(boundBox, cache->matPrims, colIdx);
+				activeZ.clear();
+				for (uint32_t pi : colIdx)
+				{
+					const PrimInfo& info = cache->matPrims[pi];
+					if (info.zEcLo <= info.zEcHi)
+						activeZ.emplace_back(info.zEcLo, info.zEcHi);
+				}
+				MergeIntervals(activeZ);
+
+				auto fillBgRun = [&](unsigned int zStart, unsigned int zEnd) {
+					if (table && noMatArrays)
+					{
+						uint32_t* dst = &m_ECIndex(pos[0], pos[1], 0);
+						bool hasPrev = false;
+						uint32_t prevId = 0;
+						for (unsigned int z=zStart; z<=zEnd; ++z)
+						{
+							if (hasPrev && hasDzTable && (z>=2) && (z+1<nz) &&
+							    (dzTable[z]==dzTable[z-1]) && (dzTable[z-1]==dzTable[z-2]))
+							{
+								dst[z] = prevId;
+								continue;
+							}
+							pos[2] = z;
+							for (int n=0; n<3; ++n)
+								Calc_EffMatPos(n, pos, entry.v+4*n, emptyPrims);
+							prevId = table->Intern(entry);
+							dst[z] = prevId;
+							hasPrev = true;
+						}
+						return;
+					}
+					for (pos[2]=zStart; pos[2]<=zEnd; ++pos[2])
+					{
+						ipos = GetECIndex(pos);
+						if (table)
+						{
+							for (int n=0; n<3; ++n)
+							{
+								Calc_EffMatPos(n, pos, entry.v+4*n, emptyPrims);
+								StoreMaterial(n, pos, entry.v+4*n);
+							}
+							m_ECIndex.data(ipos) = table->Intern(entry);
+						}
+						else
+						{
+							for (int n=0; n<3; ++n)
+							{
+								Calc_ECPos(n, pos, inEC, emptyPrims);
+								EC_C[n][ipos] = inEC[0];
+								EC_G[n][ipos] = inEC[1];
+								EC_L[n][ipos] = inEC[2];
+								EC_R[n][ipos] = inEC[3];
+							}
+						}
+					}
+				};
+
+				unsigned int zCur = 0;
+				const double tol = cache->tol;
+				auto zBoxMask = [&](const PrimInfo& info, unsigned int z) -> uint8_t {
+					const double lo = info.bb[4] - tol;
+					const double hi = info.bb[5] + tol;
+					uint8_t m = 0;
+					if (m_MatAverageMethod==QuarterCell)
+					{
+						const double cz = GetDiscLine(2, z, false);
+						const double dz = (z+1<nz) ? (GetDiscLine(2, z+1, false) - cz) : (GetDiscLine(2, nz-2, false) - cz);
+						const double dzM = (z>0) ? (cz - GetDiscLine(2, z-1, false)) : (cz - GetDiscLine(2, 1, false));
+						const double s0 = cz + dz*0.5;
+						const double s1 = cz + dz*0.25;
+						const double s2 = cz - dzM*0.25;
+						if (!(s0<lo || s0>hi)) m |= 1;
+						if (!(s1<lo || s1>hi)) m |= 2;
+						if (!(s2<lo || s2>hi)) m |= 4;
+					}
+					else
+					{
+						const double d0 = GetDiscLine(2, z, true);
+						if (!(d0<lo || d0>hi)) m |= 1;
+						if (z>0)
+						{
+							const double d1 = GetDiscLine(2, z-1, true);
+							if (!(d1<lo || d1>hi)) m |= 2;
+						}
+					}
+					return m;
+				};
+
+				for (const auto& iv : activeZ)
+				{
+					if (zCur < iv.first)
+						fillBgRun(zCur, iv.first - 1);
+
+					bool allCover = true;
+					bool allConstBoxZ = table && noMatArrays && hasDzTable &&
+					                    ((m_MatAverageMethod==QuarterCell) || (m_MatAverageMethod==CentralCell));
+					zPrims.clear();
+					for (uint32_t pi : colIdx)
+					{
+						const PrimInfo& info = cache->matPrims[pi];
+						if ((info.zEcHi < iv.first) || (info.zEcLo > iv.second))
+							continue;
+						if ((info.zEcLo > iv.first) || (info.zEcHi < iv.second))
+							allCover = false;
+						const CoordinateSystem primCS = info.prim->GetCoordinateSystem();
+						if (!info.hasValidAABB || !info.isConstMat ||
+						    (info.prim->GetType()!=CSPrimitives::BOX) ||
+						    ((primCS!=m_MeshType) && (primCS!=UNDEFINED_CS)))
+							allConstBoxZ = false;
+						zPrims.push_back(info.prim);
+					}
+
+					uint32_t* dstRow = (table && noMatArrays) ? &m_ECIndex(pos[0], pos[1], 0) : NULL;
+					for (pos[2]=iv.first; pos[2]<=iv.second; ++pos[2])
+					{
+						const unsigned int z = pos[2];
+						if (allConstBoxZ && (z > iv.first) && (z>=2) && (z+1<nz) &&
+						    (dzTable[z]==dzTable[z-1]) && (dzTable[z-1]==dzTable[z-2]))
+						{
+							bool sameZ = true;
+							for (uint32_t pi : colIdx)
+							{
+								const PrimInfo& info = cache->matPrims[pi];
+								if ((info.zEcHi < iv.first) || (info.zEcLo > iv.second))
+									continue;
+								if (zBoxMask(info, z) != zBoxMask(info, z-1))
+								{
+									sameZ = false;
+									break;
+								}
+							}
+							if (sameZ)
+							{
+								dstRow[z] = dstRow[z-1];
+								continue;
+							}
+						}
+						if (!allCover)
+						{
+							zPrims.clear();
+							for (uint32_t pi : colIdx)
+							{
+								const PrimInfo& info = cache->matPrims[pi];
+								if ((info.zEcLo<=z) && (z<=info.zEcHi))
+									zPrims.push_back(info.prim);
+							}
+						}
+						ipos = GetECIndex(pos);
+						if (table)
+						{
+							for (int n=0; n<3; ++n)
+							{
+								Calc_EffMatPos(n, pos, entry.v+4*n, zPrims);
+								StoreMaterial(n, pos, entry.v+4*n);
+							}
+							m_ECIndex.data(ipos) = table->Intern(entry);
+						}
+						else
+						{
+							for (int n=0; n<3; ++n)
+							{
+								Calc_ECPos(n, pos, inEC, zPrims);
+								EC_C[n][ipos] = inEC[0];
+								EC_G[n][ipos] = inEC[1];
+								EC_L[n][ipos] = inEC[2];
+								EC_R[n][ipos] = inEC[3];
+							}
+						}
+					}
+					zCur = iv.second + 1;
+				}
+				if (zCur < nz)
+					fillBgRun(zCur, nz - 1);
+			}
+		}
+		return;
+	}
+
 	for (pos[0]=xStart; pos[0]<=xStop; ++pos[0])
 	{
 		for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
@@ -2300,23 +3290,6 @@ void Operator::Calc_EC_Range(unsigned int xStart, unsigned int xStop, EC_Table* 
 				pos[0], pos[1], -1,
 				CSProperties::MATERIAL
 			);
-
-			if (table && vPrims.empty() && noMatArrays && bgValid)
-			{
-				if (!hasBgId)
-				{
-					EC_Table::Entry bg;
-					std::memset(&bg, 0, sizeof(bg));
-					const double bgMat[4] = {GetBackgroundEpsR()*EPS0, GetBackgroundKappa(), GetBackgroundMueR()*MUE0, GetBackgroundSigma()};
-					for (int n=0; n<3; ++n)
-						for (int k=0; k<4; ++k)
-							bg.v[4*n + k] = bgMat[k];
-					bgId = table->Intern(bg);
-					hasBgId = true;
-				}
-				std::fill_n(&m_ECIndex(pos[0], pos[1], 0), numLines[2], bgId);
-				continue;
-			}
 
 			for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
 			{
@@ -2430,23 +3403,77 @@ inline void Operator::GetShiftedPos(const unsigned int pos[3], int a, int step, 
 double Operator::CalcTimestep_Var1()
 {
 	m_Used_TS_Name = std::string("Rennings_1");
+	// Fast bit-exact skip along uniform-Y columns and uniform-Z runs (both Cartesian and Cylindrical)
+	const bool canSkip = (m_ECTable!=NULL) && (m_ECZeroLines==0) &&
+	                     !m_EdgeLengthTable[0][1].empty() && !m_EdgeLengthTable[0][2].empty();
+	std::vector<uint8_t> ySame(numLines[1], 0);
+	std::vector<uint8_t> zSame(numLines[2], 0);
+	if (canSkip)
+	{
+		for (unsigned int y=2; y<numLines[1]; ++y)
+		{
+			bool ok = true;
+			for (int d=0; d<2 && ok; ++d)
+				for (int off=-1; off<=0 && ok; ++off)
+					if (m_EdgeLengthTable[d][1][y+off] != m_EdgeLengthTable[d][1][y-1+off])
+						ok = false;
+			ySame[y] = ok ? 1 : 0;
+		}
+		for (unsigned int z=2; z<numLines[2]; ++z)
+		{
+			bool ok = true;
+			for (int d=0; d<2 && ok; ++d)
+				for (int off=-1; off<=0 && ok; ++off)
+					if (m_EdgeLengthTable[d][2][z+off] != m_EdgeLengthTable[d][2][z-1+off])
+						ok = false;
+			zSame[z] = ok ? 1 : 0;
+		}
+	}
+	const uint32_t* ecIdx = canSkip ? m_ECIndex.data() : NULL;
+	const size_t ny = numLines[1], nz = numLines[2];
+	const size_t colBytes = nz * sizeof(uint32_t);
 	// on the build threads along x
 	std::vector<Timestep_Min> found(GetBuildThreads());
 	ParallelFor(numLines[0], [&](unsigned int thread, size_t begin, size_t end) {
 		Timestep_Min& m = found[thread];
 		unsigned int pos[3], pPm[3], pPPm[3];
-		for (int n=0; n<3; ++n)
+		for (pos[0]=begin; pos[0]<end; ++pos[0])
 		{
-			int nP = (n+1)%3;
-			int nPP = (n+2)%3;
-			for (pos[0]=begin; pos[0]<end; ++pos[0])
-				for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
-					for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+			const size_t xm = (pos[0]>0) ? (pos[0]-1) : 0;
+			for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+			{
+				const size_t ym = (pos[1]>0) ? (pos[1]-1) : 0;
+				const uint32_t* c0  = ecIdx ? ecIdx + (pos[0]*ny + pos[1])*nz : NULL;
+				const uint32_t* cxm = ecIdx ? ecIdx + (xm*ny     + pos[1])*nz : NULL;
+				const uint32_t* cym = ecIdx ? ecIdx + (pos[0]*ny + ym)*nz     : NULL;
+				if (canSkip && ySame[pos[1]])
+				{
+					const uint32_t* cym2   = ecIdx + (pos[0]*ny + (pos[1]-2))*nz;
+					const uint32_t* cxm_ym = ecIdx + (xm*ny     + ym)*nz;
+					if ((std::memcmp(c0, cym, colBytes)==0) &&
+					    (std::memcmp(cym, cym2, colBytes)==0) &&
+					    (std::memcmp(cxm, cxm_ym, colBytes)==0))
+						continue;
+				}
+				for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+				{
+					if (canSkip && zSame[pos[2]])
 					{
+						const unsigned int z = pos[2];
+						if ((c0[z]==c0[z-1]) && (c0[z-1]==c0[z-2]) &&
+						    (cxm[z]==cxm[z-1]) && (cym[z]==cym[z-1]))
+							continue;
+					}
+					for (int n=0; n<3; ++n)
+					{
+						int nP = (n+1)%3;
+						int nPP = (n+2)%3;
 						GetShiftedPos(pos, nP, -1, pPm);
 						GetShiftedPos(pos, nPP, -1, pPPm);
 						m.Add(2/sqrt( ( 4/GetEC(EC_IND,nP,pos) + 4/GetEC(EC_IND,nP,pPPm) + 4/GetEC(EC_IND,nPP,pos) + 4/GetEC(EC_IND,nPP,pPm)) / GetEC(EC_CAP,n,pos) ), n, pos);
 					}
+				}
+			}
 		}
 	});
 	dT = Timestep_Result(found, "CalcTimestep_Var1");
@@ -2468,11 +3495,22 @@ double min(double* val, unsigned int count)
 double Operator::CalcTimestep_Var3()
 {
 	m_Used_TS_Name = std::string("Rennings_2");
-	// Fast bit-exact skip along uniform-Z runs when geometry and EC_Table entries are identical to z-1
-	const bool canSkipZ = m_TableGeometry && (m_ECTable!=NULL) && (m_ECZeroLines==0) && (numLines[2]>=5);
+	// Fast bit-exact skip along uniform-Y columns and uniform-Z runs when geometry and EC_Table entries match
+	const bool canSkip = (m_ECTable!=NULL) && (m_ECZeroLines==0) &&
+	                     !m_EdgeLengthTable[0][1].empty() && !m_EdgeLengthTable[0][2].empty();
+	std::vector<uint8_t> ySame(numLines[1], 0);
 	std::vector<uint8_t> zSame(numLines[2], 0);
-	if (canSkipZ)
+	if (canSkip)
 	{
+		for (unsigned int y=2; y+2<numLines[1]; ++y)
+		{
+			bool ok = true;
+			for (int d=0; d<2 && ok; ++d)
+				for (int off=-1; off<=1 && ok; ++off)
+					if (m_EdgeLengthTable[d][1][y+off] != m_EdgeLengthTable[d][1][y-1+off])
+						ok = false;
+			ySame[y] = ok ? 1 : 0;
+		}
 		for (unsigned int z=2; z+2<numLines[2]; ++z)
 		{
 			bool ok = true;
@@ -2483,8 +3521,9 @@ double Operator::CalcTimestep_Var3()
 			zSame[z] = ok ? 1 : 0;
 		}
 	}
-	const uint32_t* ecIdx = canSkipZ ? m_ECIndex.data() : NULL;
+	const uint32_t* ecIdx = canSkip ? m_ECIndex.data() : NULL;
 	const size_t ny = numLines[1], nz = numLines[2];
+	const size_t colBytes = nz * sizeof(uint32_t);
 	// on the build threads along x
 	std::vector<Timestep_Min> found(GetBuildThreads());
 	ParallelFor(numLines[0], [&](unsigned int thread, size_t begin, size_t end) {
@@ -2495,35 +3534,47 @@ double Operator::CalcTimestep_Var3()
 		double w_total=0;
 		double wqp=0,wt1=0,wt2=0;
 		double wt_4[4]={0,0,0,0};
-		for (int n=0; n<3; ++n)
-		{
-			int nP = (n+1)%3;
-			int nPP = (n+2)%3;
 
-			for (pos[0]=begin; pos[0]<end; ++pos[0])
+		for (pos[0]=begin; pos[0]<end; ++pos[0])
+		{
+			const size_t xm = (pos[0]>0) ? (pos[0]-1) : 0;
+			const size_t xp = (pos[0]+1<numLines[0]) ? (pos[0]+1) : (numLines[0]-1);
+			for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
 			{
-				const size_t xm = (pos[0]>0) ? (pos[0]-1) : 0;
-				const size_t xp = (pos[0]+1<numLines[0]) ? (pos[0]+1) : (numLines[0]-1);
-				for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+				const size_t ym = (pos[1]>0) ? (pos[1]-1) : 0;
+				const size_t yp = (pos[1]+1<numLines[1]) ? (pos[1]+1) : (numLines[1]-1);
+				const uint32_t* c0  = ecIdx ? ecIdx + (pos[0]*ny + pos[1])*nz : NULL;
+				const uint32_t* cxm = ecIdx ? ecIdx + (xm*ny     + pos[1])*nz : NULL;
+				const uint32_t* cxp = ecIdx ? ecIdx + (xp*ny     + pos[1])*nz : NULL;
+				const uint32_t* cym = ecIdx ? ecIdx + (pos[0]*ny + ym)*nz     : NULL;
+				const uint32_t* cyp = ecIdx ? ecIdx + (pos[0]*ny + yp)*nz     : NULL;
+				if (canSkip && ySame[pos[1]])
 				{
-					const size_t ym = (pos[1]>0) ? (pos[1]-1) : 0;
-					const size_t yp = (pos[1]+1<numLines[1]) ? (pos[1]+1) : (numLines[1]-1);
-					const uint32_t* c0  = ecIdx ? ecIdx + (pos[0]*ny + pos[1])*nz : NULL;
-					const uint32_t* cxm = ecIdx ? ecIdx + (xm*ny     + pos[1])*nz : NULL;
-					const uint32_t* cxp = ecIdx ? ecIdx + (xp*ny     + pos[1])*nz : NULL;
-					const uint32_t* cym = ecIdx ? ecIdx + (pos[0]*ny + ym)*nz     : NULL;
-					const uint32_t* cyp = ecIdx ? ecIdx + (pos[0]*ny + yp)*nz     : NULL;
-					for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+					const uint32_t* cym2   = ecIdx + (pos[0]*ny + (pos[1]-2))*nz;
+					const uint32_t* cxm_ym = ecIdx + (xm*ny     + ym)*nz;
+					const uint32_t* cxp_ym = ecIdx + (xp*ny     + ym)*nz;
+					if ((std::memcmp(c0, cym, colBytes)==0) &&
+					    (std::memcmp(cym, cym2, colBytes)==0) &&
+					    (std::memcmp(cyp, c0, colBytes)==0) &&
+					    (std::memcmp(cxm, cxm_ym, colBytes)==0) &&
+					    (std::memcmp(cxp, cxp_ym, colBytes)==0))
+						continue;
+				}
+				for (pos[2]=0; pos[2]<numLines[2]; ++pos[2])
+				{
+					if (canSkip && zSame[pos[2]])
 					{
-						if (canSkipZ && zSame[pos[2]])
-						{
-							const unsigned int z = pos[2];
-							// All 6 neighbors (x+-1, y+-1, z+-1) and center must match z-1
-							if (c0[z]==c0[z-1] && c0[z-1]==c0[z-2] && c0[z+1]==c0[z] &&
-							    cxm[z]==cxm[z-1] && cxp[z]==cxp[z-1] &&
-							    cym[z]==cym[z-1] && cyp[z]==cyp[z-1])
-								continue;
-						}
+						const unsigned int z = pos[2];
+						// All 6 neighbors (x+-1, y+-1, z+-1) and center must match z-1
+						if (c0[z]==c0[z-1] && c0[z-1]==c0[z-2] && c0[z+1]==c0[z] &&
+						    cxm[z]==cxm[z-1] && cxp[z]==cxp[z-1] &&
+						    cym[z]==cym[z-1] && cyp[z]==cyp[z-1])
+							continue;
+					}
+					for (int n=0; n<3; ++n)
+					{
+						int nP = (n+1)%3;
+						int nPP = (n+2)%3;
 						// the neighbours, clamped into the mesh at its borders
 						GetShiftedPos(pos, nP, 1, pP);
 						GetShiftedPos(pos, nPP, 1, pPP);
@@ -2640,6 +3691,270 @@ void Operator::CalcPEC_Range(unsigned int startX, unsigned int stopX, unsigned i
 {
 	double coord[3];
 	unsigned int pos[3];
+	const GeoCache* cache = FindGeoCache(this);
+
+	if (cache)
+	{
+		if (!m_Snap && !cache->hasAnyMetal && !cache->solidHasPotentialTie)
+		{
+			bool anyUnused = false;
+			for (const PrimInfo& pi : cache->solidPrims)
+				if (!pi.prim->GetPrimitiveUsed())
+				{
+					anyUnused = true;
+					break;
+				}
+			if (!anyUnused)
+				return;
+		}
+
+		const unsigned int nz = numLines[2];
+		const double tol = cache->tol;
+		const double zLo = GetDiscLine(2, 0) - (GetDiscLine(2, 1) - GetDiscLine(2, 0));
+		const double zHi = GetDiscLine(2, nz-1) + (GetDiscLine(2, nz-1) - GetDiscLine(2, nz-2));
+		std::vector<uint32_t> colIdx;
+		std::vector<uint32_t> cand;
+		std::vector<CSPrimitives*> vPrims;
+		std::vector<std::pair<unsigned int, unsigned int> > activeMainZ, activeDualZ;
+		std::vector<uint8_t> snapMainMask, snapDualMask;
+		colIdx.reserve(cache->solidPrims.size());
+		cand.reserve(cache->solidPrims.size());
+		vPrims.reserve(cache->solidPrims.size());
+		activeMainZ.reserve(cache->solidPrims.size());
+		activeDualZ.reserve(cache->solidPrims.size());
+		if (m_Snap)
+		{
+			snapMainMask.resize(nz, 0);
+			snapDualMask.resize(nz, 0);
+		}
+
+		for (pos[0]=startX; pos[0]<=stopX; ++pos[0])
+		{
+			double xLo = GetDiscLine(0, std::max(0, (int)pos[0]-1));
+			double xHi = GetDiscLine(0, std::min((int)numLines[0]-1, (int)pos[0]+1));
+			if (pos[0]==0)
+				xLo -= GetDiscLine(0, 1) - GetDiscLine(0, 0);
+			if (pos[0]+1==numLines[0])
+				xHi += GetDiscLine(0, numLines[0]-1) - GetDiscLine(0, numLines[0]-2);
+			const double mainX = m_LineTable[0][0].empty() ? GetDiscLine(0, pos[0], false) : m_LineTable[0][0][pos[0]];
+			const double dualX = m_LineTable[1][0].empty() ? GetDiscLine(0, pos[0], true)  : m_LineTable[1][0][pos[0]];
+
+			for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
+			{
+				double yLo = GetDiscLine(1, std::max(0, (int)pos[1]-1));
+				double yHi = GetDiscLine(1, std::min((int)numLines[1]-1, (int)pos[1]+1));
+				if (pos[1]==0)
+					yLo -= GetDiscLine(1, 1) - GetDiscLine(1, 0);
+				if (pos[1]+1==numLines[1])
+					yHi += GetDiscLine(1, numLines[1]-1) - GetDiscLine(1, numLines[1]-2);
+				const double boundBox[6] = {xLo, xHi, yLo, yHi, zLo, zHi};
+
+				cache->FilterBoxIndices(boundBox, cache->solidPrims, colIdx);
+
+				if (!m_Snap)
+				{
+					bool needScan = false;
+					bool colAllExactBox = m_TableGeometry && (m_MeshType==CARTESIAN) && !cache->solidHasPotentialTie &&
+					                      !m_LineTable[0][2].empty() && !m_LineTable[1][2].empty();
+					for (uint32_t pi : colIdx)
+					{
+						const PrimInfo& info = cache->solidPrims[pi];
+						if (info.isMetal || !info.prim->GetPrimitiveUsed() || cache->solidHasPotentialTie)
+							needScan = true;
+						colAllExactBox &= info.isExactBox;
+					}
+					if (!needScan)
+						continue;
+
+					if (colAllExactBox)
+					{
+						const double mainY = m_LineTable[0][1][pos[1]];
+						const double dualY = m_LineTable[1][1][pos[1]];
+						const double* zMainPtr = m_LineTable[0][2].data();
+						const double* zDualPtr = m_LineTable[1][2].data();
+
+						auto evalDir = [&](int n, double qx, double qy, const double* zPtr, bool isDualZ) {
+							cand.clear();
+							activeMainZ.clear();
+							for (uint32_t pi : colIdx)
+							{
+								const PrimInfo& info = cache->solidPrims[pi];
+								if ((qx < info.bb[0]-tol) || (qx > info.bb[1]+tol) ||
+								    (qy < info.bb[2]-tol) || (qy > info.bb[3]+tol))
+									continue;
+								cand.push_back(pi);
+								if (info.isMetal || !info.prim->GetPrimitiveUsed())
+								{
+									const unsigned int aLo = isDualZ ? info.zPecDualLo : info.zPecMainLo;
+									const unsigned int aHi = isDualZ ? info.zPecDualHi : info.zPecMainHi;
+									if (aLo <= aHi)
+										activeMainZ.emplace_back(aLo, aHi);
+								}
+							}
+							if (activeMainZ.empty())
+								return;
+							MergeIntervals(activeMainZ);
+							for (const auto& iv : activeMainZ)
+							{
+								for (unsigned int z=iv.first; z<=iv.second; ++z)
+								{
+									const double qz = zPtr[z];
+									for (uint32_t pi : cand)
+									{
+										const PrimInfo& info = cache->solidPrims[pi];
+										if ((qz < info.bb[4]-tol) || (qz > info.bb[5]+tol))
+											continue;
+										if (!info.prim->GetPrimitiveUsed())
+											info.prim->SetPrimitiveUsed(true);
+										if (info.isMetal)
+										{
+											pos[2] = z;
+											SetPEC(n, pos);
+											++counter[n];
+										}
+										break;
+									}
+								}
+							}
+						};
+
+						evalDir(0, dualX, mainY, zMainPtr, false);
+						evalDir(1, mainX, dualY, zMainPtr, false);
+						evalDir(2, mainX, mainY, zDualPtr, true);
+						continue;
+					}
+
+					// General exact Z-interval filtered path (non-box, transformed, cylindrical, or potential tie)
+					vPrims.clear();
+					activeMainZ.clear();
+					activeDualZ.clear();
+					for (uint32_t pi : colIdx)
+					{
+						const PrimInfo& info = cache->solidPrims[pi];
+						vPrims.push_back(info.prim);
+						if (info.isMetal || !info.prim->GetPrimitiveUsed() || cache->solidHasPotentialTie)
+						{
+							if (info.zPecMainLo <= info.zPecMainHi)
+								activeMainZ.emplace_back(info.zPecMainLo, info.zPecMainHi);
+							if (info.zPecDualLo <= info.zPecDualHi)
+								activeDualZ.emplace_back(info.zPecDualLo, info.zPecDualHi);
+						}
+					}
+					MergeIntervals(activeMainZ);
+					for (const auto& iv : activeMainZ)
+					{
+						for (pos[2]=iv.first; pos[2]<=iv.second; ++pos[2])
+						{
+							for (int n=0; n<2; ++n)
+							{
+								GetYeeCoords(n, pos, coord, false);
+								CSPrimitives* prim = NULL;
+								CSProperties* prop = CSX->GetPropertyByCoordPriority(coord, vPrims, true, &prim);
+								if (prop)
+								{
+									if (!prim->GetPrimitiveUsed())
+										prim->SetPrimitiveUsed(true);
+									if (prop->GetType()==CSProperties::METAL)
+									{
+										SetPEC(n, pos);
+										++counter[n];
+									}
+								}
+							}
+						}
+					}
+					MergeIntervals(activeDualZ);
+					for (const auto& iv : activeDualZ)
+					{
+						for (pos[2]=iv.first; pos[2]<=iv.second; ++pos[2])
+						{
+							GetYeeCoords(2, pos, coord, false);
+							CSPrimitives* prim = NULL;
+							CSProperties* prop = CSX->GetPropertyByCoordPriority(coord, vPrims, true, &prim);
+							if (prop)
+							{
+								if (!prim->GetPrimitiveUsed())
+									prim->SetPrimitiveUsed(true);
+								if (prop->GetType()==CSProperties::METAL)
+								{
+									SetPEC(2, pos);
+									++counter[2];
+								}
+							}
+						}
+					}
+					continue;
+				}
+
+				// Seamless metal (m_Snap != NULL): always check m_Snap, only query CSX on unsnapped active Z
+				vPrims.clear();
+				bool anyUnsnappedMain = false;
+				bool anyUnsnappedDual = false;
+				activeMainZ.clear();
+				activeDualZ.clear();
+				for (uint32_t pi : colIdx)
+				{
+					const PrimInfo& info = cache->solidPrims[pi];
+					vPrims.push_back(info.prim);
+					if (!m_Snap->IsSnapped(info.prim) && (info.isMetal || !info.prim->GetPrimitiveUsed()))
+					{
+						if (info.zPecMainLo <= info.zPecMainHi)
+						{
+							activeMainZ.emplace_back(info.zPecMainLo, info.zPecMainHi);
+							anyUnsnappedMain = true;
+						}
+						if (info.zPecDualLo <= info.zPecDualHi)
+						{
+							activeDualZ.emplace_back(info.zPecDualLo, info.zPecDualHi);
+							anyUnsnappedDual = true;
+						}
+					}
+				}
+				if (anyUnsnappedMain)
+				{
+					std::fill(snapMainMask.begin(), snapMainMask.end(), 0);
+					MergeIntervals(activeMainZ);
+					for (const auto& iv : activeMainZ)
+						std::fill(snapMainMask.begin()+iv.first, snapMainMask.begin()+iv.second+1, 1);
+				}
+				if (anyUnsnappedDual)
+				{
+					std::fill(snapDualMask.begin(), snapDualMask.end(), 0);
+					MergeIntervals(activeDualZ);
+					for (const auto& iv : activeDualZ)
+						std::fill(snapDualMask.begin()+iv.first, snapDualMask.begin()+iv.second+1, 1);
+				}
+				for (pos[2]=0; pos[2]<nz; ++pos[2])
+				{
+					for (int n=0; n<3; ++n)
+					{
+						bool pec = m_Snap->IsConductorEdge(n, pos);
+						const bool needQuery = (n<2) ? (anyUnsnappedMain && snapMainMask[pos[2]])
+						                             : (anyUnsnappedDual && snapDualMask[pos[2]]);
+						if (needQuery && (!pec || m_Snap->HasEdgePrimitives()))
+						{
+							GetYeeCoords(n, pos, coord, false);
+							CSPrimitives* prim = NULL;
+							CSProperties* prop = CSX->GetPropertyByCoordPriority(coord, vPrims, false, &prim);
+							if (prop && !m_Snap->IsSnapped(prim))
+							{
+								if (!prim->GetPrimitiveUsed())
+									prim->SetPrimitiveUsed(true);
+								pec |= prop->GetType()==CSProperties::METAL;
+							}
+						}
+						if (pec)
+						{
+							SetPEC(n, pos);
+							++counter[n];
+						}
+					}
+				}
+			}
+		}
+		return;
+	}
+
 	for (pos[0]=startX; pos[0]<=stopX; ++pos[0])
 	{
 		for (pos[1]=0; pos[1]<numLines[1]; ++pos[1])
