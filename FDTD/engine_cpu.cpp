@@ -358,23 +358,42 @@ static size_t CacheBytes(std::string& source, unsigned int& instances)
 		}
 	}
 #elif defined(__APPLE__)
-	// an Intel Mac has an L3; Apple silicon has none (its system cache is not the cores'): the L2 of the performance cores
-	const char* names[] = {"hw.l3cachesize", "hw.perflevel0.l2cachesize", "hw.l2cachesize"};
-	for (const char* name : names)
+	// Intel Mac: L3; Apple silicon: sum L2 across all perflevel clusters (e.g. M5 Max: 16 MiB Super + 2x8 MiB Perf = 32 MiB)
 	{
-		int64_t bytes = 0;
-		size_t size = sizeof(bytes);
-		if ((sysctlbyname(name, &bytes, &size, NULL, 0)==0) && (bytes>0))
+		int64_t l3 = 0;
+		size_t sz = sizeof(l3);
+		if ((sysctlbyname("hw.l3cachesize", &l3, &sz, NULL, 0)==0) && (l3>0))
 		{
-			source = name;
-			// the performance cores of a larger Apple chip are several clusters, an L2 each
-			int cores = 0, perL2 = 0;
-			size_t s1 = sizeof(cores), s2 = sizeof(perL2);
-			if ((std::string(name)=="hw.perflevel0.l2cachesize")
-			    && (sysctlbyname("hw.perflevel0.physicalcpu", &cores, &s1, NULL, 0)==0)
-			    && (sysctlbyname("hw.perflevel0.cpusperl2", &perL2, &s2, NULL, 0)==0) && (cores>0) && (perL2>0))
-				instances = std::max(1, cores/perL2);
-			return (size_t)bytes;
+			source = "hw.l3cachesize";
+			return (size_t)l3;
+		}
+		size_t totalBytes = 0;
+		unsigned int totalClusters = 0;
+		for (int lvl = 0; lvl < 4; ++lvl)
+		{
+			const std::string pfx = "hw.perflevel" + std::to_string(lvl) + ".";
+			int64_t l2 = 0; size_t sl2 = sizeof(l2);
+			int cores = 0, perL2 = 0; size_t s1 = sizeof(cores), s2 = sizeof(perL2);
+			if ((sysctlbyname((pfx + "l2cachesize").c_str(), &l2, &sl2, NULL, 0)!=0) || (l2<=0))
+				continue;
+			unsigned int c = 1;
+			if ((sysctlbyname((pfx + "physicalcpu").c_str(), &cores, &s1, NULL, 0)==0)
+			    && (sysctlbyname((pfx + "cpusperl2").c_str(), &perL2, &s2, NULL, 0)==0) && (cores>0) && (perL2>0))
+				c = std::max(1, (cores + perL2 - 1) / perL2);
+			totalBytes += (size_t)l2 * c;
+			totalClusters += c;
+		}
+		if (totalBytes > 0 && totalClusters > 0)
+		{
+			instances = totalClusters;
+			source = "Apple Silicon L2 clusters";
+			return totalBytes / totalClusters;
+		}
+		int64_t l2 = 0; sz = sizeof(l2);
+		if ((sysctlbyname("hw.l2cachesize", &l2, &sz, NULL, 0)==0) && (l2>0))
+		{
+			source = "hw.l2cachesize";
+			return (size_t)l2;
 		}
 	}
 #else
@@ -431,21 +450,30 @@ bool Engine_CPU::BuildBlockedPlans(unsigned int numThreads, Engine_BlockedChoice
 		why = "OPENEMS_CPU_TBLOCK=0";
 	else if (m_SubGrid)
 		why = "a cylindrical multi-grid";
+	bool canSplitF = true;
 	for (size_t n=0; n<Op->GetNumberOfExtentions() && why.empty(); ++n)
 	{
 		// the cylinder's box hooks need boxes that span the closed alpha axis: the fast axis (ChooseLayout()),
 		// unless OPENEMS_CPU_FAST_AXIS chose another
 		const Operator_Ext_Cylinder* cyl = dynamic_cast<const Operator_Ext_Cylinder*>(Op->GetExtension(n));
-		if (cyl && cyl->ClosedAlpha() && (m_FastAxis!=1))
-			why = "a closed alpha axis that is not the fast axis";
+		if (cyl && cyl->ClosedAlpha())
+		{
+			canSplitF = false;
+			if (m_FastAxis!=1)
+				why = "a closed alpha axis that is not the fast axis";
+		}
 	}
 	for (size_t n=0; n<m_Eng_exts.size() && why.empty(); ++n)
 	{
 		const Engine_Ext_Absorbing_BC* abc = dynamic_cast<const Engine_Ext_Absorbing_BC*>(m_Eng_exts[n]);
 		if (!m_Eng_exts[n]->SupportsBoxes())
 			why = "the " + m_Eng_exts[n]->GetExtensionName() + " has no box hooks";
-		else if (abc && (abc->GetNormalAxis()!=m_FastAxis))
-			why = "a local absorber not normal to the fast axis";
+		else if (abc)
+		{
+			canSplitF = false;
+			if (abc->GetNormalAxis()!=m_FastAxis)
+				why = "a local absorber not normal to the fast axis";
+		}
 	}
 	if (why.empty() && explicitTile)
 	{
@@ -518,10 +546,21 @@ bool Engine_CPU::BuildBlockedPlans(unsigned int numThreads, Engine_BlockedChoice
 	for (size_t n=0; n<m_Eng_exts.size(); ++n)
 		m_Eng_exts[n]->PrepareBoxes(numLines);
 	// a set of plans per tile, every k down to 2: the processing between two calls of IterateTS() may leave fewer timesteps
+	const char* env3d = std::getenv("OPENEMS_CPU_TBLOCK3D");
+	const bool enable3D = canSplitF && (!env3d || std::string(env3d)!="0");
 	auto add = [&](unsigned int kmax, unsigned int width) {
 		std::vector<Engine_BlockedPlan> plans;
+		// When the fast axis is long (>= 192 lines, e.g. 200^3 / 311^3), 3D tiling along S x M x F keeps
+		// every 3D brick inside private L2 / L1d cache and generates ample pieces for dynamic work-stealing!
+		const unsigned int widthF = std::max(64u, 2*kmax+1);
+		const bool use3D = !explicitTile && enable3D && (numLines[m_FastAxis] >= 2*widthF);
 		for (unsigned int kk=kmax; kk>=2; --kk)
-			plans.push_back(Engine_BlockedPlan::Tiles(numLines, numThreads, m_SplitAxis, m_MidAxis, width, width, kk));
+		{
+			if (use3D)
+				plans.push_back(Engine_BlockedPlan::Tiles3D(numLines, numThreads, m_SplitAxis, m_MidAxis, m_FastAxis, width, width, widthF, kk));
+			else
+				plans.push_back(Engine_BlockedPlan::Tiles(numLines, numThreads, m_SplitAxis, m_MidAxis, width, width, kk));
+		}
 		choice.candidates.push_back(plans);
 	};
 	// the seconds per trial: OPENEMS_CPU_TRIAL, default 0.5 with the automatic tiles, none with given ones
