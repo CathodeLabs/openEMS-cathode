@@ -107,10 +107,11 @@ public:
 	  switches blocking off, =k:W[,k:W...] runs those tiles (W x W lines along x
 	  and y, whole planes where y cannot be cut), tried against each
 	  other and the flat sweep only with OPENEMS_GPU_TRIAL (Engine_TilesFromEnv(),
-	  as OPENEMS_CPU_TBLOCK). With automatic settings, eligible cache-resident
-	  models can replay a full-domain block when there are no spatial tiles
-	  and the first batch has at least two steps. OPENEMS_GPU_REPLAY=1 also
-	  requests replay when spatial tiles are available, =0 disables it.
+	  as OPENEMS_CPU_TBLOCK). Where the backend can replay a recorded block and
+	  no setting above is given, there are no trials: a grid that fits the cache
+	  runs blocks of all of it, a larger one the deep tile of CacheTile() if
+	  there is one. OPENEMS_GPU_REPLAY=1 requests the replay of whichever tile
+	  runs otherwise too, =0 disables it.
 	  */
 	void PrepareBlocking(unsigned int batch=0);
 	//! A tile of \a wS x \a wM lines along x and y, \a k timesteps deep

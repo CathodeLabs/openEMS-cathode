@@ -20,8 +20,9 @@ to what a user notices, in a few lines; the details belong in the commit.
   NVIDIA GPUs (HIP/CUDA), Intel GPUs (SYCL) and on macOS (Metal), with
   Cartesian and cylindrical meshes and the usual extensions.
   `--gpu-device=N` picks one of the GPUs listed at `--verbose=1`. The CUDA
-  Toolkit build uses CUDA Graphs automatically on eligible small meshes.
-  Set `OPENEMS_GPU_REPLAY=0` to disable replay or `1` to request it on larger meshes.
+  Toolkit build replays its timesteps with CUDA Graphs where the model allows,
+  `OPENEMS_GPU_REPLAY=0` disables it. Probes hardly slow it down: their values
+  are recorded on the GPU.
 - **A CPU engine, experimental**, `--engine=cpu` (`engine='cpu'`): on an
   8-core Ryzen 7 5800X it runs typical models 3-6x faster than the
   `sse-compressed` engine, with dispersive materials up to 10x, at about half

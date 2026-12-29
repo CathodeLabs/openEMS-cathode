@@ -102,9 +102,9 @@ in `result.json` too (`engine_info` of each point).
 ## Measuring GPU block replay
 
 The CUDA Toolkit build can replay complete blocks with fixed device
-buffers. The default uses replay for eligible cache-resident grids when
-the first batch has at least two timesteps and no spatial tile is needed.
-Setting `OPENEMS_GPU_REPLAY=1` also requests replay on larger grids.
+buffers. The default uses replay for grids that fit the cache and, on
+tiles, for larger ones. Setting `OPENEMS_GPU_REPLAY=1` also requests replay
+with explicit tile settings.
 Try both modes on the same device and compare the reported speed, total
 run time and probe deviations.
 
@@ -114,11 +114,11 @@ python3 benchmark/bench.py run --engine gpu --size XS,S,M --cases ideal,pml \
 ```
 
 Check the verbose logs for a nonzero `Engine_GPU: replayed steps` count.
-The solver issues ordinary launches during tuning, for partial blocks,
-and at host-side steady-state checks. It also uses ordinary launches for
-fused sweeps, multi-grid meshes and models with unsupported extensions
-such as Mur boundaries or dynamic lumped circuits. Kernel timing disables
-replay. For the automatic cache-resident plan leave `OPENEMS_GPU_TBLOCK`,
+The solver issues ordinary launches during tuning, for a block length it
+has not run often enough to record, and at host-side steady-state checks. It
+also uses ordinary launches for fused sweeps, multi-grid meshes and models
+with unsupported extensions. Kernel timing disables
+replay. For the automatic plan leave `OPENEMS_GPU_TBLOCK`,
 `OPENEMS_GPU_CACHE`, `OPENEMS_GPU_FUSED` and `OPENEMS_GPU_TRIAL` unset.
 
 ## The CPU engine on other machines

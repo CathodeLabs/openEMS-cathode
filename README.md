@@ -101,13 +101,11 @@ openEMS model.xml --engine=gpu -v
 In Python use `FDTD.Run(Sim_Path, engine='gpu', verbose=1)`. Use
 `--gpu-device=N` or `gpu_device=N` to select a device from the list.
 
-The CUDA Toolkit build automatically replays a block of timesteps with CUDA
-Graphs on eligible small grids when the model fits the reported cache,
-the planner finds no spatial tile and the first batch has at least two steps.
-Set `OPENEMS_GPU_REPLAY=0` for direct launches or `OPENEMS_GPU_REPLAY=1` to
-also request replay on larger grids. A cache-fitting grid then uses one
-full-domain tile even when spatial candidates exist. Explicit tile, trial,
-fusion and cache settings retain precedence. With `-v`, the
+The CUDA Toolkit build automatically replays blocks of timesteps with CUDA
+Graphs: of the full grid if the model fits the reported cache, else of deep
+tiles that do. Set `OPENEMS_GPU_REPLAY=0` for direct launches or
+`OPENEMS_GPU_REPLAY=1` to request replay also with explicit tile, trial,
+fusion and cache settings, which retain precedence. With `-v`, the
 `Engine_GPU: replayed steps` line reports how many steps used a graph.
 Both paths use the same precision and update order. Rebuild GPU plugins
 together with the solver.
