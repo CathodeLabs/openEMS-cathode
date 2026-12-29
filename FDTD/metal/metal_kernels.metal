@@ -58,10 +58,12 @@ struct WF_BranchlessCombo
 // Pure stateless X4-unrolled 3D cell-model kernels for Metal (ZERO UPML/DISP register bloat!):
 // Dispatched ONLY on boxes verified stateless in O(1) via 3D prefix sum (100% of cylindrical,
 // 100% of dispersive currents, all interior tiles of pml/inhomogeneous/antenna).
+// Use the cell model's rounded gx*gy and the same (m*gxy)*gz order as
+// cm_apply_component. Tile selection must not change the field arithmetic.
 kernel void cm_voltages16_fast_x4(device float* V [[buffer(0)]], device const float* I [[buffer(1)]],
                                   device const ushort* index [[buffer(2)]],
                                   constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
-                                  device const WF_BranchlessCombo* fast [[buffer(5)]], constant float* g_axes [[buffer(6)]],
+                                  device const WF_BranchlessCombo* fast [[buffer(5)]], device const float4* gxy [[buffer(6)]], device const float* gz [[buffer(7)]],
                                   uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
 {
 	const uint z = B.z0 + gid.x, y = B.y0 + gid.y;
@@ -74,12 +76,7 @@ kernel void cm_voltages16_fast_x4(device float* V [[buffer(0)]], device const fl
 	const uint dy = (cy > 0u) ? sy : 0u;
 	const uint dz = (cz > 0u) ? 1u : 0u;
 	const bool can_z_shuf = (tid.x > 0u && cz > 0u);
-	constant float* gx = g_axes;
-	constant float* gy = gx + 3u * G.nx;
-	constant float* gz = gy + 3u * G.ny;
-	const float gyz0 = gy[cy]             * gz[cz];
-	const float gyz1 = gy[G.ny + cy]      * gz[G.nz + cz];
-	const float gyz2 = gy[2u * G.ny + cy] * gz[2u * G.nz + cz];
+	const float3 zFactor = float3(gz[cz], gz[G.nz + cz], gz[2u * G.nz + cz]);
 	float iy_prev = 0.0f, iz_prev = 0.0f;
 	if (act)
 	{
@@ -99,6 +96,7 @@ kernel void cm_voltages16_fast_x4(device float* V [[buffer(0)]], device const fl
 		float iy_zm1 = simd_shuffle_up(i1, 1);
 		if (a)
 		{
+			const float3 xy = gxy[cx * G.ny + cy].xyz;
 			if (!can_z_shuf) { ix_zm1 = I[i - dz]; iy_zm1 = I[sN + i - dz]; }
 			const float i2 = I[2u * sN + i];
 			const float iy_xm1 = (x > 0u) ? iy_prev : i1;
@@ -107,9 +105,9 @@ kernel void cm_voltages16_fast_x4(device float* V [[buffer(0)]], device const fl
 			const float c1 = ((i0 - ix_zm1) - i2) + iz_xm1;
 			const float c2 = ((i1 - iy_xm1) - i0) + I[i - dy];
 			device const WF_BranchlessCombo& fc = fast[index[i]];
-			V[i]           = fc.vv0 * V[i]           + (fc.m0 * (gx[x]            * gyz0)) * c0;
-			V[sN + i]      = fc.vv1 * V[sN + i]      + (fc.m1 * (gx[G.nx + x]     * gyz1)) * c1;
-			V[2u * sN + i] = fc.vv2 * V[2u * sN + i] + (fc.m2 * (gx[2u * G.nx + x] * gyz2)) * c2;
+			V[i]           = fc.vv0 * V[i]           + ((fc.m0 * xy.x) * zFactor.x) * c0;
+			V[sN + i]      = fc.vv1 * V[sN + i]      + ((fc.m1 * xy.y) * zFactor.y) * c1;
+			V[2u * sN + i] = fc.vv2 * V[2u * sN + i] + ((fc.m2 * xy.z) * zFactor.z) * c2;
 			iy_prev = i1;
 			iz_prev = i2;
 		}
@@ -119,7 +117,7 @@ kernel void cm_voltages16_fast_x4(device float* V [[buffer(0)]], device const fl
 kernel void cm_currents16_fast_x4(device float* I [[buffer(0)]], device const float* V [[buffer(1)]],
                                   device const ushort* index [[buffer(2)]],
                                   constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
-                                  device const WF_BranchlessCombo* fast [[buffer(5)]], constant float* g_axes [[buffer(6)]],
+                                  device const WF_BranchlessCombo* fast [[buffer(5)]], device const float4* gxy [[buffer(6)]], device const float* gz [[buffer(7)]],
                                   uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
 {
 	const uint z = B.z0 + gid.x, y = B.y0 + gid.y;
@@ -134,12 +132,7 @@ kernel void cm_currents16_fast_x4(device float* I [[buffer(0)]], device const fl
 	const uint base_yz = cy * sy + cz;
 	// Safe shuffle_down ONLY when lane tid.x+1 is active (z+1 < z_lim)!
 	const bool can_z_shuf = (tid.x < 31u && (z + 1u) < z_lim);
-	constant float* gx = g_axes;
-	constant float* gy = gx + 3u * G.nx;
-	constant float* gz = gy + 3u * G.ny;
-	const float gyz0 = gy[cy]             * gz[cz];
-	const float gyz1 = gy[G.ny + cy]      * gz[G.nz + cz];
-	const float gyz2 = gy[2u * G.ny + cy] * gz[2u * G.nz + cz];
+	const float3 zFactor = float3(gz[cz], gz[G.nz + cz], gz[2u * G.nz + cz]);
 	float vy_next = 0.0f, vz_next = 0.0f;
 	if (act)
 	{
@@ -159,15 +152,16 @@ kernel void cm_currents16_fast_x4(device float* I [[buffer(0)]], device const fl
 		float vy_zp1 = simd_shuffle_down(v1, 1);
 		if (a)
 		{
+			const float3 xy = gxy[cx * G.ny + cy].xyz;
 			if (!can_z_shuf) { vx_zp1 = V[i + 1u]; vy_zp1 = V[sN + i + 1u]; }
 			const float v2 = V[2u * sN + i];
 			const float c0 = ((v2 - V[2u * sN + i + sy]) - v1) + vy_zp1;
 			const float c1 = ((v0 - vx_zp1) - v2) + vz_next;
 			const float c2 = ((v1 - vy_next) - v0) + V[i + sy];
 			device const WF_BranchlessCombo& fc = fast[index[i]];
-			I[i]           = fc.vv0 * I[i]           + (fc.m0 * (gx[x]            * gyz0)) * c0;
-			I[sN + i]      = fc.vv1 * I[sN + i]      + (fc.m1 * (gx[G.nx + x]     * gyz1)) * c1;
-			I[2u * sN + i] = fc.vv2 * I[2u * sN + i] + (fc.m2 * (gx[2u * G.nx + x] * gyz2)) * c2;
+			I[i]           = fc.vv0 * I[i]           + ((fc.m0 * xy.x) * zFactor.x) * c0;
+			I[sN + i]      = fc.vv1 * I[sN + i]      + ((fc.m1 * xy.y) * zFactor.y) * c1;
+			I[2u * sN + i] = fc.vv2 * I[2u * sN + i] + ((fc.m2 * xy.z) * zFactor.z) * c2;
 			vy_next = v1;
 			vz_next = v2;
 		}
@@ -178,7 +172,7 @@ kernel void cm_currents16_fast_x4(device float* I [[buffer(0)]], device const fl
 kernel void cm_voltages16_uni_x4(device float* V [[buffer(0)]], device const float* I [[buffer(1)]],
                                  constant float3& m [[buffer(2)]],
                                  constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
-                                 constant float* g_axes [[buffer(5)]],
+                                 device const float4* gxy [[buffer(5)]], device const float* gz [[buffer(6)]],
                                  uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
 {
 	const uint z = B.z0 + gid.x, y = B.y0 + gid.y;
@@ -191,12 +185,7 @@ kernel void cm_voltages16_uni_x4(device float* V [[buffer(0)]], device const flo
 	const uint dy = (cy > 0u) ? sy : 0u;
 	const uint dz = (cz > 0u) ? 1u : 0u;
 	const bool can_z_shuf = (tid.x > 0u && cz > 0u);
-	constant float* gx = g_axes;
-	constant float* gy = gx + 3u * G.nx;
-	constant float* gz = gy + 3u * G.ny;
-	const float gyz0 = m.x * (gy[cy]             * gz[cz]);
-	const float gyz1 = m.y * (gy[G.ny + cy]      * gz[G.nz + cz]);
-	const float gyz2 = m.z * (gy[2u * G.ny + cy] * gz[2u * G.nz + cz]);
+	const float3 zFactor = float3(gz[cz], gz[G.nz + cz], gz[2u * G.nz + cz]);
 	float iy_prev = 0.0f, iz_prev = 0.0f;
 	if (act)
 	{
@@ -216,6 +205,7 @@ kernel void cm_voltages16_uni_x4(device float* V [[buffer(0)]], device const flo
 		float iy_zm1 = simd_shuffle_up(i1, 1);
 		if (a)
 		{
+			const float3 xy = gxy[cx * G.ny + cy].xyz;
 			if (!can_z_shuf) { ix_zm1 = I[i - dz]; iy_zm1 = I[sN + i - dz]; }
 			const float i2 = I[2u * sN + i];
 			const float iy_xm1 = (x > 0u) ? iy_prev : i1;
@@ -223,9 +213,9 @@ kernel void cm_voltages16_uni_x4(device float* V [[buffer(0)]], device const flo
 			const float c0 = ((i2 - I[2u * sN + i - dy]) - i1) + iy_zm1;
 			const float c1 = ((i0 - ix_zm1) - i2) + iz_xm1;
 			const float c2 = ((i1 - iy_xm1) - i0) + I[i - dy];
-			V[i]           += (gx[x]            * gyz0) * c0;
-			V[sN + i]      += (gx[G.nx + x]     * gyz1) * c1;
-			V[2u * sN + i] += (gx[2u * G.nx + x] * gyz2) * c2;
+			V[i]           += ((m.x * xy.x) * zFactor.x) * c0;
+			V[sN + i]      += ((m.y * xy.y) * zFactor.y) * c1;
+			V[2u * sN + i] += ((m.z * xy.z) * zFactor.z) * c2;
 			iy_prev = i1;
 			iz_prev = i2;
 		}
@@ -235,7 +225,7 @@ kernel void cm_voltages16_uni_x4(device float* V [[buffer(0)]], device const flo
 kernel void cm_currents16_uni_x4(device float* I [[buffer(0)]], device const float* V [[buffer(1)]],
                                  constant float3& m [[buffer(2)]],
                                  constant CM_Grid& G [[buffer(3)]], constant CM_Box& B [[buffer(4)]],
-                                 constant float* g_axes [[buffer(5)]],
+                                 device const float4* gxy [[buffer(5)]], device const float* gz [[buffer(6)]],
                                  uint3 gid [[thread_position_in_grid]], uint3 tid [[thread_position_in_threadgroup]])
 {
 	const uint z = B.z0 + gid.x, y = B.y0 + gid.y;
@@ -249,12 +239,7 @@ kernel void cm_currents16_uni_x4(device float* I [[buffer(0)]], device const flo
 	const uint cz = min(z, G.nz - 1u), cy = min(y, G.ny - 1u);
 	const uint base_yz = cy * sy + cz;
 	const bool can_z_shuf = (tid.x < 31u && (z + 1u) < z_lim);
-	constant float* gx = g_axes;
-	constant float* gy = gx + 3u * G.nx;
-	constant float* gz = gy + 3u * G.ny;
-	const float gyz0 = m.x * (gy[cy]             * gz[cz]);
-	const float gyz1 = m.y * (gy[G.ny + cy]      * gz[G.nz + cz]);
-	const float gyz2 = m.z * (gy[2u * G.ny + cy] * gz[2u * G.nz + cz]);
+	const float3 zFactor = float3(gz[cz], gz[G.nz + cz], gz[2u * G.nz + cz]);
 	float vy_next = 0.0f, vz_next = 0.0f;
 	if (act)
 	{
@@ -274,14 +259,15 @@ kernel void cm_currents16_uni_x4(device float* I [[buffer(0)]], device const flo
 		float vy_zp1 = simd_shuffle_down(v1, 1);
 		if (a)
 		{
+			const float3 xy = gxy[cx * G.ny + cy].xyz;
 			if (!can_z_shuf) { vx_zp1 = V[i + 1u]; vy_zp1 = V[sN + i + 1u]; }
 			const float v2 = V[2u * sN + i];
 			const float c0 = ((v2 - V[2u * sN + i + sy]) - v1) + vy_zp1;
 			const float c1 = ((v0 - vx_zp1) - v2) + vz_next;
 			const float c2 = ((v1 - vy_next) - v0) + V[i + sy];
-			I[i]           += (gx[x]            * gyz0) * c0;
-			I[sN + i]      += (gx[G.nx + x]     * gyz1) * c1;
-			I[2u * sN + i] += (gx[2u * G.nx + x] * gyz2) * c2;
+			I[i]           += ((m.x * xy.x) * zFactor.x) * c0;
+			I[sN + i]      += ((m.y * xy.y) * zFactor.y) * c1;
+			I[2u * sN + i] += ((m.z * xy.z) * zFactor.z) * c2;
 			vy_next = v1;
 			vz_next = v2;
 		}

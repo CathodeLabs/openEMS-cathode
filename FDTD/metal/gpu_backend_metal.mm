@@ -751,25 +751,6 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 				d->cm_slot[f] = d->NewBuffer(4);
 			}
 
-			if (!d->packed_upml[f])
-			{
-				// Pack exact double-rounded gxy[0..2] as float4 per (x,y) line (1 single 128-bit load, bit-exact on graded grids!)
-				const size_t nLines = (size_t)d->dim.nx * d->dim.ny;
-				std::vector<float> gxy4(nLines * 4, 0.0f);
-				for (size_t l = 0; l < nLines; ++l)
-				{
-					gxy4[4 * l + 0] = src.gxy[0][l];
-					gxy4[4 * l + 1] = src.gxy[1][l];
-					gxy4[4 * l + 2] = src.gxy[2][l];
-				}
-				d->cm_gxy[f] = d->NewBuffer(gxy4.size() * sizeof(float), gxy4.data());
-				std::vector<float> gz3;
-				gz3.reserve((size_t)3 * d->dim.nz);
-				for (int n = 0; n < 3; ++n)
-					gz3.insert(gz3.end(), src.gz[n].begin(), src.gz[n].end());
-				d->cm_gz[f] = d->NewBuffer(gz3.size() * sizeof(float), gz3.data());
-				total += gxy4.size() * sizeof(float) + gz3.size() * sizeof(float);
-			}
 			if (!d->packed_upml[f] && !d->packed_graded[f])
 			{
 				std::vector<float> fast(std::max<size_t>(cbs.size(), 1) * 6, 0.0f);
@@ -873,6 +854,25 @@ bool GPU_Backend_Metal::Init(const Operator* op, const GPU_CellModel& m)
 				F.gxy[n] = (const float*)res(src.gxy[n]);
 				F.gz[n] = (const float*)res(src.gz[n]);
 			}
+		}
+		if (d->has_fast_x4 && !d->packed_upml[f])
+		{
+			// Stateless tiles and graded UPML both use the same line factors.
+			const size_t nLines = (size_t)d->dim.nx * d->dim.ny;
+			std::vector<float> gxy4(nLines * 4, 0.0f);
+			for (size_t l = 0; l < nLines; ++l)
+			{
+				gxy4[4 * l + 0] = src.gxy[0][l];
+				gxy4[4 * l + 1] = src.gxy[1][l];
+				gxy4[4 * l + 2] = src.gxy[2][l];
+			}
+			d->cm_gxy[f] = d->NewBuffer(gxy4.size() * sizeof(float), gxy4.data());
+			std::vector<float> gz3;
+			gz3.reserve((size_t)3 * d->dim.nz);
+			for (int n = 0; n < 3; ++n)
+				gz3.insert(gz3.end(), src.gz[n].begin(), src.gz[n].end());
+			d->cm_gz[f] = d->NewBuffer(gz3.size() * sizeof(float), gz3.data());
+			total += gxy4.size() * sizeof(float) + gz3.size() * sizeof(float);
 		}
 		d->update[f] = nil;
 		d->update_fast[f] = nil;
@@ -1005,7 +1005,6 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 	};
 
 	id<MTLComputeCommandEncoder> enc = d->Encoder();
-	const size_t gOff = f ? (size_t)3 * (d->dim.nx + d->dim.ny + d->dim.nz) * sizeof(float) : 0;
 
 	auto dispatchSubBox = [&](const CM_Box& sb) {
 		if (sb.x1 <= sb.x0 || sb.y1 <= sb.y0 || sb.z1 <= sb.z0) return;
@@ -1022,7 +1021,8 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 			[enc setBytes:m3 length:sizeof(m3) atIndex:2];
 			[enc setBytes:grid length:sizeof(grid) atIndex:3];
 			[enc setBytes:&sb length:sizeof(CM_Box) atIndex:4];
-			[enc setBuffer:d->cm_g_axes offset:gOff atIndex:5];
+			[enc setBuffer:d->cm_gxy[f] offset:0 atIndex:5];
+			[enc setBuffer:d->cm_gz[f] offset:0 atIndex:6];
 			const size_t ni = sb.z1 - sb.z0, nj = sb.y1 - sb.y0, nk = ((sb.x1 - sb.x0) + 3u) / 4u;
 			const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(8, nj));
 			[enc dispatchThreadgroups:MTLSizeMake((ni + 31u) / 32u, (nj + h - 1u) / h, nk)
@@ -1041,7 +1041,8 @@ void GPU_Backend_Metal::Update(bool voltages, const Engine_Box& box)
 			[enc setBytes:grid length:sizeof(grid) atIndex:3];
 			[enc setBytes:&sb length:sizeof(CM_Box) atIndex:4];
 			[enc setBuffer:d->cm_fast[f] offset:0 atIndex:5];
-			[enc setBuffer:d->cm_g_axes offset:gOff atIndex:6];
+			[enc setBuffer:d->cm_gxy[f] offset:0 atIndex:6];
+			[enc setBuffer:d->cm_gz[f] offset:0 atIndex:7];
 			const size_t ni = sb.z1 - sb.z0, nj = sb.y1 - sb.y0, nk = ((sb.x1 - sb.x0) + 3u) / 4u;
 			const NSUInteger h = std::max<NSUInteger>(1, std::min<NSUInteger>(8, nj));
 			[enc dispatchThreadgroups:MTLSizeMake((ni + 31u) / 32u, (nj + h - 1u) / h, nk)
