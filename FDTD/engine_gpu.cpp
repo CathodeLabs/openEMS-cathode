@@ -38,6 +38,10 @@ using std::cout;
 using std::cerr;
 using std::endl;
 
+//! the most timesteps of a recording of the whole domain, and of a block on tiles in the cache (Engine_GPU::CacheTile())
+static const unsigned int MAX_REPLAY_STEPS = 64;
+static const unsigned int MAX_BLOCK_STEPS = 25;
+
 //! \brief construct an Engine_GPU instance
 //! it's the responsibility of the caller to free the returned pointer
 Engine_GPU* Engine_GPU::New(const Operator* op, GPU_BackendLoader* loader, GPU_Backend* parent, const std::function<void()>& modelBuilt)
@@ -226,6 +230,7 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 		else
 			m_Replay = true;
 	}
+	m_BlockRuns.clear();
 	m_BlockCandidates.clear();
 	m_Block = -1;
 	m_Trial = -1;
@@ -389,19 +394,27 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 		tiles.insert(tiles.end(), squares.begin(), squares.end());
 		tiles.insert(tiles.end(), planes.begin(), planes.end());
 		// A cache-resident grid needs no spatial split. Replay a full processing
-		// interval (at most 16 steps) without competing with the user's overrides.
+		// interval without competing with the user's overrides.
 		auto specified = [](const char* name) {const char* value = getenv(name); return value && *value;};
 		const bool fits = cache>0 && line*numLines[S]*numLines[M]<=cache;
-		// Default to replay only without spatial candidates. Explicit replay can
-		// also replace a tile search that might choose a non-replayable flat sweep.
-		if (fits && !specified("OPENEMS_GPU_TRIAL") && !specified("OPENEMS_GPU_FUSED") && !specified("OPENEMS_GPU_CACHE") &&
-		    (m_Replay || (autoReplay && tiles.empty() && batch>=2 && !replayUnavailable())))
+		const bool automatic = !specified("OPENEMS_GPU_TRIAL") && !specified("OPENEMS_GPU_FUSED") && !specified("OPENEMS_GPU_CACHE");
+		const bool replayable = m_Replay || (autoReplay && !m_SharedMemory && !replayUnavailable());
+		CacheTileSize deep;
+		if (fits && automatic && replayable)
 		{
 			m_Replay = true;
 			// A single startup step (e.g. a Dirac pulse) does not predict later batches.
-			tiles.assign(1, Tile{batch>1 ? std::min(batch, 16u) : 8u, numLines[S], numLines[M]});
+			tiles.assign(1, Tile{batch>1 ? std::min(batch, MAX_REPLAY_STEPS) : 16u, numLines[S], numLines[M]});
 			m_TrialSeconds = 0;
 			skipFused = "full-domain block replay";
+		}
+		else if (automatic && replayable && CacheTile(numLines, line, cache, cutM, batch, deep))
+		{
+			// a recording has no launch overhead, so the deepest tile the cache holds wins without trials
+			m_Replay = true;
+			tiles.assign(1, Tile{deep.k, deep.wS, deep.wM});
+			m_TrialSeconds = 0;
+			skipFused = "block replay on tiles in the cache";
 		}
 		else if (tiles.empty())
 			why = "the model fits the cache, or the smallest tile is too large for it";
@@ -457,6 +470,53 @@ void Engine_GPU::PrepareBlocking(unsigned int batch)
 	}
 	if (m_TrialSeconds>0)
 		StartTrials();
+}
+
+bool Engine_GPU::CacheTile(const unsigned int lines[3], double lineBytes, double cache, bool cutY, unsigned int batch, CacheTileSize& tile)
+{
+	// The estimated time per timestep and node, 1 for an update in the cache: a block streams the fields once from the
+	// device memory, and a launch costs as much as some 30000 nodes (measured on an RTX 4070 Ti SUPER)
+	const double STREAM = 1.3, LAUNCH = 30000;
+	const double nodes = (double)lines[0]*lines[1]*lines[2];
+	double best = 1.6;   // not clearly better than the other ways to run: the trials decide
+	bool found = false;
+	for (unsigned int nx=1; nx<=lines[0]/5; ++nx)
+		for (unsigned int ny=1; ny<=(cutY ? std::max(lines[1]/5, 1u) : 1u); ++ny)
+		{
+			if (nx*ny<2)
+				continue;
+			// equal tiles, the last one takes the remainder
+			const unsigned int wx = lines[0]/nx, wy = lines[1]/ny;
+			unsigned int kmax = MAX_BLOCK_STEPS;
+			if (nx>1)
+				kmax = std::min(kmax, (wx-1)/2);
+			if (ny>1)
+				kmax = std::min(kmax, (wy-1)/2);
+			// a tile drifts by a line per timestep: all of its way has to stay in the cache
+			auto fits = [&](unsigned int k) {
+				const double x = std::min(lines[0], lines[0] - (nx-1)*wx + k), y = std::min(lines[1], lines[1] - (ny-1)*wy + k);
+				return x*y*lineBytes<=0.9*cache;
+			};
+			while ((kmax>=2) && !fits(kmax))
+				--kmax;
+			if (kmax<2)
+				continue;
+			// the batch in equal blocks
+			unsigned int k = kmax;
+			if (batch>1)
+			{
+				const unsigned int blocks = (batch + kmax - 1)/kmax;
+				k = std::max(2u, (batch + blocks - 1)/blocks);
+			}
+			const double time = 1 + STREAM/k + LAUNCH*2*nx*ny/nodes;
+			if (time<best)
+			{
+				best = time;
+				tile = CacheTileSize{k, wx, wy};
+				found = true;
+			}
+		}
+	return found;
 }
 
 void Engine_GPU::StartTrials()
@@ -564,10 +624,13 @@ void Engine_GPU::RunBlock(const Engine_BlockedPlan& plan)
 				BlockedStep(step, numTS + step.t);
 	};
 	// After trials the winning plan is fixed and the fused buffers are released.
-	// BlockLength already excludes the host-side periodic checks. Short tails stay direct.
-	if (m_Replay && m_Block>=0 && m_Trial<0 && !m_Fused && &plan==&m_BlockCandidates[m_Block].front())
+	// BlockLength already excludes the host-side periodic checks.
+	// A recording costs about as much as two runs: only for a length that comes back.
+	if (m_BlockRuns.size()<=plan.k)
+		m_BlockRuns.resize(plan.k+1, 0);
+	if (m_Replay && m_Block>=0 && m_Trial<0 && !m_Fused && (++m_BlockRuns[plan.k]>=2 || &plan==&m_BlockCandidates[m_Block].front()))
 	{
-		if (m_Backend->ReplayBlock(numTS, submit))
+		if (m_Backend->ReplayBlock(numTS, plan.k, submit))
 			m_ReplaySteps += plan.k;
 		else
 		{

@@ -28,6 +28,7 @@
 #include "FDTD/kernels/cell_update.h"
 
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -115,8 +116,8 @@ struct GPU_Backend_HIP::Impl
 	std::shared_ptr<HIP_Context> ctx;
 
 #ifdef OPENEMS_HIP_AS_CUDA
-	cudaGraphExec_t block = nullptr;
-	unsigned int capturedTS = 0;
+	struct Recording {cudaGraphExec_t graph; unsigned int ts;};   //!< and the timestep it was captured at
+	std::map<unsigned int, Recording> blocks;   //!< by their number of timesteps
 	unsigned int* timeShift = nullptr;   //!< device scalar, written before each replay
 	bool recording = false;
 #endif

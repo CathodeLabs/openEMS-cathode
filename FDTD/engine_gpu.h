@@ -106,6 +106,10 @@ public:
 	  requests replay when spatial tiles are available, =0 disables it.
 	  */
 	void PrepareBlocking(unsigned int batch=0);
+	//! A tile of \a wS x \a wM lines along x and y, \a k timesteps deep
+	struct CacheTileSize {unsigned int k, wS, wM;};
+	//! The tile for replayed blocks (see PrepareBlocking()) of a grid of \a lines, \a lineBytes per line along z, too large for \a cache bytes, if one is clearly fast; \a cutY: tiles may cut y, \a batch: the timesteps per IterateTS()
+	static bool CacheTile(const unsigned int lines[3], double lineBytes, double cache, bool cutY, unsigned int batch, CacheTileSize& tile);
 	//! Start the trials of PrepareBlocking() with the first candidate
 	void StartTrials();
 	//! The steps of the next block, up to \a left: until an extension needs a flat step (as Engine_ThreadPool::BlockLength())
@@ -224,8 +228,9 @@ protected:
 	bool m_FusedForced = false;                                        //!< OPENEMS_GPU_FUSED=1: no trial against the two updates
 	bool m_FlatTrial = false;                                          //!< the trials try the fused step and the two updates as the flat sweep
 	bool m_FlatSplit = false;                                          //!< the trial of the two updates runs
-	bool m_Replay = false;   //!< the selected plan may run from a device recording
+	bool m_Replay = false;   //!< the plans of the selected tile may run from device recordings
 	unsigned int m_ReplaySteps = 0;
+	std::vector<unsigned int> m_BlockRuns;   //!< how often a block of each number of timesteps ran, see RunBlock()
 	unsigned int m_WavefrontK = 0;                                     //!< multi-step 2.5D wavefront K (0 disabled)
 	bool m_BlockingPrepared = false;                                   //!< PrepareBlocking() ran (at the first IterateTS())
 	std::function<void()> m_ModelBuilt;                                //!< see New(), called once

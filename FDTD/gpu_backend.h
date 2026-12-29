@@ -179,11 +179,11 @@ public:
 	virtual void UpdateCurrents(const Engine_Box& box) = 0;
 	//! Can this backend record and replay a fixed block of kernel launches?
 	virtual bool CanReplayBlock() const {return false;}
-	//! Discard the recording before a plan or a field buffer changes.
+	//! Discard the recordings before a plan or a field buffer changes.
 	virtual void DiscardBlock() {}
-	//! Record submit() once, then enqueue the block at ts on the work stream.
+	//! Record submit() once per number of \a steps, then enqueue the block at ts on the work stream.
 	//! False means nothing ran: the caller should issue direct launches instead.
-	virtual bool ReplayBlock(unsigned int ts, const std::function<void()>& submit) {UNUSED(ts); UNUSED(submit); return false;}
+	virtual bool ReplayBlock(unsigned int ts, unsigned int steps, const std::function<void()>& submit) {UNUSED(ts); UNUSED(steps); UNUSED(submit); return false;}
 
 	//! Prepare the fused step: the main voltage and current update in one pass over the fields, see FusedUpdate()
 	/*!

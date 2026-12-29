@@ -61,7 +61,7 @@ public:
 #ifdef OPENEMS_HIP_AS_CUDA
 	virtual bool CanReplayBlock() const override;
 	virtual void DiscardBlock() override;
-	virtual bool ReplayBlock(unsigned int ts, const std::function<void()>& submit) override;
+	virtual bool ReplayBlock(unsigned int ts, unsigned int steps, const std::function<void()>& submit) override;
 #endif
 	virtual void UpdateVoltages(const Engine_Box& box);
 	virtual void UpdateCurrents(const Engine_Box& box);

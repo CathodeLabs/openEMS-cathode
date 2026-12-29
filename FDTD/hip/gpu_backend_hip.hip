@@ -207,8 +207,8 @@ GPU_Backend_HIP::Impl::~Impl()
 	if (ctx && ctx->copy_stream)
 		(void)hipStreamSynchronize(ctx->copy_stream);
 #ifdef OPENEMS_HIP_AS_CUDA
-	if (block)
-		(void)cudaGraphExecDestroy(block);
+	for (const auto& b : blocks)
+		(void)cudaGraphExecDestroy(b.second.graph);
 #endif
 	FreeSnapshots();
 	for (size_t n=0; n<m_Allocations.size(); ++n)
@@ -556,18 +556,20 @@ bool GPU_Backend_HIP::CanReplayBlock() const
 
 void GPU_Backend_HIP::DiscardBlock()
 {
-	if (d->block)
-	{
-		(void)cudaGraphExecDestroy(d->block);
-		d->block = nullptr;
-	}
+	for (const auto& b : d->blocks)
+		(void)cudaGraphExecDestroy(b.second.graph);
+	d->blocks.clear();
 }
 
-bool GPU_Backend_HIP::ReplayBlock(unsigned int ts, const std::function<void()>& submit)
+bool GPU_Backend_HIP::ReplayBlock(unsigned int ts, unsigned int steps, const std::function<void()>& submit)
 {
-	if (d->block && ts<d->capturedTS)
+	auto block = d->blocks.find(steps);
+	if (block!=d->blocks.end() && ts<block->second.ts)
+	{
 		DiscardBlock();
-	if (!d->block)
+		block = d->blocks.end();
+	}
+	if (block==d->blocks.end())
 	{
 		// Decline optional resources only before enqueue. A launch or device
 		// error must fail the run, never repeat a possibly submitted step.
@@ -586,7 +588,6 @@ bool GPU_Backend_HIP::ReplayBlock(unsigned int ts, const std::function<void()>& 
 			d->timeShift = d->TryAlloc<unsigned int>(1);
 		if (!d->timeShift)
 			return false;
-		d->capturedTS = ts;
 		cudaGraph_t graph = nullptr;
 		if (!available(cudaStreamBeginCapture(d->Stream(), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture"))
 			return false;
@@ -628,11 +629,11 @@ bool GPU_Backend_HIP::ReplayBlock(unsigned int ts, const std::function<void()>& 
 		(void)cudaGraphDestroy(graph);
 		if (!available(err, "cudaGraphInstantiate"))
 			return false;
-		d->block = executable;
+		block = d->blocks.emplace(steps, Impl::Recording{executable, ts}).first;
 	}
-	set_time_shift<<<1, 1, 0, d->Stream()>>>(d->timeShift, ts - d->capturedTS);
+	set_time_shift<<<1, 1, 0, d->Stream()>>>(d->timeShift, ts - block->second.ts);
 	d->CheckLaunch("set_time_shift");
-	HIP_Check(cudaGraphLaunch(d->block, d->Stream()), "cudaGraphLaunch");
+	HIP_Check(cudaGraphLaunch(block->second.graph, d->Stream()), "cudaGraphLaunch");
 	return true;
 }
 #endif

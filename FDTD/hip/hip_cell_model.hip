@@ -572,8 +572,7 @@ bool GPU_Backend_HIP::PrepareFused(const std::vector<uint64_t>& late)
 void GPU_Backend_HIP::ReleaseFused()
 {
 #ifdef OPENEMS_HIP_AS_CUDA
-	if (d->block)
-		DiscardBlock();
+	DiscardBlock();
 #endif
 	Impl::Fused& f = d->fused;
 	d->Free(f.volt);
@@ -601,8 +600,7 @@ static void HIP_LaunchFused(GPU_Backend_HIP::Impl* d)
 void GPU_Backend_HIP::FusedUpdate()
 {
 #ifdef OPENEMS_HIP_AS_CUDA
-	if (d->block)
-		DiscardBlock();
+	DiscardBlock();
 #endif
 	const bool timed = HIP_KernelTimes::Enabled();
 	if (timed)
@@ -624,8 +622,7 @@ void GPU_Backend_HIP::FusedUpdate()
 void GPU_Backend_HIP::SeamUpdate()
 {
 #ifdef OPENEMS_HIP_AS_CUDA
-	if (d->block)
-		DiscardBlock();
+	DiscardBlock();
 #endif
 	Impl::Fused& f = d->fused;
 	if (f.count)
