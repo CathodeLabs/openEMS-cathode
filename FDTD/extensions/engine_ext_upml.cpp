@@ -16,6 +16,7 @@
 */
 
 #include "engine_ext_upml.h"
+#include <type_traits>
 #include "operator_ext_upml.h"
 #include "FDTD/engine.h"
 #include "FDTD/engine_sse.h"
@@ -54,39 +55,96 @@ void Engine_Ext_UPML::DoPreVoltageUpdatesImpl(EngType* eng, int threadID)
 {
 	if (m_Eng==NULL)
 		return;
-
 	if (threadID>=m_NrThreads)
 		return;
 
-	unsigned int pos[3];
-	unsigned int loc_pos[3];
-	FDTD_FLOAT f_help;
+	const unsigned int x0 = m_start.at(threadID), nx = m_numX.at(threadID);
+	const unsigned int ny = m_Op_UPML->m_numLines[1], nz = m_Op_UPML->m_numLines[2];
+	const unsigned int sx = m_Op_UPML->m_StartPos[0], sy = m_Op_UPML->m_StartPos[1], sz = m_Op_UPML->m_StartPos[2];
+	if (nx==0 || ny==0 || nz==0)
+		return;
 
-	for (unsigned int lineX=0; lineX<m_numX.at(threadID); ++lineX)
+	if constexpr (std::is_same<EngType, Engine_sse>::value)
 	{
-		loc_pos[0]=lineX+m_start.at(threadID);
-		pos[0] = loc_pos[0] + m_Op_UPML->m_StartPos[0];
-		for (loc_pos[1]=0; loc_pos[1]<m_Op_UPML->m_numLines[1]; ++loc_pos[1])
+		const unsigned int numVec = eng->GetNumberOfVectors();
+		f4vector* const f4Base = eng->f4_volt_ptr->data();
+		const size_t fsN = eng->f4_volt_ptr->stride(0), fsX = eng->f4_volt_ptr->stride(1), fsY = eng->f4_volt_ptr->stride(2), fsZ = eng->f4_volt_ptr->stride(3);
+		const unsigned int zVec0 = sz % numVec, zLane0 = sz / numVec;
+		for (unsigned int lineX=0; lineX<nx; ++lineX)
 		{
-			pos[1] = loc_pos[1] + m_Op_UPML->m_StartPos[1];
-			for (loc_pos[2]=0; loc_pos[2]<m_Op_UPML->m_numLines[2]; ++loc_pos[2])
+			const unsigned int lx = lineX + x0, gx = lx + sx;
+			for (unsigned int ly=0; ly<ny; ++ly)
 			{
-				pos[2] = loc_pos[2] + m_Op_UPML->m_StartPos[2];
+				const unsigned int gy = ly + sy;
+				const size_t fOff = gx*fsX + gy*fsY;
+				for (int n=0; n<3; ++n)
+				{
+					f4vector* __restrict f4Row = f4Base + n*fsN + fOff;
+					const FDTD_FLOAT* __restrict vvRow = &m_Op_UPML->vv(n, lx, ly, 0);
+					const FDTD_FLOAT* __restrict foRow = &m_Op_UPML->vvfo(n, lx, ly, 0);
+					FDTD_FLOAT* __restrict flRow = &volt_flux(n, lx, ly, 0);
+					unsigned int zv = zVec0, zl = zLane0;
+					for (unsigned int lz=0; lz<nz; ++lz)
+					{
+						FDTD_FLOAT& cell = f4Row[zv*fsZ].f[zl];
+						const FDTD_FLOAT fl = flRow[lz];
+						const FDTD_FLOAT f_help = vvRow[lz] * cell - foRow[lz] * fl;
+						cell = fl;
+						flRow[lz] = f_help;
+						if (++zv == numVec) { zv = 0; ++zl; }
+					}
+				}
+			}
+		}
+		return;
+	}
+	else if (eng->GetVoltageArray() && eng->GetVoltageArray()->stride(3)==1 && volt_flux.stride(3)==1 && m_Op_UPML->vv.stride(3)==1)
+	{
+		FDTD_FLOAT* const vBase = eng->GetVoltageArray()->data();
+		const size_t vsN = eng->GetVoltageArray()->stride(0), vsX = eng->GetVoltageArray()->stride(1), vsY = eng->GetVoltageArray()->stride(2);
+		for (unsigned int lineX=0; lineX<nx; ++lineX)
+		{
+			const unsigned int lx = lineX + x0, gx = lx + sx;
+			for (unsigned int ly=0; ly<ny; ++ly)
+			{
+				const unsigned int gy = ly + sy;
+				const size_t vOff = gx*vsX + gy*vsY + sz;
+				for (int n=0; n<3; ++n)
+				{
+					FDTD_FLOAT* __restrict vRow = vBase + n*vsN + vOff;
+					const FDTD_FLOAT* __restrict vvRow = &m_Op_UPML->vv(n, lx, ly, 0);
+					const FDTD_FLOAT* __restrict foRow = &m_Op_UPML->vvfo(n, lx, ly, 0);
+					FDTD_FLOAT* __restrict flRow = &volt_flux(n, lx, ly, 0);
+					for (unsigned int lz=0; lz<nz; ++lz)
+					{
+						const FDTD_FLOAT fl = flRow[lz];
+						const FDTD_FLOAT f_help = vvRow[lz] * vRow[lz] - foRow[lz] * fl;
+						vRow[lz] = fl;
+						flRow[lz] = f_help;
+					}
+				}
+			}
+		}
+		return;
+	}
 
-				f_help = m_Op_UPML->vv(0, loc_pos[0], loc_pos[1], loc_pos[2])   * eng->EngType::GetVolt(0,pos)
-						 - m_Op_UPML->vvfo(0, loc_pos[0], loc_pos[1], loc_pos[2]) * volt_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]);
-				eng->EngType::SetVolt(0,pos, volt_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]));
-				volt_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]) = f_help;
-
-				f_help = m_Op_UPML->vv(1, loc_pos[0], loc_pos[1], loc_pos[2])   * eng->EngType::GetVolt(1,pos)
-						 - m_Op_UPML->vvfo(1, loc_pos[0], loc_pos[1], loc_pos[2]) * volt_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]);
-				eng->EngType::SetVolt(1,pos, volt_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]));
-				volt_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]) = f_help;
-
-				f_help = m_Op_UPML->vv(2, loc_pos[0], loc_pos[1], loc_pos[2])   * eng->EngType::GetVolt(2,pos)
-						 - m_Op_UPML->vvfo(2, loc_pos[0], loc_pos[1], loc_pos[2]) * volt_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]);
-				eng->EngType::SetVolt(2,pos, volt_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]));
-				volt_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]) = f_help;
+	unsigned int pos[3], loc_pos[3];
+	for (unsigned int lineX=0; lineX<nx; ++lineX)
+	{
+		loc_pos[0]=lineX+x0; pos[0] = loc_pos[0] + sx;
+		for (loc_pos[1]=0; loc_pos[1]<ny; ++loc_pos[1])
+		{
+			pos[1] = loc_pos[1] + sy;
+			for (loc_pos[2]=0; loc_pos[2]<nz; ++loc_pos[2])
+			{
+				pos[2] = loc_pos[2] + sz;
+				for (int n=0; n<3; ++n)
+				{
+					const FDTD_FLOAT f_help = m_Op_UPML->vv(n, loc_pos[0], loc_pos[1], loc_pos[2]) * eng->EngType::GetVolt(n,pos)
+					                        - m_Op_UPML->vvfo(n, loc_pos[0], loc_pos[1], loc_pos[2]) * volt_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]);
+					eng->EngType::SetVolt(n,pos, volt_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]));
+					volt_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]) = f_help;
+				}
 			}
 		}
 	}
@@ -105,32 +163,90 @@ void Engine_Ext_UPML::DoPostVoltageUpdatesImpl(EngType* eng, int threadID)
 	if (threadID>=m_NrThreads)
 		return;
 
-	unsigned int pos[3];
-	unsigned int loc_pos[3];
-	FDTD_FLOAT f_help;
+	const unsigned int x0 = m_start.at(threadID), nx = m_numX.at(threadID);
+	const unsigned int ny = m_Op_UPML->m_numLines[1], nz = m_Op_UPML->m_numLines[2];
+	const unsigned int sx = m_Op_UPML->m_StartPos[0], sy = m_Op_UPML->m_StartPos[1], sz = m_Op_UPML->m_StartPos[2];
+	if (nx==0 || ny==0 || nz==0)
+		return;
 
-	for (unsigned int lineX=0; lineX<m_numX.at(threadID); ++lineX)
+	if constexpr (std::is_same<EngType, Engine_sse>::value)
 	{
-		loc_pos[0]=lineX+m_start.at(threadID);
-		pos[0] = loc_pos[0] + m_Op_UPML->m_StartPos[0];
-		for (loc_pos[1]=0; loc_pos[1]<m_Op_UPML->m_numLines[1]; ++loc_pos[1])
+		const unsigned int numVec = eng->GetNumberOfVectors();
+		f4vector* const f4Base = eng->f4_volt_ptr->data();
+		const size_t fsN = eng->f4_volt_ptr->stride(0), fsX = eng->f4_volt_ptr->stride(1), fsY = eng->f4_volt_ptr->stride(2), fsZ = eng->f4_volt_ptr->stride(3);
+		const unsigned int zVec0 = sz % numVec, zLane0 = sz / numVec;
+		for (unsigned int lineX=0; lineX<nx; ++lineX)
 		{
-			pos[1] = loc_pos[1] + m_Op_UPML->m_StartPos[1];
-			for (loc_pos[2]=0; loc_pos[2]<m_Op_UPML->m_numLines[2]; ++loc_pos[2])
+			const unsigned int lx = lineX + x0, gx = lx + sx;
+			for (unsigned int ly=0; ly<ny; ++ly)
 			{
-				pos[2] = loc_pos[2] + m_Op_UPML->m_StartPos[2];
+				const unsigned int gy = ly + sy;
+				const size_t fOff = gx*fsX + gy*fsY;
+				for (int n=0; n<3; ++n)
+				{
+					f4vector* __restrict f4Row = f4Base + n*fsN + fOff;
+					const FDTD_FLOAT* __restrict fnRow = &m_Op_UPML->vvfn(n, lx, ly, 0);
+					FDTD_FLOAT* __restrict flRow = &volt_flux(n, lx, ly, 0);
+					unsigned int zv = zVec0, zl = zLane0;
+					for (unsigned int lz=0; lz<nz; ++lz)
+					{
+						FDTD_FLOAT& cell = f4Row[zv*fsZ].f[zl];
+						const FDTD_FLOAT f_help = flRow[lz];
+						const FDTD_FLOAT newFl = cell;
+						flRow[lz] = newFl;
+						cell = f_help + fnRow[lz] * newFl;
+						if (++zv == numVec) { zv = 0; ++zl; }
+					}
+				}
+			}
+		}
+		return;
+	}
+	else if (eng->GetVoltageArray() && eng->GetVoltageArray()->stride(3)==1 && volt_flux.stride(3)==1 && m_Op_UPML->vvfn.stride(3)==1)
+	{
+		FDTD_FLOAT* const vBase = eng->GetVoltageArray()->data();
+		const size_t vsN = eng->GetVoltageArray()->stride(0), vsX = eng->GetVoltageArray()->stride(1), vsY = eng->GetVoltageArray()->stride(2);
+		for (unsigned int lineX=0; lineX<nx; ++lineX)
+		{
+			const unsigned int lx = lineX + x0, gx = lx + sx;
+			for (unsigned int ly=0; ly<ny; ++ly)
+			{
+				const unsigned int gy = ly + sy;
+				const size_t vOff = gx*vsX + gy*vsY + sz;
+				for (int n=0; n<3; ++n)
+				{
+					FDTD_FLOAT* __restrict vRow = vBase + n*vsN + vOff;
+					const FDTD_FLOAT* __restrict fnRow = &m_Op_UPML->vvfn(n, lx, ly, 0);
+					FDTD_FLOAT* __restrict flRow = &volt_flux(n, lx, ly, 0);
+					for (unsigned int lz=0; lz<nz; ++lz)
+					{
+						const FDTD_FLOAT f_help = flRow[lz];
+						const FDTD_FLOAT newFl = vRow[lz];
+						flRow[lz] = newFl;
+						vRow[lz] = f_help + fnRow[lz] * newFl;
+					}
+				}
+			}
+		}
+		return;
+	}
 
-				f_help = volt_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]);
-				volt_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]) = eng->EngType::GetVolt(0,pos);
-				eng->EngType::SetVolt(0,pos, f_help + m_Op_UPML->vvfn(0, loc_pos[0], loc_pos[1], loc_pos[2]) * volt_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]));
-
-				f_help = volt_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]);
-				volt_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]) = eng->EngType::GetVolt(1,pos);
-				eng->EngType::SetVolt(1,pos, f_help + m_Op_UPML->vvfn(1, loc_pos[0], loc_pos[1], loc_pos[2]) * volt_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]));
-
-				f_help = volt_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]);
-				volt_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]) = eng->EngType::GetVolt(2,pos);
-				eng->EngType::SetVolt(2,pos, f_help + m_Op_UPML->vvfn(2, loc_pos[0], loc_pos[1], loc_pos[2]) * volt_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]));
+	unsigned int pos[3], loc_pos[3];
+	for (unsigned int lineX=0; lineX<nx; ++lineX)
+	{
+		loc_pos[0]=lineX+x0; pos[0] = loc_pos[0] + sx;
+		for (loc_pos[1]=0; loc_pos[1]<ny; ++loc_pos[1])
+		{
+			pos[1] = loc_pos[1] + sy;
+			for (loc_pos[2]=0; loc_pos[2]<nz; ++loc_pos[2])
+			{
+				pos[2] = loc_pos[2] + sz;
+				for (int n=0; n<3; ++n)
+				{
+					const FDTD_FLOAT f_help = volt_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]);
+					volt_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]) = eng->EngType::GetVolt(n,pos);
+					eng->EngType::SetVolt(n,pos, f_help + m_Op_UPML->vvfn(n, loc_pos[0], loc_pos[1], loc_pos[2]) * volt_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]));
+				}
 			}
 		}
 	}
@@ -149,36 +265,93 @@ void Engine_Ext_UPML::DoPreCurrentUpdatesImpl(EngType* eng, int threadID)
 	if (threadID>=m_NrThreads)
 		return;
 
-	unsigned int pos[3];
-	unsigned int loc_pos[3];
-	FDTD_FLOAT f_help;
+	const unsigned int x0 = m_start.at(threadID), nx = m_numX.at(threadID);
+	const unsigned int ny = m_Op_UPML->m_numLines[1], nz = m_Op_UPML->m_numLines[2];
+	const unsigned int sx = m_Op_UPML->m_StartPos[0], sy = m_Op_UPML->m_StartPos[1], sz = m_Op_UPML->m_StartPos[2];
+	if (nx==0 || ny==0 || nz==0)
+		return;
 
-	for (unsigned int lineX=0; lineX<m_numX.at(threadID); ++lineX)
+	if constexpr (std::is_same<EngType, Engine_sse>::value)
 	{
-		loc_pos[0]=lineX+m_start.at(threadID);
-		pos[0] = loc_pos[0] + m_Op_UPML->m_StartPos[0];
-		for (loc_pos[1]=0; loc_pos[1]<m_Op_UPML->m_numLines[1]; ++loc_pos[1])
+		const unsigned int numVec = eng->GetNumberOfVectors();
+		f4vector* const f4Base = eng->f4_curr_ptr->data();
+		const size_t fsN = eng->f4_curr_ptr->stride(0), fsX = eng->f4_curr_ptr->stride(1), fsY = eng->f4_curr_ptr->stride(2), fsZ = eng->f4_curr_ptr->stride(3);
+		const unsigned int zVec0 = sz % numVec, zLane0 = sz / numVec;
+		for (unsigned int lineX=0; lineX<nx; ++lineX)
 		{
-			pos[1] = loc_pos[1] + m_Op_UPML->m_StartPos[1];
-			for (loc_pos[2]=0; loc_pos[2]<m_Op_UPML->m_numLines[2]; ++loc_pos[2])
+			const unsigned int lx = lineX + x0, gx = lx + sx;
+			for (unsigned int ly=0; ly<ny; ++ly)
 			{
-				pos[2] = loc_pos[2] + m_Op_UPML->m_StartPos[2];
+				const unsigned int gy = ly + sy;
+				const size_t fOff = gx*fsX + gy*fsY;
+				for (int n=0; n<3; ++n)
+				{
+					f4vector* __restrict f4Row = f4Base + n*fsN + fOff;
+					const FDTD_FLOAT* __restrict iiRow = &m_Op_UPML->ii(n, lx, ly, 0);
+					const FDTD_FLOAT* __restrict foRow = &m_Op_UPML->iifo(n, lx, ly, 0);
+					FDTD_FLOAT* __restrict flRow = &curr_flux(n, lx, ly, 0);
+					unsigned int zv = zVec0, zl = zLane0;
+					for (unsigned int lz=0; lz<nz; ++lz)
+					{
+						FDTD_FLOAT& cell = f4Row[zv*fsZ].f[zl];
+						const FDTD_FLOAT fl = flRow[lz];
+						const FDTD_FLOAT f_help = iiRow[lz] * cell - foRow[lz] * fl;
+						cell = fl;
+						flRow[lz] = f_help;
+						if (++zv == numVec) { zv = 0; ++zl; }
+					}
+				}
+			}
+		}
+		return;
+	}
+	else if (eng->GetCurrentArray() && eng->GetCurrentArray()->stride(3)==1 && curr_flux.stride(3)==1 && m_Op_UPML->ii.stride(3)==1)
+	{
+		FDTD_FLOAT* const cBase = eng->GetCurrentArray()->data();
+		const size_t csN = eng->GetCurrentArray()->stride(0), csX = eng->GetCurrentArray()->stride(1), csY = eng->GetCurrentArray()->stride(2);
+		for (unsigned int lineX=0; lineX<nx; ++lineX)
+		{
+			const unsigned int lx = lineX + x0, gx = lx + sx;
+			for (unsigned int ly=0; ly<ny; ++ly)
+			{
+				const unsigned int gy = ly + sy;
+				const size_t cOff = gx*csX + gy*csY + sz;
+				for (int n=0; n<3; ++n)
+				{
+					FDTD_FLOAT* __restrict cRow = cBase + n*csN + cOff;
+					const FDTD_FLOAT* __restrict iiRow = &m_Op_UPML->ii(n, lx, ly, 0);
+					const FDTD_FLOAT* __restrict foRow = &m_Op_UPML->iifo(n, lx, ly, 0);
+					FDTD_FLOAT* __restrict flRow = &curr_flux(n, lx, ly, 0);
+					for (unsigned int lz=0; lz<nz; ++lz)
+					{
+						const FDTD_FLOAT fl = flRow[lz];
+						const FDTD_FLOAT f_help = iiRow[lz] * cRow[lz] - foRow[lz] * fl;
+						cRow[lz] = fl;
+						flRow[lz] = f_help;
+					}
+				}
+			}
+		}
+		return;
+	}
 
-				f_help = m_Op_UPML->ii(0, loc_pos[0], loc_pos[1], loc_pos[2])   * eng->EngType::GetCurr(0,pos)
-						 - m_Op_UPML->iifo(0, loc_pos[0], loc_pos[1], loc_pos[2]) * curr_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]);
-				eng->EngType::SetCurr(0,pos, curr_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]));
-				curr_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]) = f_help;
-
-				f_help = m_Op_UPML->ii(1, loc_pos[0], loc_pos[1], loc_pos[2])   * eng->EngType::GetCurr(1,pos)
-						 - m_Op_UPML->iifo(1, loc_pos[0], loc_pos[1], loc_pos[2]) * curr_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]);
-				eng->EngType::SetCurr(1,pos, curr_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]));
-				curr_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]) = f_help;
-
-				f_help = m_Op_UPML->ii(2, loc_pos[0], loc_pos[1], loc_pos[2])   * eng->EngType::GetCurr(2,pos)
-						 - m_Op_UPML->iifo(2, loc_pos[0], loc_pos[1], loc_pos[2]) * curr_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]);
-				eng->EngType::SetCurr(2,pos, curr_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]));
-				curr_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]) = f_help;
-
+	unsigned int pos[3], loc_pos[3];
+	for (unsigned int lineX=0; lineX<nx; ++lineX)
+	{
+		loc_pos[0]=lineX+x0; pos[0] = loc_pos[0] + sx;
+		for (loc_pos[1]=0; loc_pos[1]<ny; ++loc_pos[1])
+		{
+			pos[1] = loc_pos[1] + sy;
+			for (loc_pos[2]=0; loc_pos[2]<nz; ++loc_pos[2])
+			{
+				pos[2] = loc_pos[2] + sz;
+				for (int n=0; n<3; ++n)
+				{
+					const FDTD_FLOAT f_help = m_Op_UPML->ii(n, loc_pos[0], loc_pos[1], loc_pos[2]) * eng->EngType::GetCurr(n,pos)
+					                        - m_Op_UPML->iifo(n, loc_pos[0], loc_pos[1], loc_pos[2]) * curr_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]);
+					eng->EngType::SetCurr(n,pos, curr_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]));
+					curr_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]) = f_help;
+				}
 			}
 		}
 	}
@@ -197,32 +370,90 @@ void Engine_Ext_UPML::DoPostCurrentUpdatesImpl(EngType* eng, int threadID)
 	if (threadID>=m_NrThreads)
 		return;
 
-	unsigned int pos[3];
-	unsigned int loc_pos[3];
-	FDTD_FLOAT f_help;
+	const unsigned int x0 = m_start.at(threadID), nx = m_numX.at(threadID);
+	const unsigned int ny = m_Op_UPML->m_numLines[1], nz = m_Op_UPML->m_numLines[2];
+	const unsigned int sx = m_Op_UPML->m_StartPos[0], sy = m_Op_UPML->m_StartPos[1], sz = m_Op_UPML->m_StartPos[2];
+	if (nx==0 || ny==0 || nz==0)
+		return;
 
-	for (unsigned int lineX=0; lineX<m_numX.at(threadID); ++lineX)
+	if constexpr (std::is_same<EngType, Engine_sse>::value)
 	{
-		loc_pos[0]=lineX+m_start.at(threadID);
-		pos[0] = loc_pos[0] + m_Op_UPML->m_StartPos[0];
-		for (loc_pos[1]=0; loc_pos[1]<m_Op_UPML->m_numLines[1]; ++loc_pos[1])
+		const unsigned int numVec = eng->GetNumberOfVectors();
+		f4vector* const f4Base = eng->f4_curr_ptr->data();
+		const size_t fsN = eng->f4_curr_ptr->stride(0), fsX = eng->f4_curr_ptr->stride(1), fsY = eng->f4_curr_ptr->stride(2), fsZ = eng->f4_curr_ptr->stride(3);
+		const unsigned int zVec0 = sz % numVec, zLane0 = sz / numVec;
+		for (unsigned int lineX=0; lineX<nx; ++lineX)
 		{
-			pos[1] = loc_pos[1] + m_Op_UPML->m_StartPos[1];
-			for (loc_pos[2]=0; loc_pos[2]<m_Op_UPML->m_numLines[2]; ++loc_pos[2])
+			const unsigned int lx = lineX + x0, gx = lx + sx;
+			for (unsigned int ly=0; ly<ny; ++ly)
 			{
-				pos[2] = loc_pos[2] + m_Op_UPML->m_StartPos[2];
+				const unsigned int gy = ly + sy;
+				const size_t fOff = gx*fsX + gy*fsY;
+				for (int n=0; n<3; ++n)
+				{
+					f4vector* __restrict f4Row = f4Base + n*fsN + fOff;
+					const FDTD_FLOAT* __restrict fnRow = &m_Op_UPML->iifn(n, lx, ly, 0);
+					FDTD_FLOAT* __restrict flRow = &curr_flux(n, lx, ly, 0);
+					unsigned int zv = zVec0, zl = zLane0;
+					for (unsigned int lz=0; lz<nz; ++lz)
+					{
+						FDTD_FLOAT& cell = f4Row[zv*fsZ].f[zl];
+						const FDTD_FLOAT f_help = flRow[lz];
+						const FDTD_FLOAT newFl = cell;
+						flRow[lz] = newFl;
+						cell = f_help + fnRow[lz] * newFl;
+						if (++zv == numVec) { zv = 0; ++zl; }
+					}
+				}
+			}
+		}
+		return;
+	}
+	else if (eng->GetCurrentArray() && eng->GetCurrentArray()->stride(3)==1 && curr_flux.stride(3)==1 && m_Op_UPML->iifn.stride(3)==1)
+	{
+		FDTD_FLOAT* const cBase = eng->GetCurrentArray()->data();
+		const size_t csN = eng->GetCurrentArray()->stride(0), csX = eng->GetCurrentArray()->stride(1), csY = eng->GetCurrentArray()->stride(2);
+		for (unsigned int lineX=0; lineX<nx; ++lineX)
+		{
+			const unsigned int lx = lineX + x0, gx = lx + sx;
+			for (unsigned int ly=0; ly<ny; ++ly)
+			{
+				const unsigned int gy = ly + sy;
+				const size_t cOff = gx*csX + gy*csY + sz;
+				for (int n=0; n<3; ++n)
+				{
+					FDTD_FLOAT* __restrict cRow = cBase + n*csN + cOff;
+					const FDTD_FLOAT* __restrict fnRow = &m_Op_UPML->iifn(n, lx, ly, 0);
+					FDTD_FLOAT* __restrict flRow = &curr_flux(n, lx, ly, 0);
+					for (unsigned int lz=0; lz<nz; ++lz)
+					{
+						const FDTD_FLOAT f_help = flRow[lz];
+						const FDTD_FLOAT newFl = cRow[lz];
+						flRow[lz] = newFl;
+						cRow[lz] = f_help + fnRow[lz] * newFl;
+					}
+				}
+			}
+		}
+		return;
+	}
 
-				f_help = curr_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]);
-				curr_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]) = eng->EngType::GetCurr(0,pos);
-				eng->EngType::SetCurr(0,pos, f_help + m_Op_UPML->iifn(0, loc_pos[0], loc_pos[1], loc_pos[2]) * curr_flux(0, loc_pos[0], loc_pos[1], loc_pos[2]));
-
-				f_help = curr_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]);
-				curr_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]) = eng->EngType::GetCurr(1,pos);
-				eng->EngType::SetCurr(1,pos, f_help + m_Op_UPML->iifn(1, loc_pos[0], loc_pos[1], loc_pos[2]) * curr_flux(1, loc_pos[0], loc_pos[1], loc_pos[2]));
-
-				f_help = curr_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]);
-				curr_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]) = eng->EngType::GetCurr(2,pos);
-				eng->EngType::SetCurr(2,pos, f_help + m_Op_UPML->iifn(2, loc_pos[0], loc_pos[1], loc_pos[2]) * curr_flux(2, loc_pos[0], loc_pos[1], loc_pos[2]));
+	unsigned int pos[3], loc_pos[3];
+	for (unsigned int lineX=0; lineX<nx; ++lineX)
+	{
+		loc_pos[0]=lineX+x0; pos[0] = loc_pos[0] + sx;
+		for (loc_pos[1]=0; loc_pos[1]<ny; ++loc_pos[1])
+		{
+			pos[1] = loc_pos[1] + sy;
+			for (loc_pos[2]=0; loc_pos[2]<nz; ++loc_pos[2])
+			{
+				pos[2] = loc_pos[2] + sz;
+				for (int n=0; n<3; ++n)
+				{
+					const FDTD_FLOAT f_help = curr_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]);
+					curr_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]) = eng->EngType::GetCurr(n,pos);
+					eng->EngType::SetCurr(n,pos, f_help + m_Op_UPML->iifn(n, loc_pos[0], loc_pos[1], loc_pos[2]) * curr_flux(n, loc_pos[0], loc_pos[1], loc_pos[2]));
+				}
 			}
 		}
 	}
