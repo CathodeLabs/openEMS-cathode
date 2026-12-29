@@ -18,6 +18,9 @@
 using namespace std;
 
 #include "hdf5_file_writer.h"
+#include "useful.h"
+#include <memory>
+#include <type_traits>
 #include <boost/algorithm/string.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
@@ -316,39 +319,35 @@ bool HDF5_File_Writer::WriteVectorField(std::string dataSetName, ArrayLib::Array
 	// legacy vector field export, backwards ordering for Octave/Matlab
 	if (legacy_fmt)
 	{
-		size_t pos = 0;
 		size_t n_size[4]={data.extent(0),data.extent(3),data.extent(2),data.extent(1)};
-		bool success = false;
-		if (typeid(T) == typeid(complex<float>))
+		// Each worker transposes independent planes. HDF5 stays on the calling thread.
+		auto reorder = [&](auto* buffer, auto value)
 		{
-			float* buffer = new float[size];
-			for (size_t n=0;n<data.extent(0);++n)
-				for (size_t k=0;k<data.extent(3);++k)
-					for (size_t j=0;j<data.extent(2);++j)
-						for (size_t i=0;i<data.extent(1);++i)
-							buffer[pos++]=real(data(n,i,j,k));
-			success = WriteData(dataSetName + "_real", H5T_NATIVE_FLOAT, buffer, 4, n_size, "NZYX");
-			pos = 0;
-			for (size_t n=0;n<data.extent(0);++n)
-				for (size_t k=0;k<data.extent(3);++k)
-					for (size_t j=0;j<data.extent(2);++j)
-						for (size_t i=0;i<data.extent(1);++i)
-							buffer[pos++]=imag(data(n,i,j,k));
-			success &= WriteData(dataSetName + "_imag", H5T_NATIVE_FLOAT, buffer, 4, n_size, "NZYX");
-			delete[] buffer;
+			const unsigned int threads = (unsigned int)max<size_t>(1, min<size_t>(AvailableThreads(), size/65536));
+			ParallelFor(n_size[0]*n_size[1], threads, [&](unsigned int, size_t begin, size_t end)
+			{
+				size_t pos = begin*n_size[2]*n_size[3];
+				for (size_t l=begin; l<end; ++l)
+					for (size_t j=0; j<n_size[2]; ++j)
+						for (size_t i=0; i<n_size[3]; ++i)
+							buffer[pos++] = value(data(l/n_size[1], i, j, l%n_size[1]));
+			});
+		};
+		if constexpr (std::is_same_v<T, complex<float>>)
+		{
+			unique_ptr<float[]> buffer(new float[size]);
+			reorder(buffer.get(), [](T x) {return real(x);});
+			bool success = WriteData(dataSetName + "_real", H5T_NATIVE_FLOAT, buffer.get(), 4, n_size, "NZYX");
+			reorder(buffer.get(), [](T x) {return imag(x);});
+			success &= WriteData(dataSetName + "_imag", H5T_NATIVE_FLOAT, buffer.get(), 4, n_size, "NZYX");
+			return success;
 		}
 		else
 		{
-			T* buffer = new T[size];
-			for (size_t n=0;n<data.extent(0);++n)
-				for (size_t k=0;k<data.extent(3);++k)
-					for (size_t j=0;j<data.extent(2);++j)
-						for (size_t i=0;i<data.extent(1);++i)
-							buffer[pos++]=data(n,i,j,k);
-			success = WriteData(dataSetName, type, buffer, 4, n_size, "NZYX");
-			delete[] buffer;
+			unique_ptr<T[]> buffer(new T[size]);
+			reorder(buffer.get(), [](T x) {return x;});
+			return WriteData(dataSetName, type, buffer.get(), 4, n_size, "NZYX");
 		}
-		return success;
 	}
 
 	void* buffer = (void*)data.data();
